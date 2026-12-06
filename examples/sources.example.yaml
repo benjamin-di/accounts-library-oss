@@ -1,0 +1,59 @@
+# Read-only declarative automated ingestion sources for accounts-library.
+# Mount at /data/sources.yaml or point AL_SOURCES_CONFIG to this file.
+# WebUI catalog exports write only accounts-index.yaml and never modify sources.yaml.
+
+sources:
+  # 1. Interactive Brokers Flex XML archive (e.g. written by ibkr-flex-accounting --archive).
+  - name: ibkr-flex
+    type: portfolio_flex_export
+    directory: /imports/ibkr-flex
+    ledger_id: financial
+    owner_scope: ledger
+    default_account_id: broker-beta-ibkr
+    account_map:
+      U0000001: broker-beta-ibkr
+      U0000002: broker-beta-ira
+    vault_prefix: ibkr-flex
+
+  # 2. Synci REST API transport (reads API token from an environment variable).
+  - name: synci-api
+    type: synci
+    transport: api
+    token_env: SYNCI_API_TOKEN
+    base_url: https://api.synci.io/api/v1
+    window_days: 45
+    overlap_days: 1
+    ledger_id: financial
+    routes:
+      bank-alpha-de-0123:
+        account_id: bank-alpha-checking
+        provider: bank-alpha
+        owner_scope: ledger
+    enabled: false
+
+  # 3. Synci local JSON capture directory (synci-capture/1 files).
+  - name: synci-drop
+    type: synci
+    transport: directory
+    directory: /imports/synci-captures
+    ledger_id: financial
+    routes:
+      bank-alpha-de-0123:
+        account_id: bank-alpha-checking
+        provider: bank-alpha
+        owner_scope: ledger
+    enabled: false
+
+  # 4. Generic read-only folder drop for any statement, bill, or policy archive.
+  - name: insurer-gamma-drop
+    type: directory
+    directory: /imports/insurer-gamma
+    account_id: insurer-gamma-health
+    provider: insurer-gamma
+    channel: directory
+    owner_scope: ledger
+    ledger_id: financial
+    accounting_role: bind
+    artifact_family: policy_notice
+    glob: "*.pdf"
+    enabled: false

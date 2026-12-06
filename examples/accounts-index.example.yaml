@@ -1,0 +1,147 @@
+# Synthetic Canonical Accounts Index example (no personal account numbers, IBANs, or balances).
+version: 2
+
+ledgers:
+  financial:
+    display_name: Household Financial
+    allowed_scopes:
+      - ledger
+      - private
+      - restricted
+    required_group: accounts-library
+    consumers:
+      - ledger-consumer
+    status: active
+
+  health:
+    display_name: Personal Health Records
+    allowed_scopes:
+      - ledger
+      - private
+    required_group: personal-health
+    consumers: []
+    status: planned
+
+accounts:
+  - account_id: bank-alpha:joint:checking
+    ledger_id: financial
+    institution: Bank Alpha
+    display_name: Bank Alpha Joint Checking
+    account_class: cash
+    status: active
+    owner_scope: ledger
+    primary_channel: synci
+    secondary_channel: vnc
+    acquisition_cadence: daily
+    close_cadence: monthly
+    lag_months: 0
+    between_statements: carry
+    currency: EUR
+    provider: bank-alpha
+    consumers:
+      - ledger-consumer
+    routing_rules:
+      - path_glob: "bank-alpha/joint/*"
+        accounting_role: bind
+
+  - account_id: broker-beta:alice:margin
+    ledger_id: financial
+    institution: Broker Beta
+    display_name: Broker Beta Margin
+    account_class: brokerage
+    status: active
+    owner_scope: ledger
+    primary_channel: portfolio_flex_export
+    acquisition_cadence: monthly
+    close_cadence: monthly
+    lag_months: 0
+    between_statements: require
+    currency: USD
+    provider: broker-beta
+    consumers:
+      - ledger-consumer
+    routing_rules:
+      - path_glob: "broker-beta/flex/*.xml"
+        accounting_role: bind
+        artifact_family: broker_report
+
+  - account_id: custody-gamma:joint:portfolio
+    ledger_id: financial
+    institution: Custody Gamma
+    display_name: Custody Gamma Portfolio
+    account_class: brokerage
+    status: active
+    owner_scope: ledger
+    primary_channel: directory
+    acquisition_cadence: daily
+    close_cadence: monthly
+    lag_months: 0
+    between_statements: carry
+    currency: CHF
+    provider: custody-gamma
+    consumers:
+      - ledger-consumer
+    routing_rules:
+      - path_glob: "custody-gamma/drop/*"
+        accounting_role: bind
+
+  - account_id: fund-delta:alice:vintage-2021
+    ledger_id: financial
+    institution: Fund Delta
+    display_name: Fund Delta Vintage 2021
+    account_class: private_fund
+    status: active
+    owner_scope: ledger
+    primary_channel: onedrive_inbox
+    secondary_channel: upload
+    acquisition_cadence: quarterly
+    close_cadence: quarterly
+    lag_months: 1
+    between_statements: carry
+    currency: USD
+    provider: fund-delta
+    consumers:
+      - ledger-consumer
+    routing_rules:
+      - path_glob: "fund-delta/*"
+        accounting_role: archive
+        artifact_family: quarterly
+
+  - account_id: card-epsilon:bob:legacy
+    ledger_id: financial
+    institution: Card Epsilon
+    display_name: Card Epsilon Legacy Card
+    account_class: credit
+    status: closed
+    closed_on: "2024-06-30"
+    owner_scope: ledger
+    primary_channel: upload
+    acquisition_cadence: archive_only
+    close_cadence: none
+    lag_months: 0
+    between_statements: carry
+    currency: HKD
+    provider: card-epsilon
+    consumers:
+      - ledger-consumer
+    routing_rules:
+      - path_glob: "card-epsilon/archive/*"
+        accounting_role: archive
+
+  - account_id: clinic-zeta:alice:labs
+    ledger_id: health
+    institution: Clinic Zeta
+    display_name: Clinic Zeta Lab Reports
+    account_class: other
+    status: active
+    owner_scope: ledger
+    primary_channel: upload
+    acquisition_cadence: ad_hoc
+    close_cadence: none
+    lag_months: 0
+    between_statements: carry
+    provider: clinic-zeta
+    consumers: []
+    routing_rules:
+      - path_glob: "health/clinic-zeta/*"
+        accounting_role: archive

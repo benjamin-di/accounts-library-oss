@@ -1,0 +1,18 @@
+services:
+  accounts-library:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      ACCOUNTS_LIBRARY_DATA_DIR: /data
+      AL_AUTH_MODE: single-user
+      AL_LOCAL_USER: alice
+      # Optional: enable periodic ingestion from a read-only sources.yaml file.
+      # AL_SOURCES_CONFIG: /config/sources.yaml
+      # AL_SYNC_INTERVAL_SECONDS: "900"
+      # Optional: enable bearer-authenticated push ingestion (e.g. statement-fetch --sink accounts-library).
+      # AL_INGEST_TOKENS: "statement-fetch:replace-with-strong-token"
+    volumes:
+      - ./data:/data
+      # - ./examples/sources.example.yaml:/config/sources.yaml:ro
+    restart: unless-stopped

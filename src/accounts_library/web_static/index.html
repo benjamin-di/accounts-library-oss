@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Accounts Library</title>
+  <link rel="stylesheet" href="/assets/{{ASSET_VER}}/app.css" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/core.js" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/jobs.js" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/triage.js" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/reader.js" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/views.js" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-xs rail-toggle" id="rail-toggle" aria-label="Toggle accounts menu" aria-expanded="false">☰ Accounts</button>
+        <a href="/" class="brand" id="brand-home">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <span class="brand-title"><b>Accounts Library</b><small>Primary Sources</small></span>
+        </a>
+        <nav class="nav-tabs" aria-label="Primary views">
+          <button type="button" class="nav-tab active" data-tab="documents">Documents</button>
+          <button type="button" class="nav-tab" data-tab="coverage">Sync &amp; Coverage</button>
+        </nav>
+      </div>
+      <button type="button" class="cmd-trigger" id="cmd-trigger" aria-label="Search documents (Cmd+K)">
+        <span id="cmd-placeholder">Search statements, amounts, tax forms…</span>
+        <kbd class="kbd">⌘K</kbd>
+      </button>
+      <div class="topbar-right">
+        <select id="ledger-switcher" class="ledger-select hidden" aria-label="Active ledger"></select>
+        <button type="button" class="btn btn-primary btn-xs" id="upload-btn">Upload</button>
+        <details id="suite-menu" class="suite-menu hidden">
+          <summary class="btn btn-xs" aria-label="Fleet applications">Apps ▾</summary>
+          <div id="suite-menu-list" class="suite-menu-list" role="menu"></div>
+        </details>
+        <span id="user-label-static" class="btn btn-ghost btn-xs hidden">{{USER_LABEL}}</span>
+        <details id="user-menu" class="user-menu">
+          <summary class="btn btn-ghost btn-xs" id="user-label">{{USER_LABEL}}</summary>
+          <div class="suite-menu-list" id="user-menu-list">
+            <form method="post" action="/connections/logout" class="logout-form" id="logout-form">
+              <button type="submit" class="suite-logout-btn">Sign out</button>
+            </form>
+          </div>
+        </details>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="rail" id="account-rail" aria-label="Institutions and accounts">
+        <div class="rail-head">
+          <input id="rail-filter" type="search" placeholder="Filter institutions or accounts…" />
+          <div class="scope-pills" role="group" aria-label="Scope filter">
+            <button type="button" class="pill active" data-scope="all">All</button>
+            <button type="button" class="pill" data-scope="ledger">Shared</button>
+            <button type="button" class="pill" data-scope="private">Private</button>
+          </div>
+          <button type="button" class="btn btn-xs rail-new-account-btn" id="new-account-btn">+ New Account</button>
+        </div>
+        <div id="account-list" class="account-list"></div>
+      </aside>
+      <div id="rail-backdrop" class="rail-backdrop" aria-hidden="true"></div>
+
+      <main class="main-pane" id="main-pane">
+        <div class="loading">Loading primary-source accounts library…</div>
+      </main>
+    </div>
+  </div>
+
+  <div id="cmd-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Search library">
+    <div class="modal-card">
+      <div class="modal-head">
+        <input id="cmd-input" type="search" autocomplete="off" placeholder="Search full text, numbers (e.g. 12500), accounts, filenames…" />
+        <kbd class="kbd">ESC</kbd>
+      </div>
+      <div class="cmd-filters">
+        <select id="cmd-account-filter" aria-label="Filter by account"><option value="">All accounts</option></select>
+        <select id="cmd-family-filter" aria-label="Filter by document type"><option value="">All types</option></select>
+      </div>
+      <div id="cmd-results" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <div id="upload-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Upload statement">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Upload Primary Document</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="upload-close">Close</button>
+      </div>
+      <form id="upload-form" class="upload-form">
+        <label class="dropzone" id="upload-dropzone">
+          <span>Drop files here or choose one or more files</span>
+          <input type="file" name="file" id="upload-file-input" multiple required />
+        </label>
+        <div id="upload-file-summary" class="acct-meta hidden"></div>
+        <label>Account
+          <select name="account_id" id="upload-account-select" required></select>
+        </label>
+        <div class="form-row-2">
+          <label>Provider <input type="text" name="provider" id="upload-provider-input" value="upload" /></label>
+          <label>Scope
+            <select name="owner_scope" id="upload-scope-select">
+              <option value="ledger">Shared with household</option>
+              <option value="private">Private (only me)</option>
+            </select>
+          </label>
+        </div>
+        <label>Period <input type="text" name="period" id="upload-period-input" placeholder="YYYY-MM (e.g. 2026-11)" /></label>
+        <button type="submit" class="btn btn-primary">Store in CAS</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="new-account-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="New account">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>New Account</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="new-account-close">Close</button>
+      </div>
+      <form id="new-account-form" class="upload-form">
+        <div class="form-row-2">
+          <label>Institution <input type="text" name="institution" id="new-acct-institution" required placeholder="e.g. Bank Alpha" /></label>
+          <label>Display Name <input type="text" name="display_name" id="new-acct-display-name" required placeholder="e.g. Bank Alpha Checking" /></label>
+        </div>
+        <div class="form-row-2">
+          <label>Provider
+            <input type="text" name="provider" id="new-acct-provider" list="provider-datalist" required placeholder="e.g. bank-alpha" />
+            <datalist id="provider-datalist">
+              <option value="upload"></option>
+            </datalist>
+          </label>
+          <label>Account Class
+            <input type="text" name="account_class" id="new-acct-class" list="account-class-datalist" value="other" required placeholder="e.g. cash, insurance, utility" />
+            <datalist id="account-class-datalist">
+              <option value="other"></option>
+            </datalist>
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Currency
+            <input type="text" name="currency" id="new-acct-currency" list="currency-datalist" value="EUR" required maxlength="8" />
+            <datalist id="currency-datalist">
+              <option value="EUR"></option>
+              <option value="HKD"></option>
+              <option value="CHF"></option>
+              <option value="USD"></option>
+              <option value="GBP"></option>
+            </datalist>
+          </label>
+          <label>Scope
+            <select name="owner_scope" id="new-acct-scope">
+              <option value="ledger">Shared with household</option>
+              <option value="private">Private (only me)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Channel
+            <input type="text" name="primary_channel" id="new-acct-channel" list="channel-datalist" value="upload" required placeholder="e.g. upload, synci, paperless_inbox" />
+            <datalist id="channel-datalist">
+              <option value="upload"></option>
+            </datalist>
+          </label>
+          <label>Acquisition Cadence
+            <select name="acquisition_cadence" id="new-acct-acq-cadence">
+              <option value="monthly">Monthly</option>
+              <option value="quarterly">Quarterly</option>
+              <option value="daily">Daily</option>
+              <option value="ad_hoc">Ad hoc</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Close Cadence
+            <select name="close_cadence" id="new-acct-close-cadence">
+              <option value="monthly">Monthly</option>
+              <option value="quarterly">Quarterly</option>
+              <option value="annual">Annual</option>
+              <option value="ad_hoc">Ad hoc</option>
+            </select>
+          </label>
+          <label>Account ID (optional)
+            <input type="text" name="account_id" id="new-acct-id" placeholder="Auto-generated if blank" />
+          </label>
+        </div>
+        <div id="new-account-error" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="new-account-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="new-account-submit">Create Account</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="rules-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Account routing rules">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="rules-modal-title">Routing Rules</h3>
+          <div id="rules-modal-subtitle" class="acct-meta"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="rules-close">Close</button>
+      </div>
+      <div id="rules-modal-body" class="rules-modal-body">
+        <div class="loading">Loading routing rules…</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="move-doc-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Move or reclassify document">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Move / Reclassify Document</h3>
+          <div id="move-doc-subtitle" class="acct-meta"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="move-doc-close">Close</button>
+      </div>
+      <form id="move-doc-form" class="upload-form">
+        <label>Account
+          <select name="account_id" id="move-doc-account-select" required></select>
+        </label>
+        <div class="form-row-2">
+          <label>Document Type
+            <select name="artifact_family" id="move-doc-family-select"></select>
+          </label>
+          <label>Accounting Role
+            <select name="accounting_role" id="move-doc-role-select">
+              <option value="bind">Primary Statement</option>
+              <option value="archive">Archive</option>
+              <option value="skip">Ignore / Skip</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Period Start <input type="date" name="period_start" id="move-doc-period-start" /></label>
+          <label>Period End <input type="date" name="period_end" id="move-doc-period-end" /></label>
+        </div>
+        <div id="move-doc-share-note" class="triage-share-note hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="move-doc-confirm-share" />
+            <span>Confirm promoting from private triage to shared household account</span>
+          </label>
+        </div>
+        <div id="move-doc-rule-wrap" class="triage-rule-box hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="move-doc-save-rule" />
+            <span>Save routing rule for future fetches</span>
+          </label>
+          <div id="move-doc-rule-summary" class="prov-pills"></div>
+        </div>
+        <div id="move-doc-error" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="move-doc-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="move-doc-submit">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="custom-range-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Custom sync date range">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Custom Date Range</h3>
+          <div id="custom-range-subtitle" class="acct-meta"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="custom-range-close">Close</button>
+      </div>
+      <form id="custom-range-form" class="upload-form">
+        <div class="form-row-2">
+          <label>From date <input type="date" id="custom-range-from" name="from_date" /></label>
+          <label>To date <input type="date" id="custom-range-to" name="to_date" /></label>
+        </div>
+        <label>Or single month <input type="month" id="custom-range-month" name="month" /></label>
+        <div id="custom-range-error" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="custom-range-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="custom-range-submit">Sync range</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="fetch-job-tray" class="fetch-job-tray hidden" aria-live="polite" aria-label="Fetch jobs"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script type="module" src="/assets/{{ASSET_VER}}/app.js"></script>
+</body>
+</html>
