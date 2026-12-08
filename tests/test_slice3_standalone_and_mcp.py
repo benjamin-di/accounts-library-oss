@@ -150,7 +150,7 @@ def test_single_user_validation_non_loopback_warning_and_no_signin_window_import
     # Binding single-user mode to 0.0.0.0 emits a loud WARNING
     called: dict[str, Any] = {}
 
-    def _fake_uvicorn_run(app_obj: Any, *, host: str, port: int) -> None:
+    def _fake_uvicorn_run(app_obj: Any, *, host: str, port: int, **kwargs: Any) -> None:
         called["host"] = host
         called["port"] = port
 

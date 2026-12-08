@@ -254,21 +254,21 @@ def test_synci_api_transport_unified_checkpoint_and_neutral_user_agent(tmp_path:
     assert r2.status == "ok"
     assert r2.ingested == 0
 
-    # Alias route key (e.g. "bank-alpha-de") stores watermarks & content_hashes under cap.stream_key
-    # so SynciApiTransport deduplicates on subsequent runs instead of missing the alias key.
-    alias_routes = {
-        "bank-alpha-de": SynciAccountRoute("bank-alpha-checking", "ledger", "bank-alpha", active=True),
+    # Connection-id route key (e.g. "conn_1001") matches in live API mode and stores API watermarks
+    # & content_hashes under connection id so SynciApiTransport deduplicates on subsequent runs.
+    cid_routes = {
+        "conn_1001": SynciAccountRoute("bank-alpha-checking", "ledger", "bank-alpha", active=True),
     }
-    alias_src = SynciSource(transport, routes=alias_routes, now_fn=lambda: fixed_now)
-    alias_store = LibraryStore(tmp_path / "data-alias")
-    alias_runner = SourceRunner(alias_store)
-    ar1 = alias_runner.run(alias_src)
+    cid_src = SynciSource(transport, routes=cid_routes, now_fn=lambda: fixed_now)
+    cid_store = LibraryStore(tmp_path / "data-cid")
+    cid_runner = SourceRunner(cid_store)
+    ar1 = cid_runner.run(cid_src)
     assert ar1.status == "ok"
     assert ar1.ingested == 1
-    cp = alias_store.get_checkpoint(alias_src.name)
-    assert "bank-alpha-de-1001" in cp["watermarks"]
-    assert "bank-alpha-de-1001" in cp["content_hashes"]
-    ar2 = alias_runner.run(alias_src)
+    cp = cid_store.get_checkpoint(cid_src.name)
+    assert "conn_1001" in cp["watermarks"]
+    assert "conn_1001" in cp["content_hashes"]
+    ar2 = cid_runner.run(cid_src)
     assert ar2.status == "ok"
     assert ar2.ingested == 0
 

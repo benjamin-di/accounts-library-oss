@@ -24,7 +24,7 @@ from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ToolAnnotations
 from starlette.responses import JSONResponse
 
-from accounts_library.freshness import build_coverage_matrix
+from accounts_library.freshness import build_ledger_coverage
 from accounts_library.models import DEFAULT_LEDGER_ID
 from accounts_library.store import LibraryStore
 
@@ -220,6 +220,7 @@ def build_mcp_server(
             "provider",
             "document_count",
             "latest_period_end",
+            "latest_evidence_end",
             "last_synced_at",
         )
         return {k: acct[k] for k in allowed_keys if k in acct}
@@ -244,13 +245,16 @@ def build_mcp_server(
         provider: str | None = None,
         channel: str | None = None,
         artifact_family: str | None = None,
+        exclude_family: str | None = None,
         period: str | None = None,
         ledger_id: str | None = None,
         limit: int = 50,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """List primary statements, captures, and archival documents visible to the caller."""
+        """List primary statements, captures, and archival documents visible to the caller (use channel='portal' or exclude_family='synci_capture' to skip daily feed deltas)."""
         person, lid = _caller(ledger_id)
         safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
         docs = store.list_documents(
             person,
             ledger_id=lid,
@@ -258,8 +262,10 @@ def build_mcp_server(
             provider=provider,
             channel=channel,
             artifact_family=artifact_family,
+            exclude_family=exclude_family,
             period=period,
             limit=safe_limit,
+            offset=safe_offset,
         )
         return {
             "ledger_id": lid,
@@ -293,6 +299,7 @@ def build_mcp_server(
         account_id: str | None = None,
         provider: str | None = None,
         artifact_family: str | None = None,
+        exclude_synci: bool = False,
         ledger_id: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
@@ -306,6 +313,7 @@ def build_mcp_server(
             account_id=account_id,
             provider=provider,
             artifact_family=artifact_family,
+            exclude_synci=exclude_synci,
             limit=safe_limit,
         )
         return {
@@ -395,11 +403,7 @@ def build_mcp_server(
         """Return account freshness and coverage matrix for accounts visible to the caller."""
         person, lid = _caller(ledger_id)
         safe_months = max(1, min(int(months), 120))
-        accounts = store.list_accounts(person, ledger_id=lid)
-        matrix = build_coverage_matrix(accounts)
-        for row in matrix.get("rows") or ():
-            if isinstance(row.get("periods"), list):
-                row["periods"] = row["periods"][-safe_months:]
+        matrix = build_ledger_coverage(store, person, ledger_id=lid)
         return {
             "ledger_id": lid,
             "months": safe_months,

@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from accounts_library.catalog import load_catalog
+from accounts_library.decode_service import process_pending_decode_once
 from accounts_library.extractors import (
     ExtractionError,
     ExtractorBusyError,
@@ -29,6 +30,7 @@ from accounts_library.sources.base import AccountSource, SourceRunner
 from accounts_library.sources.portfolio_flex import PortfolioFlexExportSource
 from accounts_library.sources.synci import (
     LocalDirectorySynciTransport,
+    SynciApiTransport,
     SynciSource,
     load_synci_routes_file,
 )
@@ -270,9 +272,22 @@ def build_configured_sources(
 
     synci_dir = (src_env.get("AL_SYNCI_DIR") or "").strip()
     if "synci" not in sources and synci_dir and Path(synci_dir).is_dir():
-        routes_path = (src_env.get("AL_SYNCI_ROUTES_PATH") or "").strip()
-        routes = load_synci_routes_file(routes_path) if (routes_path and Path(routes_path).is_file()) else None
-        sources["synci"] = SynciSource(LocalDirectorySynciTransport(synci_dir), routes=routes)
+        live_api_synci = sorted(
+            src_name
+            for src_name, src in sources.items()
+            if isinstance(src, SynciSource)
+            and isinstance(src.transport, SynciApiTransport)
+            and not src.shadow
+        )
+        if live_api_synci:
+            log.info(
+                "Skipping implicit directory synci source from AL_SYNCI_DIR because live API synci source(s) %s are configured",
+                ", ".join(live_api_synci),
+            )
+        else:
+            routes_path = (src_env.get("AL_SYNCI_ROUTES_PATH") or "").strip()
+            routes = load_synci_routes_file(routes_path) if (routes_path and Path(routes_path).is_file()) else None
+            sources["synci"] = SynciSource(LocalDirectorySynciTransport(synci_dir), routes=routes)
 
     for mod in _iter_optional_source_modules():
         env_builder = getattr(mod, "build_source_from_env", None)
@@ -324,6 +339,58 @@ def run_feed_sync_once(
                 log.warning("Feed sync failed for %s: %s", name, exc, exc_info=True)
                 results.append({"source_name": name, "status": "error", "error": sanitize_error_text(exc)})
     return results
+
+
+async def run_decode_worker_loop(
+    store: LibraryStore,
+    *,
+    stop_event: asyncio.Event | None = None,
+    poll_seconds: float = 5.0,
+    batch_size: int = 20,
+) -> None:
+    """Periodic background loop processing queued `kind='decode'` jobs."""
+    interval = max(0.5, float(poll_seconds))
+    while stop_event is None or not stop_event.is_set():
+        processed = 0
+        try:
+            processed = await asyncio.to_thread(process_pending_decode_once, store, batch_size=batch_size)
+            if processed > 0:
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Background decode worker iteration failed: %s", exc, exc_info=True)
+        if stop_event is None:
+            await asyncio.sleep(interval)
+        else:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except TimeoutError:
+                pass
+
+
+async def run_trash_retention_loop(
+    store: LibraryStore,
+    *,
+    stop_event: asyncio.Event | None = None,
+    poll_seconds: float = 6 * 3600.0,
+) -> None:
+    """Delete forever documents that have been in Trash longer than the retention window (startup + periodic)."""
+    interval = max(60.0, float(poll_seconds))
+    while stop_event is None or not stop_event.is_set():
+        try:
+            await asyncio.to_thread(store.purge_expired_trash)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Trash retention purge failed: %s", exc, exc_info=True)
+        if stop_event is None:
+            await asyncio.sleep(interval)
+        else:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except TimeoutError:
+                pass
 
 
 async def run_feed_sync_loop(

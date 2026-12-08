@@ -1,26 +1,76 @@
 /* Accounts Library SPA — Filings-grade UI, URL-synced state, strict CSP (no inline scripts) */
 
 export const CHANNEL_LABELS = {
-  synci: "Synci Daily",
-  directory: "Folder Drop",
+  synci: "Synci feed",
+  directory: "Folder drop",
   portfolio_flex_export: "IBKR Flex",
-  vnc: "Portal (VNC)",
-  push: "Direct Push",
-  android: "Mobile device",
-  upload: "Manual Upload",
-  onedrive_inbox: "OneDrive Inbox",
-  "statement-fetch": "Portal (VNC)",
-  "staged-build": "Staged Import",
+  vnc: "Website",
+  laptop: "Website",
+  push: "Direct import",
+  android: "Mobile app",
+  upload: "Uploaded",
+  onedrive_inbox: "OneDrive inbox",
+  "statement-fetch": "Website",
+  "staged-build": "Staged import",
 };
+
+// How a document was fetched, for tooltips; the visible label stays the user-facing source above.
+export const CHANNEL_DETAILS = {
+  vnc: "Fetched from the provider website by the server browser",
+  "statement-fetch": "Fetched from the provider website by the server browser",
+  laptop: "Fetched from the provider website by the laptop browser",
+  android: "Fetched from the provider mobile app",
+  push: "Pushed by an integration",
+  upload: "Uploaded by hand",
+  synci: "Daily Synci bank-feed snapshot",
+  portfolio_flex_export: "IBKR Flex query export",
+};
+
+// Document-list source filter: two buckets the user cares about. Runner detail stays in tooltips.
+export const SOURCE_FILTERS = [
+  { key: "feeds", label: "Fetched" },
+  { key: "upload", label: "Uploaded" },
+];
+
+/** Map any legacy ?channel= value onto the source filter buckets ("" | "feeds" | "upload"). */
+export function normalizeSourceFilter(channel) {
+  const ch = String(channel || "").trim().toLowerCase();
+  if (!ch || ch === "synci" || ch === "portal") return "";
+  return ch === "upload" ? "upload" : "feeds";
+}
+
+/** Fixed Type-pill order: statements first, then data, tax and notices; unknown families sort by label. */
+export const FAMILY_FILTER_ORDER = [
+  "estatement", "credit_card_statement", "transactions_csv", "transactions", "csv",
+  "trade_confirmation", "broker_report", "holdings", "nav", "quarterly", "distribution",
+  "capital_call", "tax", "audit", "advice", "legal", "mt_message", "edoc", "note", "screenshot", "other",
+];
+
+export function orderFamilies(families) {
+  const rank = (f) => {
+    const i = FAMILY_FILTER_ORDER.indexOf(f);
+    return i === -1 ? FAMILY_FILTER_ORDER.length - 2.5 : i; // unknown families sit before screenshot/other
+  };
+  return [...families].sort((a, b) => rank(a) - rank(b) || fmtFamily(a).localeCompare(fmtFamily(b)));
+}
+
+/** Year group for the document table (lists are ordered by period_end DESC, undated last). */
+export function docYear(d) {
+  const y = String(d?.period_end || "").slice(0, 4);
+  return /^\d{4}$/.test(y) ? y : "Undated";
+}
+
+export const YEAR_GROUP_THRESHOLD = 25;
 
 export const STATUS_LABELS = {
   fresh: "Fresh",
-  current: "Current",
+  current: "Up to date",
   carry: "Carry",
   due: "Due",
   stale: "Stale",
   missing: "Missing",
   on_demand: "On demand",
+  closed: "Closed",
   closed_archive: "Closed",
   not_applicable: "N/A",
   completed: "OK",
@@ -29,12 +79,18 @@ export const STATUS_LABELS = {
   error: "Error",
   partial: "Partial",
   quiet_warning: "Quiet",
+  login_timeout: "Sign-in timed out",
+  timeout: "Timed out",
+  cancelled: "Cancelled",
+  interrupted: "Interrupted by a restart",
+  skipped: "Skipped",
+  empty: "Nothing found",
 };
 
 export const FAMILY_LABELS = {
   estatement: "Statement",
   trade_confirmation: "Trade",
-  advice: "Advice",
+  advice: "Notice",
   broker_report: "Broker Report",
   synci_capture: "Synci",
   credit_card_statement: "Card",
@@ -130,6 +186,7 @@ export const state = {
   accounts: [],
   coverage: null,
   coverageMap: new Map(),
+  coverageStatus: "loading", // "loading" | "loaded" | "error"
   feeds: null,
   scopeFilter: "all",
   railFilter: "",
@@ -142,12 +199,22 @@ export const state = {
   triageLoading: false,
   newAccountCallback: null,
   moveDocContext: null,
-  accountSubtab: "documents", // "documents" | "data" | "events"
+  accountSubtab: "documents", // "documents" | "activity" | "trash"
+  monthGridAllYears: false,
+  subaccountGridYear: "",
+  focusMonthCell: "",
+  focusMonthLeg: "",
+  accountOverview: null,
   familyFilter: "",
   channelFilter: "",
+  legFilter: "",
+  expandedSubaccountKind: "",
   periodFilter: "",
   tab: "documents", // "documents" | "coverage" | "activity"
   activeDocId: null,
+  readerOrigin: null,
+  listScrollCache: new Map(),
+  restoreListKey: null,
   docOffset: 0,
   docHasMore: false,
   docLoading: false,
@@ -156,21 +223,28 @@ export const state = {
   hitIdx: -1,
   searchTimer: null,
   fetchRunner: (() => {
-    try { return localStorage.getItem("al_fetch_runner") || "vnc"; } catch { return "vnc"; }
+    try {
+      const saved = String(localStorage.getItem("al_fetch_runner") || "").trim().toLowerCase();
+      return ["vnc", "laptop", "android"].includes(saved) ? saved : "";
+    } catch {
+      return "";
+    }
   })(),
   fetchMode: "standard",
   fetchJobs: [],
   fetchJobsTimer: null,
   pollSeq: 0,
+  expandedJobIds: new Set(),
   dismissedJobIds: (() => {
     try {
-      const raw = sessionStorage.getItem("al_dismissed_jobs");
+      const raw = localStorage.getItem("al_dismissed_jobs") || sessionStorage.getItem("al_dismissed_jobs");
       return new Set(raw ? JSON.parse(raw) : []);
     } catch {
       return new Set();
     }
   })(),
   failedOcrOnly: false,
+  openSynciDrawerOnce: false,
   railCollapsed: false,
   searchAccountId: "",
   searchFamily: "",
@@ -195,6 +269,66 @@ export const TERMINAL_JOB_STATES = new Set([
   "expired",
   "timed_out",
 ]);
+/** Terminal states that mean the run did not finish its job (Retry is offered). */
+export const FAILED_JOB_STATES = new Set(["failed", "partial", "partial_triage", "expired", "timed_out"]);
+const _COVERED_STATUSES = new Set(["current", "fresh", "on_demand"]);
+
+/**
+ * How much a failed fetch matters: "blocking" when the account is not covered
+ * (or we cannot tell), "unaffected" when another source keeps it covered.
+ * Returns null for jobs that are not failures.
+ */
+export function failedJobImpact(job, cov) {
+  if (!job || !FAILED_JOB_STATES.has(job.state)) return null;
+  if (!job.account_id || !cov) return "blocking";
+  if (cov.feed_health?.status === "error") return "blocking";
+  return _COVERED_STATUSES.has(cov.coverage_status) ? "unaffected" : "blocking";
+}
+
+/** Map account_id -> "err" | "warn" for undismissed failed jobs (err wins). */
+export function accountJobAlerts(jobs, dismissedIds, coverageMap) {
+  const out = new Map();
+  for (const job of jobs || []) {
+    if (!job?.account_id || dismissedIds?.has(job.job_id)) continue;
+    const impact = failedJobImpact(job, coverageMap?.get(job.account_id));
+    if (!impact) continue;
+    const cls = impact === "blocking" ? "err" : "warn";
+    if (out.get(job.account_id) !== "err") out.set(job.account_id, cls);
+  }
+  return out;
+}
+
+/**
+ * On an account page, failures from other accounts collapse into a one-line
+ * summary instead of full cards; everything else stays a card.
+ */
+export function partitionTrayJobs(jobs, selectedAccountId) {
+  const shown = [];
+  const elsewhere = [];
+  for (const job of jobs || []) {
+    const other = selectedAccountId && job.account_id && job.account_id !== selectedAccountId;
+    if (other && FAILED_JOB_STATES.has(job.state)) elsewhere.push(job);
+    else shown.push(job);
+  }
+  return { shown, elsewhere };
+}
+
+/** Keyboard hint for the search shortcut on this platform. */
+// Phones (<=900px, same breakpoint as the drawer layout in app.css) scroll the
+// document itself so mobile browsers can collapse their toolbars and honour
+// tap-status-bar-to-top; desktop keeps #main-pane as the scroll container.
+export const PHONE_LAYOUT_QUERY = "(max-width: 900px)";
+
+export function scrollHost() {
+  if (typeof window !== "undefined" && window.matchMedia?.(PHONE_LAYOUT_QUERY).matches) {
+    return document.scrollingElement || document.documentElement;
+  }
+  return document.getElementById("main-pane");
+}
+
+export function shortcutHint(platform) {
+  return /mac|iphone|ipad|ipod/i.test(String(platform || "")) ? "⌘K" : "Ctrl K";
+}
 
 export function defaultPreviousMonth() {
   const now = new Date();
@@ -212,21 +346,36 @@ export function esc(str) {
     .replace(/'/g, "&#39;");
 }
 
-export function fmtChannel(ch, ctx = null) {
+/** Resolve a channel (plus provenance for legacy pushes) to the key used by CHANNEL_LABELS/DETAILS. */
+export function resolveChannelKey(ch, ctx = null) {
   if (ch === "push" && ctx && typeof ctx === "object") {
     const prov = parseProvenance(ctx);
     const runner = String(prov.runner || ctx.runner || "").trim().toLowerCase();
     const provTargetKind = String(prov.target_kind || ctx.target_kind || "").trim().toLowerCase();
+    const secChannel = String(ctx.secondary_channel || "").trim().toLowerCase();
     const providerSlug = String(ctx.provider || prov.provider || "").trim().toLowerCase();
     const policyTargetKind = String(state.me?.policies?.[providerSlug]?.target_kind || "").trim().toLowerCase();
-    if (runner === "android" || provTargetKind === "android" || policyTargetKind === "android") {
-      return CHANNEL_LABELS.android;
+    if (runner === "android" || provTargetKind === "android" || policyTargetKind === "android" || secChannel === "android") {
+      return "android";
     }
-    if (runner === "laptop") {
-      return "Laptop Chrome";
-    }
+    if (runner === "laptop") return "laptop";
+    const tool = String(prov.tool || ctx.tool || "").trim().toLowerCase();
+    if (tool === "statement-fetch") return "vnc";
   }
-  return CHANNEL_LABELS[ch] || ch || "—";
+  return ch;
+}
+
+// Provider file drops are named "<provider>_sftp"; label them generically.
+const isSftpChannel = (key) => /(^|_)sftp$/i.test(String(key || ""));
+
+export function fmtChannel(ch, ctx = null) {
+  const key = resolveChannelKey(ch, ctx);
+  return CHANNEL_LABELS[key] || (isSftpChannel(key) ? "SFTP feed" : key) || "—";
+}
+
+export function fmtChannelDetail(ch, ctx = null) {
+  const key = resolveChannelKey(ch, ctx);
+  return CHANNEL_DETAILS[key] || (isSftpChannel(key) ? "Delivered by the provider over SFTP" : "");
 }
 
 export function fmtStatus(st) {
@@ -293,57 +442,265 @@ export function fmtShortDate(iso) {
   return String(iso).slice(0, 10);
 }
 
+const MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function lastDayOfMonth(y, m) {
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function fmtDay(y, m, d, withYear = true) {
+  return `${d} ${MONTH_ABBR[m - 1]}${withYear ? ` ${y}` : ""}`;
+}
+
+/** Human period: "Nov 2026", "Q3 2026", "2025", "1 Oct – 6 Dec 2026", "30 Nov 2026". */
 export function fmtPeriod(d, emptyLabel = "—") {
   const ps = String(d?.period_start || "").trim();
   const pe = String(d?.period_end || "").trim();
-  if (ps && pe && /^\d{4}-\d{2}-\d{2}$/.test(ps) && /^\d{4}-\d{2}-\d{2}$/.test(pe)) {
-    const [sy, sm, sd] = ps.split("-").map(Number);
-    const [ey, em, ed] = pe.split("-").map(Number);
-    const lastDay = new Date(Date.UTC(ey, em, 0)).getUTCDate();
-    const isFullSingleMonth = sy === ey && sm === em && sd === 1 && ed === lastDay;
-    if (!isFullSingleMonth && ps !== pe) {
-      return `${ps} → ${pe}`;
+  const me = pe.match(ISO_DATE_RE);
+  if (!me) return pe || String(d?.period_label || "").trim() || emptyLabel;
+  const [ey, em, ed] = me.slice(1).map(Number);
+  const endsMonth = ed === lastDayOfMonth(ey, em);
+  const ms = ps.match(ISO_DATE_RE);
+  if (ms && ps !== pe) {
+    const [sy, sm, sd] = ms.slice(1).map(Number);
+    if (sd === 1 && endsMonth) {
+      if (sy === ey && sm === em) return `${MONTH_ABBR[em - 1]} ${ey}`;
+      if (sy === ey && sm === 1 && em === 12) return String(ey);
+      if (sy === ey && (sm - 1) % 3 === 0 && em === sm + 2) return `Q${(sm - 1) / 3 + 1} ${ey}`;
+      if (sy === ey) return `${MONTH_ABBR[sm - 1]} – ${MONTH_ABBR[em - 1]} ${ey}`;
+    }
+    return sy === ey
+      ? `${fmtDay(sy, sm, sd, false)} – ${fmtDay(ey, em, ed)}`
+      : `${fmtDay(sy, sm, sd)} – ${fmtDay(ey, em, ed)}`;
+  }
+  // Explicit single-day range (period_start === period_end) always renders as that day,
+  // even on month-end (e.g. a daily Flex snapshot on 2026-11-30 reads "30 Nov 2026", not "Nov 2026").
+  if (ms && ps === pe) return fmtDay(ey, em, ed);
+  // Only an end date: a month label ("2026-11") ending on that month's last day reads as the month.
+  const label = String(d?.period_label || "").trim();
+  if (endsMonth && label === pe.slice(0, 7)) return `${MONTH_ABBR[em - 1]} ${ey}`;
+  return fmtDay(ey, em, ed);
+}
+
+/** Exact ISO period for tooltips. */
+export function fmtPeriodExact(d) {
+  const ps = String(d?.period_start || "").trim();
+  const pe = String(d?.period_end || "").trim();
+  return ps && pe && ps !== pe ? `${ps} → ${pe}` : pe || String(d?.period_label || "").trim();
+}
+
+const DOC_FORMATS = new Set(["PDF", "CSV", "XLS", "XLSX", "JSON", "XML", "PNG", "JPG", "JPEG", "HTML", "TXT", "ZIP", "OFX", "QIF"]);
+const CURRENCY_TOKENS = new Set(["eur", "usd", "hkd", "chf", "gbp", "jpy", "sgd", "cny", "aud", "cad", "nzd", "czk", "sek", "nok", "dkk"]);
+
+/** File format badge text ("PDF"), or "" when missing, unusual, or already the title's trailing token. */
+export function docFormat(d, title = "") {
+  const ext = (String(d?.filename || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1];
+  const up = ext ? ext.toUpperCase() : "";
+  const fmt = DOC_FORMATS.has(up) ? (up === "JPEG" ? "JPG" : up) : "";
+  if (fmt && title) {
+    const cleanTitle = String(title).trim();
+    if (new RegExp(`(?:^|\\W)${fmt}$`, "i").test(cleanTitle)) return "";
+  }
+  return fmt;
+}
+
+function stripExportTimestamp(text) {
+  return String(text || "")
+    .replace(/\s*\(?\bexported[\s_-]+\d{1,4}(?:[\s_-]+\d{1,4}){1,5}\s*utc\b\)?/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function stemOf(filename) {
+  return String(filename || "").replace(/\.[a-z0-9]{2,5}$/i, "");
+}
+
+const CANONICAL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*--(?:(personal|joint)--)?(?:rel-[a-z0-9]+--)?([a-z][a-z0-9]*(?:-[a-z0-9]+)*)_[0-9a-z_-]+$/;
+
+// Words a removed date leaves dangling ("brochure dated 30-03-2020").
+const TRAILING_FILLER = new Set(["dated", "updated", "exported", "as", "of", "for", "on", "per", "from"]);
+// Explicit codes only: guessing capitals from letter patterns mangles ordinary words.
+const ACRONYMS = new Map([["adv", "ADV"], ["eea", "EEA"], ["gdpr", "GDPR"], ["sarl", "SARL"], ["etf", "ETF"],
+  ["nav", "NAV"], ["iban", "IBAN"], ["isin", "ISIN"], ["ytd", "YTD"], ["ira", "IRA"], ["kyc", "KYC"],
+  ["aml", "AML"], ["fatca", "FATCA"], ["crs", "CRS"], ["eu", "EU"], ["uk", "UK"], ["ag", "AG"], ["gmbh", "GmbH"],
+  ["lp", "LP"], ["llc", "LLC"], ["plc", "PLC"], ["sa", "SA"], ["vat", "VAT"], ["pdf", "PDF"], ["csv", "CSV"]]);
+const NOT_ACRONYMS = new Set(["mr", "mrs", "ms", "dr", "st", "nr", "th", "nth"]);
+const ROMAN_RE = /^(?=[ivx]{2,}$)x{0,3}(?:ix|iv|v?i{0,3})$/;
+
+// Slug tokens as words: currencies, known codes, form codes (2A, Q1, K1) and roman numerals (III) regain capitals.
+function slugWords(tokens) {
+  return tokens.map((t) => {
+    if (CURRENCY_TOKENS.has(t)) return t.toUpperCase();
+    if (ACRONYMS.has(t)) return ACRONYMS.get(t);
+    if (ROMAN_RE.test(t)) return t.toUpperCase();
+    if (/^(?:\d+[a-z]|[a-z]\d+)$/.test(t)) return t.toUpperCase();
+    if (/^[b-df-hj-np-tv-xz]{2,5}$/.test(t) && !NOT_ACRONYMS.has(t)) return t.toUpperCase(); // no vowel or y: a code (FX, BCP)
+    return t;
+  });
+}
+
+// Two-letter words and finance codes that are not a country code when they follow a provider.
+const COUNTRY_CODE_WORDS = new Set(["no", "cd", "pe", "my", "be", "in", "is", "it", "to", "at", "as", "an", "am", "do",
+  "go", "me", "so", "or", "on", "by", "up", "id", "us", "we", "if", "of", "tv", "pa", "ad"]);
+
+// Machine identifiers (ABC_EDOC_1234567___20261202_X0001) carry no words worth showing.
+function isOpaqueStem(stem) {
+  return /^[A-Z0-9_]+$/.test(stem) && (/__/.test(stem) || /\d{6,}/.test(stem));
+}
+
+/**
+ * Fallback title when the producer sent none: the filename minus provider, account numbers, dates and
+ * export times. Words are kept as written; producers that know better send a title.
+ */
+export function titleFromFilename(d) {
+  const stem = stemOf(d?.filename || d?.title);
+  if (!stem || isOpaqueStem(stem)) return "";
+  // statement-fetch's canonical name, provider--[owner--][rel-x--]kind_period: the kind is the title.
+  const canon = stem.toLowerCase().match(CANONICAL_NAME_RE);
+  if (canon) {
+    const cleanKind = canon[2].replace(/(^|-)exported(?:-\d{1,4}){2,6}utc(?=-|$)/gi, "$1").replace(/^-|-$/g, "");
+    const words = slugWords(cleanKind.split("-").filter(Boolean));
+    if (canon[1] === "joint") words.unshift("joint");
+    const text = words.join(" ");
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+  let s = stem.toLowerCase().replace(/_/g, "-");
+  s = s.replace(/(^|-)exported(?:-\d{1,4}){2,6}utc(?=-|$)/gi, "$1");
+  s = s.replace(/-?\d{4}-\d{2}-\d{2}-to-\d{4}-\d{2}-\d{2}/g, "-");
+  s = s.replace(/-(?:\d{4}-\d{2}-\d{2}|\d{4}-\d{2}|\d{4})$/, "");
+  s = s.replace(/^\d{4}-\d{2}-\d{2}-?/, "");
+  // Dates and bare years anywhere in the name repeat the Period column.
+  s = s.replace(/(^|-)\d{4}-\d{2}(?:-\d{2})?(?=-|$)/g, "$1").replace(/(^|-)(?:19|20)\d{2}(?=-|$)/g, "$1");
+  s = s.replace(/(^|-)q[1-4](?=-|$)/g, "$1"); // a quarter repeats the Period column too
+  s = s.replace(/(^|-)\d{2}-\d{2}-\d{2}(?:utc|z)?(?=-|$)/g, "$1"); // an export's clock time
+  const provider = String(d?.provider || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+  const tokens = s.split("-").filter(Boolean);
+  let i = 0;
+  if (provider) {
+    const pTokens = provider.split("-");
+    if (pTokens.every((t, k) => tokens[k] === t)) {
+      i = pTokens.length;
+      // A country code after the provider ("bank-ch-…"), unless the two letters are a word ("no", "cd").
+      if (/^[a-z]{2}$/.test(tokens[i] || "") && tokens.length > i + 1 && !COUNTRY_CODE_WORDS.has(tokens[i])) i += 1;
     }
   }
-  return pe || String(d?.period_label || "").trim() || emptyLabel;
+  let rest = tokens.slice(i).filter((t) => t !== provider && !/^\d{5,}$/.test(t) && !/^\d{4}-?\d{2}$/.test(t));
+  // A section prefix equal to the document type ("legal-…" on a legal document) repeats the Type column.
+  const family = String(d?.artifact_family || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (family.length && rest.length >= family.length + 2 && family.every((t, k) => rest[k] === t)) {
+    rest = rest.slice(family.length);
+  }
+  while (rest.length > 1 && TRAILING_FILLER.has(rest[rest.length - 1])) rest.pop();
+  const text = slugWords(rest).join(" ").trim();
+  if ((text.match(/\p{L}/gu) || []).length < 2) return "";
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// "Transactions export (2026-10-01 to 2026-12-08)": statement-fetch appends the requested window, which goes
+// stale when the library later corrects the period. Only years 19xx/20xx, so "Visa (4821)" stays.
+const PERIOD_TOKEN = String.raw`(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?|-Q[1-4])?`;
+const TRAILING_PERIOD_RE = new RegExp(String.raw`\s*\(\s*(${PERIOD_TOKEN})(?:\s+to\s+(${PERIOD_TOKEN}))?\s*\)\s*$`, "i");
+
+// Every title surface shows the stored period beside it, so a trailing period in the title only repeats
+// it or contradicts it. Kept when the document has no period, or a bare year its period does not cover.
+function stripTrailingPeriod(title, d) {
+  const periodText = [d?.period_start, d?.period_end, d?.period_label].map((v) => String(v || "")).join(" ");
+  if (!periodText.trim()) return title;
+  const m = title.match(TRAILING_PERIOD_RE);
+  if (!m) return title;
+  if (!m[2] && /^\d{4}$/.test(m[1]) && !periodText.includes(m[1])) return title;
+  return title.slice(0, m.index).trim() || title;
 }
 
 export function humanizeDocTitle(d) {
   const raw = String(d.title || d.filename || "");
   if (d.artifact_family === "synci_capture" || raw.toLowerCase().includes("_synci-")) {
     const dt = d.period_end || (raw.match(/^(\d{4}-\d{2}-\d{2})/) || [])[1] || "";
-    return dt ? `Synci Snapshot · ${dt}` : "Synci Snapshot";
+    const tmMatch = String(d.filename || raw).match(/-(\d{2})(\d{2})\d{2}z(?:\.json)?$/i);
+    const tm = tmMatch ? ` ${tmMatch[1]}:${tmMatch[2]}Z` : "";
+    return dt ? `Synci Snapshot · ${dt}${tm}` : "Synci Snapshot";
   }
-  return raw;
+  // A title set by the producer or the library wins; one that is just the filename is cleaned.
+  const title = String(d.title || "").trim();
+  const stem = stemOf(d.filename);
+  if (title && title !== stem && title !== d.filename) {
+    const cleaned = stripTrailingPeriod(stripExportTimestamp(title), d);
+    return cleaned || title;
+  }
+  return titleFromFilename(d) || fmtFamily(d.artifact_family) || raw;
 }
 
 export function dotClassForAccount(acctId) {
   const cov = state.coverageMap.get(acctId);
-  if (!cov || cov.status === "closed") return "";
-  if (cov.acquisition_status === "missing") return "err";
-  if (cov.acquisition_status === "due" || cov.acquisition_status === "stale" || cov.close_status === "due" || cov.close_status === "carry") return "warn";
+  if (!cov) return "";
+  const st = cov.coverage_status || (cov.status === "closed" ? "closed" : "");
+  if (st === "closed") return "";
+  const jobAlert = accountJobAlerts(state.fetchJobs, state.dismissedJobIds, state.coverageMap).get(acctId) || "";
+  if (st === "missing" || jobAlert === "err") return "err";
+  if (st === "due" || jobAlert === "warn") return "warn";
+  const fh = cov.feed_health?.status;
+  if (fh === "error") return "err";
+  if (fh === "stale" || fh === "quiet") return "warn";
   return "ok";
 }
 
-export function primaryAccountStatus(cov, docCount) {
-  if (!cov || cov.status === "closed") {
-    return { cls: "", label: cov?.closed_on ? `Closed ${cov.closed_on}` : "Closed" };
+export function primaryAccountStatus(cov, docCount, coverageStatus = state.coverageStatus) {
+  if (!cov) {
+    return { cls: "", label: "Closed" };
+  }
+  const st = cov.coverage_status || (cov.status === "closed" ? "closed" : "");
+  if (st === "closed") {
+    return { cls: "", label: cov.closed_on ? `Closed ${cov.closed_on}` : "Closed" };
+  }
+  if (!st) {
+    if (isUnmappedAccount(cov)) {
+      return { cls: "", label: "Unmapped" };
+    }
+    if (coverageStatus === "loading") {
+      return { cls: "", label: "Checking…" };
+    }
+    if (coverageStatus === "error") {
+      return { cls: "", label: "Status unavailable" };
+    }
+    return { cls: "", label: "No coverage" };
+  }
+  if (st === "on_demand") {
+    return { cls: "ok", label: "On demand" };
   }
   const duePeriod = cov.expected_close_period_end ? cov.expected_close_period_end.slice(0, 7) : "";
-  const verifiedZeroDoc = Number(docCount || 0) === 0 && (cov.acquisition_status === "fresh" || cov.close_status === "current");
-  if (cov.acquisition_status === "missing" || (Number(docCount || 0) === 0 && !verifiedZeroDoc)) {
+  if (st === "missing") {
     return { cls: "err", label: duePeriod ? `Missing · Due ${duePeriod}` : "Missing" };
   }
-  if (cov.close_status === "due") {
+  if (st === "due") {
+    if (cov.status === "closed") {
+      return { cls: "warn", label: "Closed · final statement due" };
+    }
     return { cls: "warn", label: duePeriod ? `Due ${duePeriod}` : "Due" };
   }
-  if (cov.acquisition_status === "due" || cov.acquisition_status === "stale") {
-    return { cls: "warn", label: fmtStatus(cov.acquisition_status) };
+  const fh = cov.feed_health?.status;
+  if (fh === "error" || fh === "stale" || fh === "quiet") {
+    return { cls: fh === "error" ? "err" : "warn", label: `Feed ${fh}` };
   }
-  if (cov.close_status === "carry") {
-    return { cls: "warn", label: "Carried" };
+  return { cls: "ok", label: "Up to date" };
+}
+
+export const PORTAL_RUNNER_CHANNELS = new Set(["vnc", "laptop", "android"]);
+
+export function isPortalRow(row) {
+  if (!row) return false;
+  return PORTAL_RUNNER_CHANNELS.has(String(row.channel || "").trim().toLowerCase())
+    || PORTAL_RUNNER_CHANNELS.has(String(row.secondary_channel || "").trim().toLowerCase());
+}
+
+export function isAutoRow(row, manualChannels = state.me?.manual_channels) {
+  if (!row) return false;
+  const ch = String(row.channel || "").trim().toLowerCase();
+  if (!ch) return false;
+  if (Array.isArray(manualChannels) && manualChannels.length > 0) {
+    return !manualChannels.some((m) => String(m || "").trim().toLowerCase() === ch);
   }
-  return { cls: "ok", label: "Current" };
+  return !PORTAL_RUNNER_CHANNELS.has(ch) && ch !== "upload" && ch !== "push" && ch !== "manual";
 }
 
 export function isUnmappedAccount(a) {
@@ -454,7 +811,7 @@ export function buildFamilyOptionsHtml(selectedFamily = "") {
   return html;
 }
 
-export function buildAccountUrl(accountId, subtab = "documents", family = "", period = "", channel = "") {
+export function buildAccountUrl(accountId, subtab = "documents", family = "", period = "", channel = "", leg = "") {
   if (state.triageMode) return "/?triage=1";
   const params = new URLSearchParams();
   if (accountId) params.set("account", accountId);
@@ -462,12 +819,44 @@ export function buildAccountUrl(accountId, subtab = "documents", family = "", pe
   if (family) params.set("family", family);
   if (channel) params.set("channel", channel);
   if (period) params.set("period", period);
+  if (leg && accountId && (!subtab || subtab === "documents")) params.set("leg", leg);
   const qs = params.toString();
   return qs ? `/?${qs}` : "/";
 }
 
+const MONTH_KEY_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const MONTH_INITIALS = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_GRID_YEARS = 3;
+
+// The account period filter: a calendar month means "documents whose period includes that month";
+// any other value (old links) keeps the prefix match on period label or end date.
+export function periodFilterQuery(filter) {
+  const v = String(filter || "");
+  if (!v) return "";
+  return MONTH_KEY_RE.test(v) ? `&covers=${encodeURIComponent(v)}` : `&period=${encodeURIComponent(v)}`;
+}
+
+export function monthLabel(ym) {
+  const m = Number(String(ym).slice(5, 7));
+  return m >= 1 && m <= 12 ? `${MONTH_NAMES[m - 1]} ${String(ym).slice(0, 4)}` : String(ym);
+}
+
+// Year rows of 12 month cells from the account's first month with a statement or data export to this
+// Extractors append a provenance block ("Extraction manifest (JSON Lines):" then one JSON object per
+// line). It is audit metadata, not document text, so the reader leaves it out.
+export function stripExtractionManifest(markdown) {
+  const text = String(markdown ?? "");
+  const marker = "Extraction manifest (JSON Lines):\n";
+  const at = text.lastIndexOf(marker);
+  if (at < 0 || (at > 0 && !text.slice(0, at).endsWith("\n"))) return text;
+  const lines = text.slice(at + marker.length).split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length || !lines.every((l) => l.startsWith("{") && l.endsWith("}"))) return text;
+  return text.slice(0, at).trimEnd();
+}
+
 export function pushAccountUrl() {
-  const url = buildAccountUrl(state.selectedAccountId, state.accountSubtab, state.familyFilter, state.periodFilter, state.channelFilter);
+  const url = buildAccountUrl(state.selectedAccountId, state.accountSubtab, state.familyFilter, state.periodFilter, state.channelFilter, state.legFilter);
   history.pushState({}, "", url);
 }
 
@@ -604,6 +993,9 @@ export function formatJobBadge(job) {
     if (job.interaction?.kind === "device" || job.runner === "android") {
       return { cls: "info", label: job.interaction?.label || "Continue on mobile device" };
     }
+    if (job.reopened) {
+      return { cls: "warn", label: "Waiting for you — confirmation" };
+    }
     return { cls: "info", label: job.runner === "laptop" ? "Waiting for sign-in (Chrome)" : "Waiting for sign-in" };
   }
   if (st === "saving") {
@@ -627,12 +1019,87 @@ export function formatJobBadge(job) {
   return { cls: "err", label: st === "expired" || st === "timed_out" ? "Timed out" : "Failed" };
 }
 
-export function renderDiagnosticsDetailsHtml(diagnostics, timingsS, extraMeta = null, cls = "job-details diag-details", isOpen = false) {
+/** One plain line summarising where a runner stopped, e.g. "Last stage: logoff · 206 steps · 86.3 s". */
+export function diagnosticsSummaryLine(diagnostics, timingsS) {
+  const d = diagnostics && typeof diagnostics === "object" ? diagnostics : {};
+  const parts = [];
+  const stage = d.last_stage || d.stage;
+  if (stage) parts.push(`Last stage: ${stage}`);
+  const steps = Number(d.steps_count ?? (Array.isArray(d.steps) ? d.steps.length : NaN));
+  if (Number.isFinite(steps) && steps > 0) parts.push(`${steps} steps`);
+  const total = Number(timingsS?.total);
+  if (Number.isFinite(total) && total > 0) parts.push(`${Math.round(total * 10) / 10} s`);
+  return parts.join(" · ");
+}
+
+/** Summarise the last observed screen from privacy-safe diagnostics (ui_probes / url_host_path / milestones). */
+export function formatDiagnosticsLastScreen(diagnostics) {
+  const d = diagnostics && typeof diagnostics === "object" && !Array.isArray(diagnostics) ? diagnostics : null;
+  if (!d) {
+    return { captured: false, headline: "No screen probe captured for this run.", items: [] };
+  }
+  const probes = Array.isArray(d.ui_probes) ? d.ui_probes.filter((p) => p && typeof p === "object") : [];
+  const latestProbe = probes.length ? probes[probes.length - 1] : null;
+  const urlHostPath = typeof d.url_host_path === "string" ? d.url_host_path.trim() : "";
+  const milestones = Array.isArray(d.milestones)
+    ? d.milestones
+        .map((m) => {
+          if (typeof m === "string") return m.trim();
+          if (m && typeof m === "object") {
+            return String(m.stage || m.step || m.name || m.page || m.at || "").trim();
+          }
+          return "";
+        })
+        .filter(Boolean)
+    : [];
+
+  const items = [];
+  if (latestProbe) {
+    const headParts = [];
+    const focus = typeof latestProbe.focus === "string" ? latestProbe.focus.trim() : "";
+    const at = typeof latestProbe.at === "string" ? latestProbe.at.trim() : "";
+    if (focus) headParts.push(focus);
+    if (at) headParts.push(`at ${at}`);
+    if (probes.length > 1) headParts.push(`${probes.length} probes`);
+    if (headParts.length) items.push({ label: "App view", value: headParts.join(" · ") });
+
+    const notices = Array.isArray(latestProbe.notices)
+      ? latestProbe.notices.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    if (notices.length) items.push({ label: "Notices", value: notices.slice(0, 4).join(", ") });
+
+    const controls = Array.isArray(latestProbe.controls)
+      ? latestProbe.controls.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    if (controls.length) items.push({ label: "Controls", value: controls.slice(0, 6).join(", ") });
+  }
+  if (urlHostPath) {
+    items.push({ label: "Page", value: urlHostPath });
+  }
+  if (milestones.length) {
+    items.push({ label: "Recent steps", value: milestones.slice(-3).join(" → ") });
+  }
+  if (latestProbe || urlHostPath) {
+    return { captured: true, headline: "", items };
+  }
+  return {
+    captured: false,
+    headline: "No screen probe captured for this run.",
+    items,
+  };
+}
+
+export function renderDiagnosticsDetailsHtml(diagnostics, timingsS, extraMeta = null, cls = "job-details diag-details", isOpen = false, opts = {}) {
   const diag = diagnostics && typeof diagnostics === "object" && !Array.isArray(diagnostics) ? diagnostics : null;
   const timings = timingsS && typeof timingsS === "object" && !Array.isArray(timingsS) ? timingsS : null;
   const hasDiag = diag && Object.keys(diag).length > 0;
   const hasTimings = timings && Object.keys(timings).length > 0;
-  if (!hasDiag && !hasTimings) return "";
+  const hasExtraError = !!(
+    extraMeta &&
+    typeof extraMeta === "object" &&
+    String(extraMeta.error || "").trim() !== ""
+  );
+  if (!hasDiag && !hasTimings && !hasExtraError) return "";
   const lines = [];
   if (extraMeta && typeof extraMeta === "object") {
     for (const [k, v] of Object.entries(extraMeta)) {
@@ -648,7 +1115,23 @@ export function renderDiagnosticsDetailsHtml(diagnostics, timingsS, extraMeta = 
   if (hasDiag) {
     lines.push(JSON.stringify(diag, null, 2));
   }
-  return `<details class="${esc(cls)}"${isOpen ? " open" : ""}><summary>Diagnostics</summary><pre class="diag-pre">${esc(lines.join("\n"))}</pre></details>`;
+  const screen = hasDiag ? formatDiagnosticsLastScreen(diag) : null;
+  const screenHtml = screen
+    ? `<div class="diag-screen"><span class="diag-screen-title">Last screen</span>${
+        screen.headline ? `<span class="diag-screen-empty">${esc(screen.headline)}</span>` : ""
+      }${screen.items
+        .map(
+          (it) =>
+            `<div class="diag-screen-row"><span class="diag-screen-label">${esc(it.label)}:</span> ${esc(it.value)}</div>`,
+        )
+        .join("")}</div>`
+    : "";
+  const pre = `<pre class="diag-pre">${esc(lines.join("\n"))}</pre>`;
+  if (opts.inline) {
+    const summary = diagnosticsSummaryLine(diag, timings);
+    return `<div class="${esc(cls)}"><div class="diag-head"><span class="diag-title">Diagnostics</span>${summary ? `<span class="diag-summary">${esc(summary)}</span>` : ""}<button type="button" class="btn btn-ghost btn-xs" data-copy-diag>Copy</button></div>${screenHtml}${pre}</div>`;
+  }
+  return `<details class="${esc(cls)}"${isOpen ? " open" : ""}><summary>Diagnostics</summary>${screenHtml}${pre}</details>`;
 }
 
 
@@ -727,7 +1210,9 @@ export function mergeAndSortActivity(events, runs, limit = 60) {
   const items = [];
   for (const e of events || []) {
     const ts = e.created_at || "";
-    const isChannelSummary = e.account_id === e.channel && (e.status === "ok" || e.status === "completed");
+    const isChannelSummary =
+      (e.account_id === e.channel || e.account_id === `${e.channel}-shadow`) &&
+      (e.status === "ok" || e.status === "completed");
     if (isChannelSummary && runMinuteKeys.has(`${e.channel || ""}|${String(ts).slice(0, 16)}`)) {
       continue;
     }
@@ -742,21 +1227,31 @@ export function mergeAndSortActivity(events, runs, limit = 60) {
     } else if (e.details && typeof e.details === "object" && !Array.isArray(e.details)) {
       parsedDetails = e.details;
     }
-    const diagMeta = parsedDetails
+    const rawReason = String(e.reason || "").trim();
+    const quiet = quietFeedReason(parsedDetails);
+    const summaryReason = quiet ?? summarizeActivityReason(rawReason);
+    const rawError = rawReason && summaryReason && rawReason !== summaryReason ? rawReason : "";
+    const diagMeta = parsedDetails || rawError
       ? {
-          run_id: parsedDetails.run_id || "",
-          runner: parsedDetails.runner || "",
-          window_id: parsedDetails.window_id || "",
+          run_id: parsedDetails?.run_id || "",
+          runner: parsedDetails?.runner || "",
+          window_id: parsedDetails?.window_id || "",
+          error: rawError,
         }
       : null;
+    const rawSource = String(e.account_id || e.channel || "—");
+    const unmappedMatch = rawSource.match(/^unmapped:([^:]+)(?::|$)/i);
+    const sourceLabel = unmappedMatch
+      ? `${capitalize(unmappedMatch[1].replace(/[-_]+/g, " "))} (unmapped)`
+      : rawSource;
     items.push({
       ts,
-      source: e.account_id || e.channel || "—",
+      source: sourceLabel,
       sub: e.actor || "",
       channel: e.channel || "",
       status: e.status || "",
       docs: e.document_count ?? 0,
-      details: e.reason || "—",
+      details: summaryReason || "—",
       diagnostics: parsedDetails?.diagnostics || null,
       timings_s: parsedDetails?.timings_s || null,
       diagMeta,
@@ -799,7 +1294,10 @@ export function parseNumericForSort(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return null;
   const negParen = s.startsWith("(") && s.endsWith(")");
-  let cleaned = s.replace(/[()€$£¥%\s]/g, "").replace(/^(?:CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD)/i, "").replace(/(?:CR|DR)$/i, "");
+  let cleaned = s
+    .replace(/[()€$£¥%\s]/g, "")
+    .replace(/^(?:CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD|CZK|NZD)/i, "")
+    .replace(/(?:CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD|CZK|NZD|CR|DR|pcs?)$/i, "");
   if (!cleaned) return null;
   // EU format like 1.234,56 -> 1234.56
   if (/^[+-]?\d{1,3}(?:\.\d{3})+,\d+$/.test(cleaned) || /^[+-]?\d+,\d+$/.test(cleaned)) {
@@ -814,10 +1312,50 @@ export function parseNumericForSort(raw) {
 
 
 
+export function formatAccountCoverageMeta(cov) {
+  const hasEvidenceThrough = Boolean(cov && Object.prototype.hasOwnProperty.call(cov, "evidence_through"));
+  const through = hasEvidenceThrough
+    ? String(cov.evidence_through || "").trim()
+    : String(cov?.latest_evidence_end || cov?.latest_period_end || "").trim();
+  const hasCloseEnd = Boolean(cov && Object.prototype.hasOwnProperty.call(cov, "latest_close_period_end"));
+  const lastStmt = hasCloseEnd
+    ? String(cov.latest_close_period_end || "").trim()
+    : String(cov?.latest_evidence_end || cov?.latest_period_end || "").trim();
+  // Only an older statement is worth naming; a later date is an export end, not a statement.
+  const lastStatement = (through && lastStmt && lastStmt < through) ? lastStmt : "";
+  // Covered past the last statement (or with no statement yet) only because the portal was checked and had nothing newer.
+  const checkedTo = [cov?.last_clean_check_to, cov?.verified_covered_to].map((v) => String(v || "").trim());
+  const basis = (through && checkedTo.includes(through) && (!lastStmt || lastStmt < through)) ? "checked" : "";
+  return { coveredTo: through || "—", lastStatement, basis };
+}
+
+export function formatAttentionBreakdown(missingCount, dueCount, feedIssueCount = 0) {
+  const parts = [];
+  const m = Number(missingCount || 0);
+  const d = Number(dueCount || 0);
+  const f = Number(feedIssueCount || 0);
+  if (m > 0) parts.push(`${m} missing`);
+  if (d > 0) parts.push(`${d} due`);
+  if (f > 0) parts.push(`${f} feed ${f === 1 ? "issue" : "issues"}`);
+  return parts.length ? parts.join(" · ") : "All up to date";
+}
+
+export function setPageTitle(viewTitle = "") {
+  if (typeof document === "undefined") return;
+  const clean = String(viewTitle || "").trim();
+  document.title = clean ? `${clean} — Accounts Library` : "Accounts Library";
+}
+
 export function persistDismissedJobIds() {
   try {
-    sessionStorage.setItem("al_dismissed_jobs", JSON.stringify(Array.from(state.dismissedJobIds)));
-  } catch { /* ignore */ }
+    const arr = Array.from(state.dismissedJobIds).slice(-100);
+    state.dismissedJobIds = new Set(arr);
+    localStorage.setItem("al_dismissed_jobs", JSON.stringify(arr));
+  } catch {
+    try {
+      sessionStorage.setItem("al_dismissed_jobs", JSON.stringify(Array.from(state.dismissedJobIds).slice(-100)));
+    } catch { /* ignore */ }
+  }
 }
 
 export function renderRedlineDiffHtml(diff, curDoc, prevId) {
@@ -877,16 +1415,71 @@ export function isSafeSameOriginUrl(rawUrl, origin = (typeof window !== "undefin
 }
 
 const _modalStack = [];
+let _modalFocusTrapBound = false;
+
+function _focusableInModal(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return [];
+  return Array.from(
+    root.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+  ).filter((el) => !el.closest(".hidden") && el.offsetParent !== null);
+}
+
+function _ensureModalFocusTrap() {
+  if (_modalFocusTrapBound || typeof document === "undefined") return;
+  _modalFocusTrapBound = true;
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || _modalStack.length === 0) return;
+    let topEl = null;
+    for (let i = _modalStack.length - 1; i >= 0; i -= 1) {
+      const el = document.getElementById(_modalStack[i].id);
+      if (el && !el.classList.contains("hidden")) {
+        topEl = el;
+        break;
+      }
+    }
+    if (!topEl) return;
+    const focusables = _focusableInModal(topEl);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (document.activeElement === first || !topEl.contains(document.activeElement)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !topEl.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+function _restoreFocus(opener) {
+  if (!opener || typeof opener.focus !== "function") return;
+  if (typeof document !== "undefined" && !document.contains(opener)) return;
+  try {
+    opener.focus();
+  } catch {
+    // ignore focus errors on detached/unfocusable elements
+  }
+}
 
 export function pushModal(id, closeFn) {
-  const idx = _modalStack.findIndex((m) => m.id === id);
-  if (idx >= 0) _modalStack.splice(idx, 1);
-  _modalStack.push({ id, closeFn });
+  _ensureModalFocusTrap();
+  const existingIdx = _modalStack.findIndex((m) => m.id === id);
+  const existingOpener = existingIdx >= 0 ? _modalStack[existingIdx].opener : null;
+  if (existingIdx >= 0) _modalStack.splice(existingIdx, 1);
+  const opener = existingOpener || (typeof document !== "undefined" ? document.activeElement : null);
+  _modalStack.push({ id, closeFn, opener });
 }
 
 export function popModal(id) {
   const idx = _modalStack.findIndex((m) => m.id === id);
-  if (idx >= 0) _modalStack.splice(idx, 1);
+  if (idx < 0) return;
+  const [removed] = _modalStack.splice(idx, 1);
+  if (_modalStack.length === 0 && removed?.opener) {
+    _restoreFocus(removed.opener);
+  }
 }
 
 export function closeTopModal() {
@@ -895,8 +1488,579 @@ export function closeTopModal() {
     const el = typeof document !== "undefined" ? document.getElementById(top.id) : null;
     if (!el || !el.classList.contains("hidden")) {
       top.closeFn();
+      if (_modalStack.length === 0 && top.opener) {
+        _restoreFocus(top.opener);
+      }
       return true;
     }
   }
   return false;
+}
+
+export function highlightTermsInHtml(html, query) {
+  const raw = String(query || "").trim();
+  if (!html || raw.length < 2) return html;
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedFull = esc(raw);
+  const tokens = Array.from(
+    new Set(
+      raw
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+    )
+  ).sort((a, b) => b.length - a.length);
+  const alternatives = [escapedFull, ...tokens.map((t) => esc(t))];
+  const uniqAlts = Array.from(new Set(alternatives)).filter((a) => a.length >= 2);
+  if (!uniqAlts.length) return html;
+  // Match HTML entities intact so searching "amp" or "lt" never corrupts "&amp;" or "&lt;".
+  const tokenRe = new RegExp(`(&(?:#\\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)|(${uniqAlts.map(escapeRe).join("|")})`, "gi");
+  return String(html)
+    .split(/(<[^>]+>)/g)
+    .map((part) => {
+      if (!part || part.startsWith("<")) return part;
+      return part.replace(tokenRe, (full, entity, match) => {
+        if (entity) return entity;
+        return `<mark class="proof-mark hit-mark">${match}</mark>`;
+      });
+    })
+    .join("");
+}
+
+// ---- Account Activity ---------------------------------------------------------------------------
+// One account's history, newest day first: its own capture events (repeats grouped), documents as they
+// were added (attached to the sync that brought them when one did), and the shared feed's routine
+// checks folded into one line per day. The latest failure with no success after it is lifted out as
+// the attention card.
+
+const ACTIVITY_OK = new Set(["ok", "completed", "success"]);
+const ACTIVITY_ERR = new Set(["error", "failed", "login_timeout", "timeout"]);
+const ACTIVITY_WARN = new Set(["partial", "quiet_warning"]);
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function activityTone(status) {
+  const st = String(status || "").toLowerCase();
+  if (ACTIVITY_OK.has(st)) return "ok";
+  if (ACTIVITY_ERR.has(st)) return "err";
+  if (ACTIVITY_WARN.has(st)) return "warn";
+  return "muted";
+}
+
+const TECHNICAL_ERROR_LABELS = {
+  pypdf_missing: "Could not check the PDF",
+  zip_no_pdf_members: "Statement archive contained no PDF",
+  invalid_pdf: "Downloaded PDF was invalid",
+  period_mismatch: "Downloaded statement was for a different period",
+  generate_timeout: "Bank took too long to generate the report",
+  viewer_timeout: "Bank document viewer timed out",
+  download_timeout: "Download timed out",
+};
+
+const FILE_ERROR_PREFIX_RE = /^[a-zA-Z0-9._-]+\.(?:pdf|zip|csv|json|xlsx?|txt|html?):\s+(.+)$/;
+const BROWSE_WRAPPER_RE = /^browse(?:\s+relay\s+tool)?\s+[a-z0-9_-]+(?:\s+--[a-z0-9_-]+)?\s+failed(?::\s*|\s*(?=\r?\n|$))/i;
+const BROWSE_TAB_LINE_RE = /^tab:\s*\S+$/i;
+const JS_STACK_LINE_RE = /^\s+at\s+/;
+
+function unwrapTransportError(raw) {
+  let text = String(raw ?? "").trim();
+  if (!text) return "";
+  text = text.replace(BROWSE_WRAPPER_RE, "").trim();
+  const lines = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (JS_STACK_LINE_RE.test(rawLine)) break;
+    const trimmed = rawLine.trim();
+    if (!trimmed || BROWSE_TAB_LINE_RE.test(trimmed)) continue;
+    lines.push(trimmed);
+  }
+  return lines[0] || "";
+}
+
+/** Turn runner error strings into plain language (drop transport framing, Python reprs, CSS selectors, and float noise). */
+export function humanizeJobError(raw) {
+  let msg = unwrapTransportError(raw);
+  if (!msg) return "";
+  if (/^TimeoutError$/i.test(msg)) return "Timed out waiting for the bank page";
+  msg = msg.replace(/^(?:[A-Za-z]*Error|Exception):\s*/, "");
+  // Collapse Playwright / browse selector-wait timeouts into plain language (raw selector stays in Diagnostics).
+  const browseWait = msg.match(/^Timed out after (\d+)\s*ms waiting for\b/i);
+  if (browseWait) {
+    const secs = Math.max(1, Math.round(Number(browseWait[1]) / 1000));
+    return `Timed out waiting for the bank page (${secs} s)`;
+  }
+  const pwWait = msg.match(/^(?:(?:Page|Locator|Frame)\.[^:]+:\s*)?Timeout\s+(\d+)\s*ms\s+exceeded\b/i);
+  if (pwWait) {
+    const secs = Math.max(1, Math.round(Number(pwWait[1]) / 1000));
+    return `Timed out waiting for the bank page (${secs} s)`;
+  }
+  // Unwrap "<filename>: <technical_code>: ..." emitted by stage.add() validators.
+  const fileMatch = msg.match(FILE_ERROR_PREFIX_RE);
+  const candidate = fileMatch ? fileMatch[1].trim() : msg;
+  const codeMatch = candidate.match(/^([a-z][a-z0-9_-]*)(?::|$)/);
+  // Providers may prefix a shared code with their own id ("<provider>_zip_no_pdf_members").
+  const code = codeMatch && (Object.hasOwn(TECHNICAL_ERROR_LABELS, codeMatch[1]) ? codeMatch[1] : codeMatch[1].replace(/^[a-z0-9-]+?_/, ""));
+  if (code && Object.hasOwn(TECHNICAL_ERROR_LABELS, code)) {
+    return TECHNICAL_ERROR_LABELS[code];
+  }
+  msg = msg.replace(/\(\(([^()]*)\)\)|\(([^()]*,\s*)\)/g, (_m, a, b) => {
+    const items = String(a ?? b ?? "").match(/['"]([^'"]+)['"]/g) || [];
+    const clean = items.map((x) => x.slice(1, -1)).filter(Boolean);
+    return clean.length ? `(${clean.join(" or ")})` : "";
+  });
+  msg = msg.replace(/(\d+)\.0s\b/g, "$1 s").replace(/(\d+\.\d)\d*s\b/g, "$1 s");
+  return msg.replace(/\s{2,}/g, " ").trim();
+}
+
+const URL_START_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+// "month-not-available:December 2026" -> "Month not available: December 2026"; prose passes through.
+export function humanizeActivityReason(reason) {
+  let s = String(reason || "").trim().replace(/\s*\(\d+ runs?\)\s*$/, "");
+  s = s.replace(/^([a-z_]+(?:-[a-z_]+)*)(:(?!\/\/)|$)/, (_m, code, colon) => code.replace(/[-_]/g, " ") + (colon ? ": " : ""));
+  s = s.replace(/:\s{2,}/, ": ");
+  return s && !URL_START_RE.test(s) ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+// A bank feed that has sent nothing for a while, from the event's structured details (not its prose).
+export function quietFeedReason(details, { titled = false } = {}) {
+  if (details?.kind !== "synci_max_quiet_exceeded") return null;
+  const since = /^\d{4}-\d{2}-\d{2}/.test(String(details.since || "")) ? String(details.since).slice(0, 10) : "";
+  if (since) return titled ? `Nothing new since ${since}` : `The bank feed sent no new data since ${since}`;
+  return titled ? "" : "The bank feed sent no new data";
+}
+
+const ACTIVITY_REASON_MAX = 140;
+const PER_ITEM_RE = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\s+(\d{4})-(\d{2}):\s*(.+)$/;
+
+function capitalize(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
+}
+
+/**
+ * One readable line for a sync's reason. Runner output is cut to its first line and stripped of Python
+ * reprs; a per-item list ("current-csv 2026-09: msg; savings-pdf 2026-10: msg") is grouped by message
+ * ("Msg: current CSV Sep, savings PDF Oct"). The full text stays in the row's tooltip.
+ */
+export function summarizeActivityReason(raw) {
+  const full = String(raw || "").trim();
+  if (!full) return "";
+  const first = full.split(/\r?\n/)[0].trim();
+  const parts = first.split(/;\s+/);
+  let out;
+  if (parts.length > 1 && parts.every((p) => PER_ITEM_RE.test(p))) {
+    const groups = new Map();
+    for (const p of parts) {
+      const [, artifact, , mm, msg] = p.match(PER_ITEM_RE);
+      const text = humanizeJobError(msg).replace(/\s*\((?:\.[a-z0-9]+(?: or )?)+\)/gi, "").replace(/\s{2,}/g, " ").trim();
+      const fmt = (artifact.match(/-(csv|pdf|xls|xlsx|json|zip)$/i) || [])[1] || "";
+      const base = fmt ? artifact.slice(0, -(fmt.length + 1)) : artifact;
+      const key = `${base.replace(/-/g, " ")} ${MONTH_NAMES[Number(mm) - 1] || mm}`;
+      if (!groups.has(text)) groups.set(text, new Map());
+      const items = groups.get(text);
+      if (!items.has(key)) items.set(key, []);
+      if (fmt && !items.get(key).includes(fmt.toUpperCase())) items.get(key).push(fmt.toUpperCase());
+    }
+    out = [...groups].map(([text, items]) => {
+      const list = [...items].map(([key, fmts]) => {
+        const sp = key.lastIndexOf(" ");
+        return fmts.length ? `${key.slice(0, sp)} ${fmts.join("/")}${key.slice(sp)}` : key;
+      });
+      return `${capitalize(text)}: ${list.join(", ")}`;
+    }).join("; ");
+  } else {
+    out = humanizeActivityReason(humanizeJobError(full));
+  }
+  if (!URL_START_RE.test(out)) out = capitalize(out);
+  return out.length > ACTIVITY_REASON_MAX ? `${out.slice(0, ACTIVITY_REASON_MAX - 1).trimEnd()}…` : out;
+}
+
+// Skip reason codes from statement-fetch, in words. Unknown codes are spelled out as they are.
+const SKIP_LABELS = {
+  already_held: "already on file",
+  "no-movements": "no transactions",
+  "no-documents": "no documents",
+  "no-export-button": "nothing to export",
+  "month-not-available": "month not out yet",
+  download_timeout: "download timed out",
+  session_budget: "ran out of time",
+  budget_truncated: "ran out of time",
+  empty: "no activity",
+  "empty:no-activity": "no activity",
+  "empty:before-history": "before account opened",
+  "empty:hub-not-active": "not in the app",
+  "empty:item-missing": "not in the app",
+  "year-tab-missing": "year not listed",
+  off_page_click_unavailable: "needs manual download",
+  pypdf_missing: "could not check the PDF",
+};
+
+function skipReasonLabel(reason) {
+  const s = String(reason || "").trim();
+  const sub = s.match(/^([a-z_]+(?:-[a-z_]+)*:[a-z_]+(?:-[a-z_]+)*)$/);
+  if (sub && SKIP_LABELS[sub[1]]) return SKIP_LABELS[sub[1]];
+  const code = s.match(/^([a-z_]+(?:-[a-z_]+)*)(?::|$)/);
+  if (code && SKIP_LABELS[code[1]]) return SKIP_LABELS[code[1]];
+  const label = code ? code[1].replace(/[-_]/g, " ") : s.split(/\r?\n/)[0];
+  return (label || "other").toLowerCase();
+}
+
+/** "Skipped 4: 2 already held, 1 no movements, 1 download timeout" from a sync's details.skipped. */
+export function activitySkippedSummary(skipped) {
+  if (!Array.isArray(skipped)) return "";
+  const entries = skipped.filter((s) => s && typeof s === "object");
+  if (!entries.length) return "";
+  const counts = new Map();
+  for (const s of entries) {
+    const label = skipReasonLabel(s.reason);
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  const parts = [...counts].sort((a, b) => b[1] - a[1]).map(([label, n]) => `${n} ${label}`);
+  return `Skipped ${entries.length}: ${parts.join(", ")}`;
+}
+
+// Repeats of one failure differ only in counts, durations and timestamps.
+function activityReasonKey(reason) {
+  return String(reason || "")
+    .replace(/\bsince \S+/gi, "")
+    .replace(/\d+(?:\.\d+)?/g, "#")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function activityDayKey(dt) {
+  return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+}
+
+export function activityDayLabel(dayKey, now = new Date()) {
+  const today = activityDayKey(now);
+  const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (dayKey === today) return "Today";
+  if (dayKey === activityDayKey(y)) return "Yesterday";
+  const [yy, mm, dd] = dayKey.split("-").map(Number);
+  const dt = new Date(yy, mm - 1, dd);
+  const base = `${WEEKDAY_NAMES[dt.getDay()]} ${dd} ${MONTH_NAMES[mm - 1]}`;
+  return yy === now.getFullYear() ? base : `${base} ${yy}`;
+}
+
+export function activityClock(iso) {
+  const dt = new Date(iso);
+  return Number.isNaN(dt.getTime()) ? "" : `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+}
+
+function parseActivityDetails(e) {
+  if (e && e.details && typeof e.details === "object" && !Array.isArray(e.details)) return e.details;
+  if (typeof e?.details_json === "string" && e.details_json.trim()) {
+    try {
+      const obj = JSON.parse(e.details_json);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+export function activityEventTitle(status, channelLabel, docs = 0, { budgetPaused = false } = {}) {
+  const st = String(status || "").toLowerCase();
+  const src = channelLabel || "Sync";
+  if (ACTIVITY_OK.has(st)) return docs > 0 ? `${src} · ${plural(docs, "new document")}` : `${src} · checked, nothing new`;
+  if (st === "login_timeout") return `${src} · sign-in timed out`;
+  if (st === "timeout") return `${src} · timed out`;
+  if (ACTIVITY_ERR.has(st)) return `${src} · sync failed`;
+  if (st === "partial") {
+    const partialLabel = budgetPaused ? "paused at session limit" : "partly failed";
+    return docs > 0 ? `${src} · ${partialLabel}, ${plural(docs, "new document")}` : `${src} · ${partialLabel}`;
+  }
+  if (st === "quiet_warning") return `${src} · no new data`;
+  if (st === "skipped") return `${src} · skipped`;
+  if (st === "empty") return `${src} · nothing found`;
+  if (st === "cancelled" || st === "canceled") return `${src} · cancelled`;
+  return `${src} · ${humanizeActivityReason(st) || "event"}`;
+}
+
+// "Broker report · Oct 2026": a period tells same-named documents apart.
+function activityDocTitle(d) {
+  const title = humanizeDocTitle(d) || d.document_id;
+  if (d.artifact_family === "synci_capture" || !d.period_end) return title;
+  const period = fmtPeriod(d, "");
+  return period && !title.includes(period) ? `${title} · ${period}` : title;
+}
+
+export function buildAccountActivity({
+  events = [],
+  runs = [],
+  arrivals = [],
+  account = null,
+  manualChannels = [],
+  now = new Date(),
+  maxDays = 14,
+} = {}) {
+  const chLabel = (ch) => fmtChannel(ch, account);
+  const acctId = String(account?.account_id || "");
+  const parsed = (events || [])
+    .filter((e) => e && e.created_at)
+    .map((e) => ({ e, details: parseActivityDetails(e), status: String(e.status || "").toLowerCase() }));
+  // Older syncs also wrote one row per skipped item next to their own row. Fold such a row into that
+  // sync (same channel, written within a few seconds); syncs that predate details.skipped get their
+  // skip list from the folded rows.
+  const syncs = parsed.filter((p) => p.status !== "skipped");
+  const folded = new Map();
+  const foldInto = (p) => {
+    if (p.status !== "skipped") return null;
+    const t = Date.parse(p.e.created_at);
+    let best = null;
+    for (const s of syncs) {
+      if (s.e.channel !== p.e.channel) continue;
+      const dt = Math.abs(Date.parse(s.e.created_at) - t);
+      if (dt <= 5000 && (!best || dt < best.dt)) best = { s, dt };
+    }
+    return best ? best.s : null;
+  };
+  const kept = [];
+  for (const p of parsed) {
+    const sync = foldInto(p);
+    if (!sync) {
+      kept.push(p);
+      continue;
+    }
+    if (!folded.has(sync)) folded.set(sync, []);
+    folded.get(sync).push(p.details && typeof p.details === "object" ? p.details : { reason: p.e.reason });
+  }
+  const evs = kept
+    .map((p) => {
+      const { e, details, status } = p;
+      const skippedList = Array.isArray(details?.skipped) ? details.skipped : folded.get(p);
+      const reasonFull = String(e.reason || "").trim();
+      // The row title already says a quiet feed sent no new data.
+      const reason = quietFeedReason(details, { titled: true }) ?? summarizeActivityReason(reasonFull);
+      const rawError = reasonFull && reason && reasonFull !== reason ? reasonFull : "";
+      const hasErrors = Boolean(reasonFull) || (Array.isArray(details?.errors) && details.errors.length > 0);
+      const budgetPaused = status === "partial" && !hasErrors;
+      // A sync's committed-file list, trimmed by the server to this account: count only new files.
+      const total = Math.max(0, Number(e.document_count || 0));
+      const list = Array.isArray(details?.documents) && details.documents.some((d) => d && typeof d === "object" && "created" in d)
+        ? details.documents
+        : null;
+      const here = list && acctId
+        ? list.filter((d) => d?.created === true && String(d?.account_id || "") === acctId).length
+        : total;
+      return {
+        kind: "event",
+        ts: e.created_at,
+        tsFirst: e.created_at,
+        count: 1,
+        status,
+        budgetPaused,
+        tone: activityTone(status),
+        channel: e.channel || "",
+        actor: e.actor || "",
+        reason,
+        reasonFull,
+        reasonKey: activityReasonKey(reason),
+        skippedSummary: status === "skipped" ? "" : activitySkippedSummary(skippedList),
+        docs: here,
+        countsKnown: Boolean(list && acctId),
+        docIds: list && acctId
+          ? new Set(list.filter((d) => d?.created === true && String(d?.account_id || "") === acctId && d?.document_id).map((d) => String(d.document_id)))
+          : null,
+        documents: [],
+        diagnostics: details?.diagnostics || null,
+        timings_s: details?.timings_s || null,
+        diagMeta: details || rawError
+          ? {
+              run_id: details?.run_id || "",
+              runner: details?.runner || "",
+              window_id: details?.window_id || "",
+              error: rawError,
+            }
+          : null,
+      };
+    })
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+
+  // Files unpacked from an archive belong to the archive's row, not a row of their own.
+  const arrivalIds = new Set((arrivals || []).map((d) => d?.document_id).filter(Boolean));
+  const unpacked = new Map();
+  for (const d of arrivals || []) {
+    const parent = d?.parent_document_id;
+    if (parent && arrivalIds.has(parent)) unpacked.set(parent, (unpacked.get(parent) || 0) + 1);
+  }
+  const docs = (arrivals || [])
+    .filter((d) => d && d.captured_at && d.document_id && !(d.parent_document_id && arrivalIds.has(d.parent_document_id)))
+    .map((d) => ({
+      id: d.document_id,
+      title: unpacked.has(d.document_id)
+        ? `${activityDocTitle(d)} · ${plural(unpacked.get(d.document_id), "file")} inside`
+        : activityDocTitle(d),
+      ts: d.captured_at,
+      channel: d.channel || "",
+      used: false,
+    }))
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+
+  // Documents a sync reported belong to that sync's row: by id when it listed them, otherwise (older
+  // syncs) those added up to 45 minutes before it finished, never a manual upload.
+  for (const ev of evs) {
+    if (!ev.docIds?.size) continue;
+    for (const d of docs) {
+      if (!d.used && ev.docIds.has(d.id)) {
+        d.used = true;
+        ev.documents.push(d);
+      }
+    }
+  }
+  for (const ev of evs) {
+    if (ev.docIds?.size || ev.docs <= 0 || (ev.tone !== "ok" && ev.status !== "partial")) continue;
+    const end = Date.parse(ev.ts) + 5 * 60_000;
+    const start = Date.parse(ev.ts) - 45 * 60_000;
+    for (const d of docs) {
+      if (ev.documents.length >= ev.docs) break;
+      const t = Date.parse(d.ts);
+      if (!d.used && t >= start && t <= end && (d.channel !== "upload" || ev.channel === "upload")) {
+        d.used = true;
+        ev.documents.push(d);
+      }
+    }
+  }
+  // Older syncs recorded only their total. When fewer of its documents arrived in this account, the
+  // rest were filed elsewhere or already on file: which one is unknown, so claim only what arrived here
+  // (unless the arrival list was cut short).
+  const arrivalsComplete = (arrivals || []).length < 200;
+  const oldestArrival = docs.length ? docs[docs.length - 1].ts : "";
+  for (const ev of evs) {
+    if (ev.countsKnown || !acctId || ev.docs <= 0 || ev.documents.length >= ev.docs) continue;
+    if (!arrivalsComplete && String(ev.ts) <= String(oldestArrival)) continue;
+    ev.unplaced = ev.docs - ev.documents.length;
+    ev.docs = ev.documents.length;
+  }
+
+  // Attention: the newest failure, unless a success or a new document came after it.
+  let attention = null;
+  const newestErrIdx = evs.findIndex((e) => e.tone === "err");
+  if (newestErrIdx >= 0) {
+    const err = evs[newestErrIdx];
+    const okAfter = evs.slice(0, newestErrIdx).some((e) => e.tone === "ok");
+    const docAfter = docs.some((d) => String(d.ts) > String(err.ts));
+    if (!okAfter && !docAfter) {
+      let failures = 0;
+      for (const e of evs.slice(newestErrIdx)) {
+        if (e.tone === "ok") break;
+        if (e.tone === "err") failures += 1;
+      }
+      attention = {
+        ts: err.ts,
+        title: activityEventTitle(err.status, chLabel(err.channel)),
+        reason: err.reason,
+        failures,
+      };
+    }
+  }
+
+  const manual = new Set((manualChannels || []).map((c) => String(c).toLowerCase()));
+  const acctChannel = String(account?.channel || "").toLowerCase();
+  const acctProvider = account?.provider || "";
+  const sharedRuns = (runs || []).filter((r) => {
+    const ch = String(r.channel || "").toLowerCase();
+    if (manual.has(ch)) return false;
+    // The shadow collector only cross-checks the live one; it never adds documents.
+    if (/shadow/i.test(String(r.provider || "")) || /shadow/i.test(String(r.actor || ""))) return false;
+    return (acctChannel && ch === acctChannel) || (acctProvider && r.provider === acctProvider);
+  });
+
+  const days = new Map();
+  const dayOf = (ts) => {
+    const dt = new Date(ts);
+    if (Number.isNaN(dt.getTime())) return null;
+    const key = activityDayKey(dt);
+    if (!days.has(key)) days.set(key, { key, items: [] });
+    return days.get(key);
+  };
+
+  // Events, newest first; a run of the same outcome with no documents becomes one row.
+  let prev = null;
+  for (const ev of evs) {
+    const day = dayOf(ev.ts);
+    if (!day) continue;
+    if (
+      prev && prev.day === day && ev.docs === 0 && prev.item.docs === 0 && !ev.unplaced && !prev.item.unplaced
+      && prev.item.status === ev.status && prev.item.reasonKey === ev.reasonKey && prev.item.channel === ev.channel
+    ) {
+      prev.item.count += 1;
+      prev.item.tsFirst = ev.ts;
+      continue;
+    }
+    const item = { ...ev };
+    day.items.push(item);
+    prev = { day, item };
+  }
+
+  // Documents no sync row claimed: one row per day and channel.
+  const arrivalGroups = new Map();
+  for (const d of docs) {
+    if (d.used) continue;
+    const day = dayOf(d.ts);
+    if (!day) continue;
+    const key = `${day.key}|${d.channel}`;
+    let item = arrivalGroups.get(key);
+    if (!item) {
+      item = { kind: "arrival", ts: d.ts, tsFirst: d.ts, count: 0, channel: d.channel, tone: "ok", documents: [] };
+      arrivalGroups.set(key, item);
+      day.items.push(item);
+    }
+    item.count += 1;
+    item.tsFirst = d.ts;
+    item.documents.push(d);
+  }
+
+  // The shared feed's routine checks: one line per day and channel.
+  const checkGroups = new Map();
+  for (const r of sharedRuns) {
+    const ts = r.finished_at || r.started_at;
+    if (!ts) continue;
+    const day = dayOf(ts);
+    if (!day) continue;
+    const key = `${day.key}|${r.channel || ""}`;
+    let item = checkGroups.get(key);
+    if (!item) {
+      item = { kind: "checks", ts, tsFirst: ts, count: 0, failed: 0, newDocs: 0, channel: r.channel || "", tone: "muted" };
+      checkGroups.set(key, item);
+      day.items.push(item);
+    }
+    item.count += 1;
+    if (String(ts) > String(item.ts)) item.ts = ts;
+    if (String(ts) < String(item.tsFirst)) item.tsFirst = ts;
+    item.newDocs += Math.max(0, Number(r.document_count || 0));
+    // Only a check that ended in failure counts; a run still going or cut off by a restart is not one.
+    const st = String(r.status || "").toLowerCase();
+    if (st === "failed" || st === "error") {
+      item.failed += 1;
+      const err = r.details && typeof r.details === "object" ? r.details.error : "";
+      if (err && (!item.lastErrorTs || String(ts) > item.lastErrorTs)) {
+        item.lastErrorTs = String(ts);
+        item.lastError = summarizeActivityReason(err);
+      }
+    }
+  }
+  for (const item of checkGroups.values()) if (item.failed > 0) item.tone = "warn";
+
+  const allDays = [...days.values()]
+    .filter((d) => d.items.length)
+    .sort((a, b) => b.key.localeCompare(a.key));
+  for (const d of allDays) {
+    d.label = activityDayLabel(d.key, now);
+    d.items.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+  }
+  return {
+    attention,
+    days: allDays.slice(0, Math.max(1, maxDays)),
+    hiddenDays: Math.max(0, allDays.length - Math.max(1, maxDays)),
+  };
 }

@@ -24,11 +24,13 @@ from accounts_library.policy import classify_artifact_family, parse_period_range
 from accounts_library.sources.base import AccountSource, IngestBatch, IngestItem
 from accounts_library.sources.portfolio_flex import PortfolioFlexExportSource
 from accounts_library.sources.synci import (
+    SYNCI_MAX_PAGES,
     LocalDirectorySynciTransport,
     SynciApiTransport,
     SynciSource,
     load_synci_routes_file,
     parse_synci_routes,
+    validate_synci_max_pages,
 )
 
 log = logging.getLogger("accounts_library.sources_config")
@@ -204,22 +206,93 @@ def _build_synci_source(
 
     transport_kind = str(entry.get("transport") or "").strip().lower()
     raw_dir = str(entry.get("directory") or entry.get("path") or "").strip()
-    raw_token = str(entry.get("token") or "").strip()
-    token_env = str(entry.get("token_env") or "").strip()
-    if not raw_token and token_env:
-        raw_token = str(src_env.get(token_env) or "").strip()
+
+    raw_token_val = entry.get("token")
+    tokens: list[str] = []
+    if isinstance(raw_token_val, str):
+        if raw_token_val.strip():
+            tokens.append(raw_token_val.strip())
+    elif isinstance(raw_token_val, list):
+        for item in raw_token_val:
+            tok = str(item or "").strip()
+            if tok:
+                tokens.append(tok)
+    elif raw_token_val is not None:
+        raise ValueError(f"Synci source {name!r} 'token' must be a string or list of strings.")
+
+    raw_token_env = entry.get("token_env")
+    token_env_names: list[str] = []
+    if isinstance(raw_token_env, str):
+        if raw_token_env.strip():
+            token_env_names.append(raw_token_env.strip())
+    elif isinstance(raw_token_env, list):
+        for item in raw_token_env:
+            env_name = str(item or "").strip()
+            if env_name:
+                token_env_names.append(env_name)
+    elif raw_token_env is not None:
+        raise ValueError(f"Synci source {name!r} 'token_env' must be a string or list of strings.")
+
+    missing_envs: list[str] = []
+    if not tokens and token_env_names:
+        for env_name in token_env_names:
+            val = str(src_env.get(env_name) or "").strip()
+            if val:
+                tokens.append(val)
+            else:
+                missing_envs.append(env_name)
 
     if not transport_kind:
-        transport_kind = "api" if (raw_token or token_env) and not raw_dir else "directory"
+        transport_kind = "api" if (tokens or token_env_names) and not raw_dir else "directory"
+
+    raw_shadow = entry.get("shadow", False)
+    if not isinstance(raw_shadow, bool):
+        raise ValueError(
+            f"Synci source {name!r} 'shadow' must be a boolean (true/false), not {type(raw_shadow).__name__}."
+        )
+    shadow = raw_shadow
+    if shadow and name == "synci":
+        raise ValueError(
+            "Synci shadow source cannot be named 'synci' (reserved for the live/implicit directory source)."
+        )
+    raw_compare_dir = str(entry.get("compare_dir") or "").strip()
+    compare_path: Path | None = None
+    if shadow:
+        if transport_kind != "api":
+            raise ValueError(
+                f"Synci source {name!r} with 'shadow: true' is only valid with transport 'api', not {transport_kind!r}."
+            )
+        if not raw_compare_dir:
+            raise ValueError(
+                f"Synci shadow source {name!r} requires 'compare_dir'."
+            )
+        compare_path = Path(raw_compare_dir)
+        if not compare_path.is_absolute():
+            compare_path = base_dir / compare_path
+    elif raw_compare_dir:
+        compare_path = Path(raw_compare_dir)
+        if not compare_path.is_absolute():
+            compare_path = base_dir / compare_path
 
     if transport_kind == "api":
-        if not raw_token:
+        if missing_envs:
+            raise ValueError(
+                f"Synci API source {name!r} is missing populated token_env: {', '.join(missing_envs)}."
+            )
+        if not tokens:
             raise ValueError(f"Synci API source {name!r} requires 'token' or populated 'token_env'.")
+        raw_max_pages = entry.get("max_pages", SYNCI_MAX_PAGES)
+        max_pages = validate_synci_max_pages(
+            SYNCI_MAX_PAGES if raw_max_pages is None else raw_max_pages,
+            source_name=name,
+        )
         transport: Any = SynciApiTransport(
-            raw_token,
+            tokens,
             base_url=str(entry.get("base_url") or "https://api.synci.io/api/v1"),
             window_days=int(entry.get("window_days", 45)),
             overlap_days=int(entry.get("overlap_days", 1)),
+            max_quiet_days=int(entry.get("max_quiet_days", 3)),
+            max_pages=max_pages,
         )
     elif transport_kind == "directory":
         if not raw_dir:
@@ -231,6 +304,9 @@ def _build_synci_source(
     else:
         raise ValueError(f"Unsupported synci transport {transport_kind!r} for source {name!r}.")
 
+    raw_min_interval = entry.get("min_interval_hours")
+    min_interval_hours = float(raw_min_interval) if raw_min_interval is not None else None
+
     return SynciSource(
         transport,
         routes=routes,
@@ -239,6 +315,9 @@ def _build_synci_source(
         max_quiet_runs=int(entry.get("max_quiet_runs", 3)),
         max_quiet_hours=float(entry.get("max_quiet_hours", 72.0)),
         quiet_alert_cooldown_hours=float(entry.get("quiet_alert_cooldown_hours", 24.0)),
+        min_interval_hours=min_interval_hours,
+        shadow=shadow,
+        compare_dir=compare_path,
         vault_prefix=str(entry.get("vault_prefix") or "synci-captures"),
         name=name,
     )
@@ -345,7 +424,16 @@ def load_sources_config(
         src_type = str(entry.get("type") or "").strip().lower()
         if not src_type:
             raise ValueError(f"Source entry {entry!r} is missing required 'type'.")
-        name = str(entry.get("name") or src_type).strip()
+        raw_shadow = entry.get("shadow", False)
+        if src_type == "synci" and "shadow" in entry and not isinstance(raw_shadow, bool):
+            raise ValueError(
+                f"Synci source {entry.get('name') or 'synci'!r} 'shadow' must be a boolean (true/false), "
+                f"not {type(raw_shadow).__name__}."
+            )
+        default_name = "synci-shadow" if (src_type == "synci" and raw_shadow is True) else src_type
+        name = str(entry.get("name") or default_name).strip()
+        if name in sources:
+            raise ValueError(f"Duplicate source name {name!r} in sources.yaml.")
         ledger_id = str(entry.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
 
         if src_type == "synci":

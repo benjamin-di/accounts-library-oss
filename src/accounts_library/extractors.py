@@ -40,10 +40,15 @@ PREVIEW_DEFAULT_ROWS = 250
 PREVIEW_MAX_ROWS = 500
 PREVIEW_MAX_JSON_BYTES = 262_144
 _NUMERIC_CELL_RE = re.compile(
-    r"^[(\s+-]*(?:[€$£¥]|CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD)?\s*"
-    r"(?:\d{1,3}(?:[.,'\s]\d{3})+|\d+)(?:[.,]\d+)?\s*(?:%|CR|DR|[€$£¥])?[)\s]*$",
+    r"^[(\s+-]*(?:[€$£¥]|CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD|CZK|NZD)?\s*"
+    r"(?:\d{1,3}(?:[.,'\s]\d{3})+|\d+)(?:[.,]\d+)?\s*"
+    r"(?:%|CR|DR|pcs?|[€$£¥]|CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD|CZK|NZD)?[)\s]*$",
     re.IGNORECASE,
 )
+_DATE_LIKE_CELL_RE = re.compile(
+    r"^(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})"
+)
+_LEADING_DIGIT_RE = re.compile(r"^[+-]?\d")
 WHX1_MAGIC = b"WHX1"
 WHX1_END = b"WHX1-END"
 WHX1_MAX_BYTES = 64 * 1024 * 1024
@@ -259,6 +264,185 @@ def _extract_csv(data: bytes, filename: str) -> list[ExtractedPart]:
     return [ExtractedPart(locator="table", title=filename, markdown=body)]
 
 
+def _synci_balance_sort_key(bal: dict[str, Any]) -> tuple[str, str, int, str]:
+    """Order Synci balance entries by (created_at, reference_date, numeric_id, str_id)."""
+    created = str(bal.get("created_at") or "")
+    ref = str(bal.get("reference_date") or "")
+    raw_id = str(bal.get("id") or "")
+    num_id = int(raw_id) if raw_id.isdigit() else -1
+    return (created, ref, num_id, raw_id)
+
+
+def _dedup_synci_balances(
+    raw_accounts: Any,
+    raw_balances: Any,
+) -> list[dict[str, Any]]:
+    """Return the latest balance per (account_id, currency, balance_type) preserving account order."""
+    if not isinstance(raw_balances, dict):
+        return []
+    acct_list = [a for a in (raw_accounts or []) if isinstance(a, dict)]
+    acct_by_id = {str(a.get("id") or ""): a for a in acct_list}
+    ordered_aids: list[str] = [str(a.get("id") or "") for a in acct_list if str(a.get("id") or "") in raw_balances]
+    for aid in raw_balances:
+        s_aid = str(aid)
+        if s_aid not in ordered_aids:
+            ordered_aids.append(s_aid)
+
+    out: list[dict[str, Any]] = []
+    for aid in ordered_aids:
+        bal_list = raw_balances.get(aid)
+        if not isinstance(bal_list, list):
+            continue
+        acct = acct_by_id.get(aid, {})
+        acct_label = str(acct.get("name") or acct.get("iban") or aid)
+        acct_ccy = str(acct.get("currency") or "")
+        latest_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        key_order: list[tuple[str, str]] = []
+        for b in bal_list:
+            if not isinstance(b, dict):
+                continue
+            ccy = str(b.get("currency") or acct_ccy)
+            btype = str(b.get("type") or b.get("balance_type") or "")
+            k = (ccy, btype)
+            prev = latest_by_key.get(k)
+            if prev is None:
+                latest_by_key[k] = b
+                key_order.append(k)
+            elif _synci_balance_sort_key(b) >= _synci_balance_sort_key(prev):
+                latest_by_key[k] = b
+        for k in key_order:
+            b = latest_by_key[k]
+            out.append({"account": acct_label, "account_id": aid, "currency": k[0], **b})
+    return out
+
+
+_ISO_CCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def _parse_balance_amount(raw: Any) -> float | None:
+    if isinstance(raw, dict):
+        raw = raw.get("amount")
+    try:
+        return float(str(raw).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def synci_zero_balance_currencies(parsed: Any) -> set[str]:
+    """Currencies whose latest Synci balance (per account and balance type) is exactly zero.
+
+    Captures carry the full balance history per account, so only the newest row of each
+    (account, currency, balance_type) series counts.
+    """
+    if not isinstance(parsed, dict):
+        return set()
+    raw = parsed.get("balances")
+    if isinstance(raw, dict):
+        latest = _dedup_synci_balances(parsed.get("accounts"), raw)
+    elif isinstance(raw, list):
+        latest = [b for b in raw if isinstance(b, dict)]
+    else:
+        return set()
+    zero: dict[str, bool] = {}
+    for b in latest:
+        code = str(b.get("currency") or "").strip().upper()
+        value = _parse_balance_amount(b.get("amount"))
+        if not _ISO_CCY_RE.fullmatch(code) or value is None:
+            continue
+        zero[code] = zero.get(code, True) and value == 0
+    return {c for c, is_zero in zero.items() if is_zero}
+
+
+def _format_synci_tx_description(tx: dict[str, Any]) -> str:
+    """Extract clean human-readable description from a synci-capture/1 transaction record."""
+    parts: list[str] = []
+    # Counterparty name (creditor for outflows, debtor for inflows, or either if present)
+    for role_key in ("creditor", "debtor"):
+        party = tx.get(role_key)
+        if isinstance(party, dict):
+            pname = str(party.get("name") or "").strip()
+            if pname:
+                parts.append(pname)
+    for flat_key in ("creditor_name", "debtor_name", "description"):
+        val = str(tx.get(flat_key) or "").strip()
+        if val:
+            parts.append(val)
+    ri = tx.get("remittance_information")
+    if isinstance(ri, dict):
+        for rk in ("unstructured", "unstructured_array"):
+            rv = ri.get(rk)
+            if isinstance(rv, list):
+                for item in rv:
+                    s = str(item or "").strip()
+                    if s:
+                        parts.append(s)
+            elif rv is not None:
+                s = str(rv).strip()
+                if s:
+                    parts.append(s)
+    elif isinstance(ri, list):
+        for item in ri:
+            s = str(item or "").strip()
+            if s:
+                parts.append(s)
+    elif isinstance(ri, str) and ri.strip():
+        parts.append(ri.strip())
+    add_info = str(tx.get("additional_information") or "").strip()
+    if add_info:
+        parts.append(add_info)
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for p in parts:
+        pl = p.lower()
+        if pl not in seen:
+            seen.add(pl)
+            uniq.append(p)
+    return " · ".join(uniq)
+
+
+def extract_synci_provenance(payload: dict[str, Any] | bytes) -> dict[str, Any]:
+    """Extract rich capture provenance metadata from a parsed `synci-capture/1` dict or raw JSON bytes."""
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            parsed = json.loads(_decode_text(bytes(payload)))
+        except ValueError:
+            return {}
+    else:
+        parsed = payload
+    if not isinstance(parsed, dict) or parsed.get("schema") != "synci-capture/1":
+        return {}
+    req = parsed.get("request") if isinstance(parsed.get("request"), dict) else {}
+    txns = parsed.get("transactions") or parsed.get("updated") or []
+    pending = parsed.get("pending") or []
+    balances = parsed.get("balances") or {}
+    bal_count = (
+        sum(len(v) for v in balances.values() if isinstance(v, list))
+        if isinstance(balances, dict)
+        else (len(balances) if isinstance(balances, list) else 0)
+    )
+    tx_dates = sorted(
+        str(t.get("booking_date") or t.get("value_date") or "")[:10]
+        for t in (txns if isinstance(txns, list) else ())
+        if isinstance(t, dict) and (t.get("booking_date") or t.get("value_date"))
+    )
+    meta: dict[str, Any] = {}
+    fetched_at = str(parsed.get("fetched_at") or parsed.get("captured_at") or "").strip()
+    if fetched_at:
+        meta["fetched_at"] = fetched_at
+    if req.get("updated_since"):
+        meta["updated_since"] = str(req["updated_since"])
+    if req.get("window_from"):
+        meta["window_from"] = str(req["window_from"])
+    if tx_dates:
+        meta["min_tx_date"] = tx_dates[0]
+        meta["max_tx_date"] = tx_dates[-1]
+    meta["tx_count"] = len(txns) if isinstance(txns, list) else 0
+    meta["pending_count"] = len(pending) if isinstance(pending, list) else 0
+    meta["balance_count"] = bal_count
+    return meta
+
+
 def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
     text = _decode_text(data)
     try:
@@ -270,6 +454,10 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
         parts: list[ExtractedPart] = []
         accounts = parsed.get("accounts") or []
         balances = parsed.get("balances") or {}
+        deduped_bals = _dedup_synci_balances(accounts, balances)
+        by_aid: dict[str, list[dict[str, Any]]] = {}
+        for b in deduped_bals:
+            by_aid.setdefault(str(b.get("account_id") or ""), []).append(b)
         acct_lines: list[str] = []
         for acct in accounts:
             if not isinstance(acct, dict):
@@ -277,13 +465,18 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
             aid = str(acct.get("id") or "")
             name = str(acct.get("name") or acct.get("iban") or aid)
             ccy = str(acct.get("currency") or "")
-            acct_bals = balances.get(aid) or []
-            bal_str = ", ".join(
-                f"{b.get('type') or b.get('balance_type') or ''}: {b.get('amount', '')} {b.get('currency', ccy)} ({b.get('reference_date', '')})"
-                for b in acct_bals
-                if isinstance(b, dict)
-            )
-            acct_lines.append(f"- {name} ({ccy}): {bal_str}")
+            acct_bals = by_aid.get(aid) or []
+            bal_parts: list[str] = []
+            for b in acct_bals:
+                btype = str(b.get("type") or b.get("balance_type") or "")
+                amt = b.get("amount", "")
+                bccy = str(b.get("currency") or ccy)
+                ref = str(b.get("reference_date") or "").strip()
+                ref_suffix = f" ({ref[:10]})" if ref else ""
+                prefix = f"{btype}: " if btype else ""
+                bal_parts.append(f"{prefix}{amt} {bccy}{ref_suffix}")
+            bal_str = ", ".join(bal_parts)
+            acct_lines.append(f"- {name} ({ccy}): {bal_str}" if bal_str else f"- {name} ({ccy})")
         if acct_lines:
             parts.append(ExtractedPart(locator="accounts", title="Accounts & Balances", markdown="\n".join(acct_lines)))
         txns = parsed.get("transactions") or parsed.get("updated") or []
@@ -292,16 +485,34 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
             for tx in txns[:MAX_ROWS]:
                 if not isinstance(tx, dict):
                     continue
-                dt = str(tx.get("booking_date") or tx.get("value_date") or "")
+                dt = str(tx.get("booking_date") or tx.get("value_date") or "")[:10]
                 amt = str(tx.get("amount") or "")
                 ccy = str(tx.get("currency") or "")
-                desc = str(tx.get("description") or tx.get("remittance_information") or tx.get("creditor_name") or "")
+                desc = _format_synci_tx_description(tx)
                 tx_rows.append([dt, amt, ccy, desc])
             parts.append(
                 ExtractedPart(
                     locator="transactions",
                     title="Transactions",
                     markdown=format_gfm_table(["Date", "Amount", "Currency", "Description"], tx_rows),
+                )
+            )
+        pending = parsed.get("pending") or []
+        if isinstance(pending, list) and pending:
+            pend_rows: list[list[str]] = []
+            for tx in pending[:MAX_ROWS]:
+                if not isinstance(tx, dict):
+                    continue
+                dt = str(tx.get("booking_date") or tx.get("value_date") or "")[:10]
+                amt = str(tx.get("amount") or "")
+                ccy = str(tx.get("currency") or "")
+                desc = _format_synci_tx_description(tx)
+                pend_rows.append([dt, amt, ccy, desc])
+            parts.append(
+                ExtractedPart(
+                    locator="pending",
+                    title="Pending Transactions",
+                    markdown=format_gfm_table(["Date", "Amount", "Currency", "Description"], pend_rows),
                 )
             )
         if parts:
@@ -362,22 +573,103 @@ def _records_to_gfm(records: list[dict[str, str]]) -> str:
     return format_gfm_table(columns, rows)
 
 
+_FLEX_SECTION_LABELS: dict[str, str] = {
+    "EquitySummaryInBase": "Equity Summary (Base)",
+    "FIFOPerformanceSummaryInBase": "FIFO Performance (Base)",
+    "MTMPerformanceSummaryInBase": "MTM Performance (Base)",
+    "CashReport": "Cash Report",
+    "StmtFunds": "Statement of Funds",
+    "OpenPositions": "Open Positions",
+    "FxPositions": "FX Positions",
+    "FxTransactions": "FX Transactions",
+    "CashTransactions": "Cash Transactions",
+    "InterestAccruals": "Interest Accruals",
+    "TierInterestDetails": "Tier Interest Details",
+    "ChangeInDividendAccruals": "Dividend Accruals Change",
+    "OpenDividendAccruals": "Open Dividend Accruals",
+    "SecuritiesInfo": "Securities Info",
+    "ConversionRates": "Conversion Rates",
+}
+
+
+def humanize_flex_section_name(sec_name: str) -> str:
+    """Convert an IBKR Flex XML section tag into a readable TOC label."""
+    if sec_name in _FLEX_SECTION_LABELS:
+        return _FLEX_SECTION_LABELS[sec_name]
+    if " " in sec_name:
+        return sec_name
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", sec_name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return spaced.strip() or sec_name
+
+
+def _format_flex_iso_date(raw: str | None) -> str:
+    text = (raw or "").strip()
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    return text
+
+
+def build_flex_summary_markdown(
+    *,
+    account_id: str | None = None,
+    query_name: str | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    period: str | None = None,
+) -> str:
+    """Build a clean Statement Summary GFM table for an IBKR Flex statement."""
+    from accounts_library.sources.portfolio_flex import classify_flex_window
+
+    acct_id = (account_id or "").strip()
+    qn = (query_name or "").strip()
+    from_iso = _format_flex_iso_date(from_date)
+    to_iso = _format_flex_iso_date(to_date)
+    period_val = (period or "").strip()
+    _slot, window_label = classify_flex_window(from_iso or None, to_iso or None, period_val or None)
+
+    summary_rows: list[list[str]] = []
+    if acct_id:
+        summary_rows.append(["Account", acct_id])
+    if qn:
+        summary_rows.append(["Query", qn])
+    if window_label:
+        summary_rows.append(["Window", window_label])
+    if from_iso:
+        summary_rows.append(["From", from_iso])
+    if to_iso:
+        summary_rows.append(["To", to_iso])
+    if period_val and period_val != window_label:
+        summary_rows.append(["Period", period_val])
+    if not summary_rows:
+        return ""
+    return format_gfm_table(["Field", "Value"], summary_rows)
+
+
 def _extract_ibkr_flex_xml(root: lxml_etree._Element, filename: str) -> list[ExtractedPart]:
     """Extract IBKR Flex Query XML sections into structured GFM Markdown tables."""
     parts: list[ExtractedPart] = []
+    query_name = ""
+    if _local_tag(root) == "FlexQueryResponse":
+        query_name = str(root.attrib.get("queryName") or "").strip()
     statements = [el for el in root.iter() if _local_tag(el) == "FlexStatement"]
     if not statements:
         statements = [root]
 
     for stmt_idx, stmt in enumerate(statements):
-        stmt_meta = {k: str(v) for k, v in stmt.attrib.items() if k in ("accountId", "fromDate", "toDate", "period")}
+        meta_md = build_flex_summary_markdown(
+            account_id=stmt.attrib.get("accountId"),
+            query_name=query_name,
+            from_date=stmt.attrib.get("fromDate"),
+            to_date=stmt.attrib.get("toDate"),
+            period=stmt.attrib.get("period"),
+        )
         prefix = f"stmt-{stmt_idx + 1}:" if len(statements) > 1 else ""
-        if stmt_meta:
-            meta_md = format_gfm_table(["Field", "Value"], [[k, v] for k, v in stmt_meta.items()])
+        if meta_md:
             parts.append(
                 ExtractedPart(
                     locator=f"{prefix}summary",
-                    title=f"{filename} — Statement Summary",
+                    title="Statement Summary",
                     markdown=meta_md,
                 )
             )
@@ -397,7 +689,7 @@ def _extract_ibkr_flex_xml(root: lxml_etree._Element, filename: str) -> list[Ext
             parts.append(
                 ExtractedPart(
                     locator=f"{prefix}{slug}",
-                    title=sec_name,
+                    title=humanize_flex_section_name(sec_name),
                     markdown=_records_to_gfm(records),
                 )
             )
@@ -785,11 +1077,11 @@ async def extract_via_whx1(
     identifier = uuid.uuid4().hex
     raw_suffix = Path(filename).suffix.lower()
     suffix = raw_suffix if _SAFE_SUFFIX_RE.fullmatch(raw_suffix) else ".bin"
-    part_name = f"raw/{identifier}-document{suffix}"
+    part_name = f"document{suffix}"
     digest = hashlib.sha256(data).hexdigest()
     header_bytes = json.dumps(
         {
-            "request": {"kind": "ingest", "identifier": identifier, "parts": [part_name]},
+            "request": {"kind": "preview", "identifier": None, "parts": [part_name]},
             "sources": [{"bytes": len(data), "sha256": digest}],
         }
     ).encode("utf-8")
@@ -898,17 +1190,202 @@ async def extract_via_whx1(
                     pass
 
 
+def _looks_like_data_row(row: list[str]) -> bool:
+    """Return True if any non-empty cell looks like a date or numeric value."""
+    return any(
+        _DATE_LIKE_CELL_RE.match(c) or _LEADING_DIGIT_RE.match(c) or _NUMERIC_CELL_RE.match(c)
+        for c in row
+        if c
+    )
+
+
+def _normalize_table_block(
+    rows: list[list[str]],
+    *,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Normalize a single table chunk into header, data rows, subtotal rows, and trailing footnotes."""
+    widths = [sum(1 for c in r if c.strip()) for r in rows]
+    max_w = max(widths, default=0)
+    threshold = max(2, int(max_w * 0.6)) if max_w > 1 else 1
+    hdr_idx = 0
+    for idx, w in enumerate(widths):
+        first_non_empty = next((c.strip() for c in rows[idx] if c.strip()), "")
+        if first_non_empty.startswith("#") and idx + 1 < len(rows):
+            continue
+        if w >= threshold:
+            hdr_idx = idx
+            break
+    in_preamble = [" · ".join(c.strip() for c in r if c.strip()) for r in rows[:hdr_idx]]
+    in_preamble = [p for p in in_preamble if p]
+    header = rows[hdr_idx]
+    body = list(rows[hdr_idx + 1 :])
+
+    footnotes: list[str] = []
+    # Strip trailing summary/footer rows whose raw column count drops sharply (e.g. closing-balance footers),
+    # never triggering on sparse full-width rows (e.g. wide sparse custodian exports).
+    while body and len(header) >= 6:
+        last = body[-1]
+        if len(last) < len(header) * 0.6 and last and last[0].strip():
+            line = " · ".join(c.strip() for c in last if c.strip())
+            if line:
+                footnotes.insert(0, line)
+            body.pop()
+        else:
+            break
+
+    # Strip trailing leading-empty-cell subtotal rows (e.g. summary/holdings total rows).
+    totals: list[list[str]] = []
+    while body and len(header) >= 3:
+        last = body[-1]
+        if last and not last[0].strip() and any(c.strip() for c in last[1:]):
+            totals.insert(0, last)
+            body.pop()
+        else:
+            break
+
+    width = max(
+        len(header),
+        max((len(r) for r in body), default=0),
+        max((len(r) for r in totals), default=0),
+    )
+    norm_headers = [header[i].strip() if i < len(header) and header[i].strip() else f"Col {i + 1}" for i in range(width)]
+    norm_rows = [[r[i] if i < len(r) else "" for i in range(width)] for r in body]
+    norm_totals = [[r[i] if i < len(r) else "" for i in range(width)] for r in totals]
+    numeric_cols = _detect_numeric_columns(norm_headers, norm_rows or norm_totals)
+    return {
+        "type": "table",
+        "title": title,
+        "preamble": in_preamble,
+        "headers": norm_headers,
+        "numeric_cols": numeric_cols,
+        "rows": norm_rows,
+        "totals": norm_totals,
+        "footnotes": footnotes,
+    }
+
+
+def _parse_sheet_sections(raw_rows: list[list[str]]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Split a raw sheet (preserving blank rows) into top preamble lines and typed sections."""
+    chunks: list[list[list[str]]] = []
+    cur: list[list[str]] = []
+    for r in raw_rows:
+        if any(c.strip() for c in r):
+            cur.append(r)
+        elif cur:
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+
+    if not chunks:
+        return [], []
+
+    # Merge consecutive blank-separated chunks that belong to the same table (same raw width, starts with data).
+    merged: list[list[list[str]]] = []
+    for ch in chunks:
+        if merged:
+            prev = merged[-1]
+            prev_w = len(prev[-1])
+            if prev_w >= 2 and len(ch[0]) == prev_w and _looks_like_data_row(ch[0]):
+                merged[-1] = prev + ch
+                continue
+        merged.append(ch)
+
+    # Coalesce leading 1-cell banner chunks into the sheet preamble (e.g. statement header banners).
+    preamble: list[str] = []
+    idx = 0
+    while idx < len(merged):
+        ch = merged[idx]
+        if all(sum(1 for c in r if c.strip()) == 1 for r in ch):
+            preamble.extend(next(c.strip() for c in r if c.strip()) for r in ch)
+            idx += 1
+        else:
+            break
+    rest = merged[idx:]
+
+    sections: list[dict[str, Any]] = []
+    for ch_idx, ch in enumerate(rest):
+        title: str | None = None
+        rows = ch
+        if len(rows) >= 2:
+            ne0 = [c.strip() for c in rows[0] if c.strip()]
+            ne1 = [c.strip() for c in rows[1] if c.strip()]
+            if len(ne0) == 1 and len(ne1) >= 2:
+                title = ne0[0]
+                rows = rows[1:]
+
+        widths = [sum(1 for c in r if c.strip()) for r in rows]
+        max_w = max(widths, default=0)
+
+        if len(rows) == 1:
+            ne_cells = [c.strip() for c in rows[0] if c.strip()]
+            if max_w == 1:
+                sections.append({"type": "notes", "title": title, "lines": ne_cells})
+                continue
+            has_following = ch_idx + 1 < len(rest)
+            if has_following and not _looks_like_data_row(rows[0]):
+                # Empty repeated-header-only chunk before another section (e.g. multi-vault exports).
+                continue
+            if sections:
+                sections.append({"type": "notes", "title": title, "lines": [" · ".join(ne_cells)]})
+                continue
+            # Standalone 1-row header-only sheet (e.g. empty-day custodian export): keep as 0-row table.
+            sections.append(_normalize_table_block(rows, title=title))
+            continue
+
+        if max_w == 1:
+            lines = [next(c.strip() for c in r if c.strip()) for r in rows]
+            if title is None and len(lines) >= 2 and len(lines[0]) <= 48 and not lines[0].endswith("."):
+                title = lines[0]
+                lines = lines[1:]
+            sections.append({"type": "notes", "title": title, "lines": lines})
+            continue
+
+        if max_w == 2 and all(w == 2 for w in widths):
+            pairs = [[c.strip() for c in r if c.strip()] for r in rows]
+            avg_def = sum(len(p[1]) for p in pairs) / len(pairs)
+            if avg_def > 45:
+                sections.append({
+                    "type": "glossary",
+                    "title": title,
+                    "items": [{"term": p[0], "definition": p[1]} for p in pairs],
+                })
+                continue
+
+        if (
+            len(rest) >= 2
+            and len(rows) == 2
+            and 2 <= widths[0] <= 5
+            and widths[0] == widths[1]
+            and not _looks_like_data_row(rows[0])
+        ):
+            labels = [c.strip() for c in rows[0] if c.strip()]
+            values = [c.strip() for c in rows[1] if c.strip()]
+            sections.append({
+                "type": "summary",
+                "title": title,
+                "items": [{"label": lbl, "value": val} for lbl, val in zip(labels, values, strict=True)],
+            })
+            continue
+
+        sections.append(_normalize_table_block(rows, title=title))
+
+    return preamble, sections
+
+
 def _split_table_preamble(rows: list[list[str]]) -> tuple[list[str], list[str], list[list[str]]]:
     """Separate top metadata/banner rows from the real header row and data rows."""
-    if not rows:
+    non_empty = [r for r in rows if any(c.strip() for c in r)]
+    if not non_empty:
         return [], [], []
-    if len(rows) == 1:
-        return [], rows[0], []
-    sample = rows[:20]
+    if len(non_empty) == 1:
+        return [], non_empty[0], []
+    sample = non_empty[:20]
     widths = [sum(1 for c in r if c.strip()) for r in sample]
     max_w = max(widths, default=0)
     if max_w <= 1:
-        return [], rows[0], rows[1:]
+        return [], non_empty[0], non_empty[1:]
     threshold = max(2, int(max_w * 0.6))
     header_idx = 0
     for idx, w in enumerate(widths):
@@ -918,10 +1395,10 @@ def _split_table_preamble(rows: list[list[str]]) -> tuple[list[str], list[str], 
         if w >= threshold:
             header_idx = idx
             break
-    preamble = [" · ".join(c.strip() for c in r if c.strip()) for r in rows[:header_idx]]
+    preamble = [" · ".join(c.strip() for c in r if c.strip()) for r in non_empty[:header_idx]]
     preamble = [p for p in preamble if p]
-    header = rows[header_idx]
-    data_rows = rows[header_idx + 1 :]
+    header = non_empty[header_idx]
+    data_rows = non_empty[header_idx + 1 :]
     width = max(len(header), max((len(r) for r in data_rows), default=0))
     norm_headers = [header[i].strip() if i < len(header) and header[i].strip() else f"Col {i + 1}" for i in range(width)]
     norm_rows = [[r[i] if i < len(r) else "" for i in range(width)] for r in data_rows]
@@ -955,9 +1432,7 @@ def _parse_table_sheets(data: bytes, filename: str, mime: str) -> list[tuple[str
         for idx, row in enumerate(reader):
             if idx >= MAX_ROWS:
                 break
-            cleaned = [cell.strip() for cell in row[:MAX_COLS]]
-            if any(cleaned):
-                rows.append(cleaned)
+            rows.append([cell.strip() for cell in row[:MAX_COLS]])
         return [(Path(filename).stem or "CSV", rows)]
     if suffix == ".xls" or mime_l == "application/vnd.ms-excel":
         if not data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
@@ -971,8 +1446,7 @@ def _parse_table_sheets(data: bytes, filename: str, mime: str) -> list[tuple[str
             ncols = min(sheet.ncols, MAX_COLS)
             for r in range(min(sheet.nrows, MAX_ROWS)):
                 vals = [_format_xlrd_cell(sheet, book, r, c) for c in range(ncols)]
-                if any(vals):
-                    s_rows.append(vals)
+                s_rows.append(vals)
             sheets.append((sheet.name or f"Sheet {idx + 1}", s_rows))
         return sheets or [("Sheet 1", [])]
     if suffix == ".xlsx" or mime_l == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
@@ -987,8 +1461,7 @@ def _parse_table_sheets(data: bytes, filename: str, mime: str) -> list[tuple[str
                     if r_idx >= MAX_ROWS:
                         break
                     vals = [_format_openpyxl_cell(v) for v in row[:MAX_COLS]]
-                    if any(vals):
-                        s_rows.append(vals)
+                    s_rows.append(vals)
                 sheets.append((name or f"Sheet {idx + 1}", s_rows))
         finally:
             wb.close()
@@ -1007,18 +1480,7 @@ def _build_json_summary(parsed: Any, *, offset: int, limit: int) -> dict[str, An
     if isinstance(raw_balances, list):
         balances = [b for b in raw_balances[:20] if isinstance(b, dict)]
     elif isinstance(raw_balances, dict):
-        acct_by_id = {
-            str(a.get("id") or ""): a
-            for a in (raw_accounts or [])
-            if isinstance(a, dict)
-        }
-        for aid, bal_list in raw_balances.items():
-            acct = acct_by_id.get(str(aid), {})
-            acct_label = str(acct.get("name") or acct.get("iban") or aid)
-            if isinstance(bal_list, list):
-                for b in bal_list:
-                    if isinstance(b, dict) and len(balances) < 20:
-                        balances.append({"account": acct_label, **b})
+        balances = _dedup_synci_balances(raw_accounts, raw_balances)[:50]
     elif isinstance(raw_accounts, list) and raw_accounts and isinstance(raw_accounts[0], dict):
         balances = [a for a in raw_accounts[:20] if isinstance(a, dict)]
 
@@ -1046,6 +1508,7 @@ def build_document_preview(
     sheet: int = 0,
     offset: int = 0,
     limit: int = PREVIEW_DEFAULT_ROWS,
+    section: int | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded structured preview payload for CSV, XLS/XLSX, or JSON documents."""
     safe_offset = max(0, int(offset))
@@ -1083,30 +1546,216 @@ def build_document_preview(
         return None
 
     sheet_summaries: list[dict[str, Any]] = []
-    parsed_sheets: list[tuple[str, list[str], list[str], list[list[str]]]] = []
+    parsed_sheets: list[tuple[str, list[str], list[dict[str, Any]]]] = []
     for name, raw_rows in sheets:
-        preamble, headers, body_rows = _split_table_preamble(raw_rows)
-        parsed_sheets.append((name, preamble, headers, body_rows))
-        sheet_summaries.append({"name": name, "row_count": len(body_rows), "col_count": len(headers)})
+        preamble, sections = _parse_sheet_sections(raw_rows)
+        parsed_sheets.append((name, preamble, sections))
+        table_secs = [s for s in sections if s["type"] == "table"]
+        total_sheet_rows = sum(len(t["rows"]) for t in table_secs)
+        max_cols = max((len(t["headers"]) for t in table_secs), default=0)
+        sheet_summaries.append({"name": name, "row_count": total_sheet_rows, "col_count": max_cols})
 
     active_idx = max(0, min(int(sheet), len(parsed_sheets) - 1))
-    active_name, preamble, headers, body_rows = parsed_sheets[active_idx]
-    total_rows = len(body_rows)
-    page_rows = body_rows[safe_offset : safe_offset + safe_limit]
-    numeric_cols = _detect_numeric_columns(headers, body_rows)
+    active_name, sheet_preamble, sections = parsed_sheets[active_idx]
+    table_secs = [s for s in sections if s["type"] == "table"]
+    has_structured_extras = any(s["type"] in ("summary", "glossary") for s in sections)
+    is_multi_section = len(table_secs) >= 2 or (has_structured_extras and bool(sections))
 
+    if section is not None:
+        sec_idx = max(0, min(int(section), len(sections) - 1)) if sections else 0
+        target = sections[sec_idx] if sections else None
+        if target is None or target["type"] != "table":
+            return {
+                "kind": "table_section",
+                "active_sheet": active_idx,
+                "section": sec_idx,
+                "rows": [],
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "total_rows": 0,
+                "has_more": False,
+            }
+        all_rows = target["rows"]
+        page_rows = all_rows[safe_offset : safe_offset + safe_limit]
+        return {
+            "kind": "table_section",
+            "active_sheet": active_idx,
+            "section": sec_idx,
+            "rows": page_rows,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "total_rows": len(all_rows),
+            "has_more": (safe_offset + len(page_rows)) < len(all_rows),
+        }
+
+    if not is_multi_section:
+        primary = table_secs[0] if table_secs else None
+        extra_notes: list[str] = []
+        for s in sections:
+            if s["type"] == "notes":
+                if s.get("title"):
+                    extra_notes.append(str(s["title"]))
+                extra_notes.extend(s["lines"])
+        if primary is None:
+            return {
+                "kind": "table",
+                "filename": filename,
+                "sheets": sheet_summaries,
+                "active_sheet": active_idx,
+                "sheet_name": active_name,
+                "preamble": sheet_preamble,
+                "headers": [],
+                "numeric_cols": [],
+                "rows": [],
+                "totals": [],
+                "footnotes": extra_notes,
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "total_rows": 0,
+                "has_more": False,
+            }
+        title_prefix = [str(primary["title"])] if primary.get("title") else []
+        combined_preamble = [*sheet_preamble, *title_prefix, *primary["preamble"]]
+        combined_footnotes = [*primary["footnotes"], *extra_notes]
+        body_rows = primary["rows"]
+        total_rows = len(body_rows)
+        page_rows = body_rows[safe_offset : safe_offset + safe_limit]
+        return {
+            "kind": "table",
+            "filename": filename,
+            "sheets": sheet_summaries,
+            "active_sheet": active_idx,
+            "sheet_name": active_name,
+            "preamble": combined_preamble,
+            "headers": primary["headers"],
+            "numeric_cols": primary["numeric_cols"],
+            "rows": page_rows,
+            "totals": primary["totals"],
+            "footnotes": combined_footnotes,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "total_rows": total_rows,
+            "has_more": (safe_offset + len(page_rows)) < total_rows,
+        }
+
+    # Multi-section report: serialize typed sections (each table paginated to safe_limit)
+    # while keeping top-level fields populated from the primary (largest) table for compatibility.
+    serialized_sections: list[dict[str, Any]] = []
+    for sec_idx, s in enumerate(sections):
+        if s["type"] == "table":
+            all_rows = s["rows"]
+            page = all_rows[:safe_limit]
+            serialized_sections.append({
+                "type": "table",
+                "index": sec_idx,
+                "title": s["title"],
+                "preamble": s["preamble"],
+                "headers": s["headers"],
+                "numeric_cols": s["numeric_cols"],
+                "rows": page,
+                "totals": s["totals"],
+                "footnotes": s["footnotes"],
+                "offset": 0,
+                "limit": safe_limit,
+                "total_rows": len(all_rows),
+                "has_more": len(page) < len(all_rows),
+            })
+        else:
+            serialized_sections.append({"index": sec_idx, **s})
+
+    primary_table = max(table_secs, key=lambda t: (len(t["rows"]), len(t["headers"]))) if table_secs else None
+    top_headers = primary_table["headers"] if primary_table else []
+    top_numeric = primary_table["numeric_cols"] if primary_table else []
+    top_body = primary_table["rows"] if primary_table else []
+    top_page = top_body[safe_offset : safe_offset + safe_limit]
     return {
         "kind": "table",
         "filename": filename,
         "sheets": sheet_summaries,
         "active_sheet": active_idx,
         "sheet_name": active_name,
-        "preamble": preamble,
-        "headers": headers,
-        "numeric_cols": numeric_cols,
-        "rows": page_rows,
+        "preamble": sheet_preamble,
+        "headers": top_headers,
+        "numeric_cols": top_numeric,
+        "rows": top_page,
+        "totals": primary_table["totals"] if primary_table else [],
+        "footnotes": primary_table["footnotes"] if primary_table else [],
+        "sections": serialized_sections,
         "offset": safe_offset,
         "limit": safe_limit,
-        "total_rows": total_rows,
-        "has_more": (safe_offset + len(page_rows)) < total_rows,
+        "total_rows": len(top_body),
+        "has_more": (safe_offset + len(top_page)) < len(top_body),
     }
+
+
+def compute_structural_equivalence_hash(
+    data: bytes,
+    *,
+    filename: str = "",
+    mime: str = "",
+) -> str | None:
+    """Compute a narrow structural content hash for in-slot deduplication, or None (fail open).
+
+    Supports:
+    - PDFs: hashes page count + decompressed non-empty page content streams via `pypdf`.
+      Returns None (fails open) for encrypted, unparseable, or empty-stream/scanned PDFs.
+    - HTML-wrapped tables (e.g. HTML-as-XLS portal exports): hashes `<tr>` cell text tuples
+      via `lxml.html`, ignoring volatile script/CSRF tokens outside table cells.
+    """
+    if not data:
+        return None
+    suffix = Path(filename).suffix.lower() if filename else ""
+    mime_l = (mime or "").split(";")[0].strip().lower()
+
+    is_pdf = data.startswith(b"%PDF-") or suffix == ".pdf" or mime_l == "application/pdf"
+    if is_pdf:
+        try:
+            reader = PdfReader(io.BytesIO(data), strict=False)
+            if reader.is_encrypted:
+                return None
+            pages = reader.pages
+            if not pages:
+                return None
+            h = hashlib.sha256()
+            h.update(f"pdf:pages={len(pages)}\n".encode("ascii"))
+            non_empty_streams = 0
+            for idx, page in enumerate(pages):
+                contents = page.get_contents()
+                stream_bytes = contents.get_data() if contents is not None else b""
+                if not isinstance(stream_bytes, bytes):
+                    return None
+                if stream_bytes.strip():
+                    non_empty_streams += 1
+                h.update(f"p{idx}:{len(stream_bytes)}:".encode("ascii"))
+                h.update(stream_bytes)
+            if non_empty_streams == 0:
+                return None
+            return h.hexdigest()
+        except Exception:
+            return None
+
+    head_lower = data[:8192].lower()
+    if b"<html" in head_lower or b"<table" in head_lower:
+        try:
+            root = lxml_html.fromstring(data)
+            tr_nodes = root.xpath("//tr")
+            if not tr_nodes:
+                return None
+            rows: list[list[str]] = []
+            has_text = False
+            for tr in tr_nodes:
+                cells = [
+                    " ".join(cell.itertext()).strip()
+                    for cell in tr.xpath("./th|./td")
+                ]
+                if any(cells):
+                    has_text = True
+                rows.append(cells)
+            if not has_text:
+                return None
+            payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(b"html-table:" + payload).hexdigest()
+        except Exception:
+            return None
+
+    return None

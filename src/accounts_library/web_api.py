@@ -22,8 +22,20 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
+from accounts_library import __version__
 from accounts_library.cas import CorruptedObjectError, SymlinkRejectedError, validate_sha256
 from accounts_library.catalog import AccountsCatalog, RoutingRule
+from accounts_library.channels import (
+    BRIDGE_CHANNELS,
+    MANUAL_CHANNELS,
+    NON_PRIMARY_CHANNELS,
+    RUNNER_DELIVERY_CHANNELS,
+)
+from accounts_library.decode_service import (
+    InvalidExtractionCursorError,
+    list_decoder_registry_status,
+    list_extractions_internal,
+)
 from accounts_library.extractors import (
     PREVIEW_DEFAULT_ROWS,
     PREVIEW_MAX_ROWS,
@@ -31,8 +43,10 @@ from accounts_library.extractors import (
     build_document_preview,
 )
 from accounts_library.fetch_jobs import FetchJobManager, RelayHandle
-from accounts_library.freshness import build_coverage_matrix, compute_verified_covered_to
+from accounts_library.freshness import build_consumer_coverage, build_ledger_coverage
+from accounts_library.image_variants import VALID_IMAGE_VARIANTS, render_image_variant
 from accounts_library.ingest import (
+    clean_doc_title,
     extract_routing_facts,
     record_ingest_completion,
     route_capture_file,
@@ -51,6 +65,12 @@ from accounts_library.models import (
     validate_account_class,
     validate_channel,
 )
+from accounts_library.observed_inventory import build_observed_provider_panel
+from accounts_library.pins import (
+    PinnedDocumentError,
+    normalize_pin_ref,
+    normalize_sha256_list,
+)
 from accounts_library.policy import (
     classify_artifact_family,
     get_capture_policies,
@@ -59,10 +79,19 @@ from accounts_library.policy import (
     resolve_owner_scope,
 )
 from accounts_library.search import compute_section_diff
-from accounts_library.store import DEFAULT_CONSUMER, LibraryStore, RuleConflictError
+from accounts_library.store import (
+    DEFAULT_CONSUMER,
+    TRASH_RETENTION_DAYS,
+    DocumentInTrashError,
+    LibraryStore,
+    RuleConflictError,
+    TrashRestoreConflictError,
+    is_month_key,
+)
+from accounts_library.subaccounts import RESERVED_SUBACCOUNT_IDS
 from accounts_library.sync_plan import (
-    _filter_sync_states_for_account,
     compute_sync_plan,
+    resolve_account_routing_artifacts,
     resolve_artifact_capabilities,
 )
 
@@ -121,6 +150,23 @@ MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 MAX_MULTIPART_BODY_BYTES = MAX_UPLOAD_BYTES + 262_144
 MAX_JSON_BODY_BYTES = 512 * 1024
 _ISO_DATE_STRICT_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
+_HEX_REV_RE = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def _build_identity() -> dict[str, str]:
+    raw_rev = os.environ.get("AL_BUILD_REVISION", "").strip().lower()
+    if _HEX_REV_RE.fullmatch(raw_rev) and set(raw_rev) != {"0"}:
+        revision = raw_rev
+        short_rev = raw_rev[:7]
+    else:
+        revision = ""
+        short_rev = ""
+    return {
+        "service": "accounts-library",
+        "version": __version__,
+        "revision": revision,
+        "short_revision": short_rev,
+    }
 
 
 def _validate_strict_iso_date(raw: Any) -> str | None:
@@ -180,6 +226,7 @@ API_SECURITY_HEADERS: dict[str, str] = {
 }
 
 WebAuthResolver = Callable[[Request], dict[str, Any] | None]
+
 
 
 def _json(payload: Any, status_code: int = 200) -> JSONResponse:
@@ -383,12 +430,33 @@ def build_web_routes(
             return android_bridge
         return None
 
+    def _resolve_bridge_runner(owner: str, run_id: str) -> str:
+        clean_run = (run_id or "").strip()
+        if not clean_run:
+            return ""
+        clean_owner = (owner or "").strip().lower()
+        with laptop_jobs_lock:
+            for job in laptop_jobs.values():
+                if (
+                    str(job.get("owner") or "").strip().lower() == clean_owner
+                    and (job.get("run_id") == clean_run or job.get("job_id") == clean_run)
+                ):
+                    j_runner = str(job.get("runner") or "").strip().lower()
+                    if j_runner in BRIDGE_CHANNELS:
+                        return j_runner
+        if clean_run.startswith("run_laptop_"):
+            return "laptop"
+        if clean_run.startswith("run_android_"):
+            return "android"
+        return ""
+
     def _build_job_interaction(
         runner_id: str,
         *,
         url: str = "",
         bridge: Any = None,
         person: str = "",
+        reopened: bool = False,
     ) -> dict[str, Any]:
         if runner_id == "android":
             live_url = (
@@ -408,6 +476,16 @@ def build_web_routes(
                 "url": "",
                 "label": "Focus Chrome tab",
                 "note": "Waiting for sign-in in Chrome — switch to the Chrome tab and click Continue after signing in.",
+            }
+        if reopened:
+            return {
+                "kind": "popup",
+                "url": url,
+                "label": "Complete confirmation",
+                "note": (
+                    "The bank asks for one more confirmation (for example an SMS code). "
+                    "Complete it in the sign-in window; the download continues afterwards."
+                ),
             }
         return {
             "kind": "popup",
@@ -438,18 +516,58 @@ def build_web_routes(
                 return ""
         return ""
 
-    def _effective_fetch_capabilities() -> tuple[dict[str, dict[str, Any]], frozenset[str], bool]:
+    def _call_with_allow_stale(fn: Callable[..., Any], *, allow_stale: bool) -> Any:
+        if not allow_stale:
+            return fn()
+        try:
+            return fn(allow_stale=True)
+        except TypeError:
+            return fn()
+
+    _catalog_persist_lock = threading.Lock()
+    _last_catalog_persist_sig: list[str] = [""]
+
+    def _effective_fetch_capabilities(*, allow_stale: bool = False) -> tuple[dict[str, dict[str, Any]], frozenset[str], bool]:
         if fetch_relay is None:
             return {}, frozenset(), False
         if resolved_caps is None or not resolved_caps.configured():
             return {}, enabled_fetch_providers, True
-        caps_by_id, available = resolved_caps.get()
+        enabled_caps, available = _call_with_allow_stale(resolved_caps.get, allow_stale=allow_stale)
+        catalog_caps: dict[str, dict[str, Any]] | None = None
+        if hasattr(resolved_caps, "get_catalog"):
+            catalog_caps, _ = _call_with_allow_stale(resolved_caps.get_catalog, allow_stale=allow_stale)
+        caps_by_id: dict[str, dict[str, Any]] = {}
+        if catalog_caps:
+            caps_by_id.update(catalog_caps)
+        if enabled_caps:
+            for pid, spec in enabled_caps.items():
+                caps_by_id.setdefault(pid, spec)
         if caps_by_id:
+            if available:
+                sig = json.dumps(caps_by_id, sort_keys=True, separators=(",", ":"))
+                with _catalog_persist_lock:
+                    should_persist = sig != _last_catalog_persist_sig[0]
+                    if should_persist:
+                        _last_catalog_persist_sig[0] = sig
+                if should_persist:
+                    try:
+                        store.upsert_provider_catalog(caps_by_id, source="sidecar")
+                    except Exception:
+                        with _catalog_persist_lock:
+                            _last_catalog_persist_sig[0] = ""
+            enabled_keys = frozenset(enabled_caps or ())
             if fetch_providers is not None:
-                eff_ids = frozenset(caps_by_id) & enabled_fetch_providers
+                eff_ids = enabled_keys & enabled_fetch_providers
             else:
-                eff_ids = frozenset(caps_by_id)
+                eff_ids = enabled_keys
             return caps_by_id, eff_ids, available
+        if not available:
+            try:
+                stored_caps = store.get_provider_catalog(include_policy_fallback=False)
+            except Exception:
+                stored_caps = {}
+            if stored_caps:
+                return stored_caps, frozenset(), False
         return {}, enabled_fetch_providers if available else frozenset(), available
 
     def _resolve_person(request: Request) -> dict[str, Any] | None:
@@ -495,7 +613,14 @@ def build_web_routes(
         return _authorize_local_ledger(person, DEFAULT_LEDGER_ID, groups)
 
     async def _health(_request: Request) -> Response:
-        return _json({"status": "ok", "service": "accounts-library", "mode": "direct"})
+        ident = _build_identity()
+        return _json({
+            "status": "ok",
+            "service": ident["service"],
+            "version": ident["version"],
+            "revision": ident["revision"] or "unknown",
+            "mode": "direct",
+        })
 
     async def _api_ledgers(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -514,37 +639,107 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
+        live_name = str(who.get("name") or "").strip()
+
+        def _load_me_db() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str], set[str], set[str]]:
+            st = store.stats(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+            ld = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
+            labels = store.list_user_labels()
+            if live_name and person and labels.get(person) != live_name:
+                store.upsert_user(
+                    person,
+                    sub=str(who.get("sub") or ""),
+                    display_name=live_name,
+                )
+            ch_set, cls_set = store.list_account_facets(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+            return st, ld, labels, ch_set, cls_set
+
         try:
-            stats = await anyio.to_thread.run_sync(
-                lambda: store.stats(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-            )
-            ledgers = await anyio.to_thread.run_sync(
-                lambda: store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
-            )
+            stats, ledgers, cached_labels, acct_channels, acct_classes = await anyio.to_thread.run_sync(_load_me_db)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
-        caps_by_id, eff_fetch_providers, fetch_available = await anyio.to_thread.run_sync(
-            _effective_fetch_capabilities, limiter=outbound_limiter
-        )
+
+        caps_by_id: dict[str, dict[str, Any]] = {}
+        eff_fetch_providers: frozenset[str] = frozenset()
+        fetch_available: bool = False
+        laptop_status: dict[str, Any] = {}
+        laptop_available = False
+        android_status: dict[str, Any] = {}
+        android_available = False
+
+        want_laptop = bool(laptop_bridge is not None and laptop_bridge.configured() and person == laptop_bridge.allowed_person)
+        want_android = bool(android_bridge is not None and android_bridge.configured() and person == android_bridge.allowed_person)
+
+        async def _probe_caps() -> None:
+            nonlocal caps_by_id, eff_fetch_providers, fetch_available
+            caps_by_id, eff_fetch_providers, fetch_available = await anyio.to_thread.run_sync(
+                lambda: _effective_fetch_capabilities(allow_stale=True), limiter=outbound_limiter
+            )
+            if fetch_relay is None and resolved_caps is not None and resolved_caps.configured():
+                await anyio.to_thread.run_sync(
+                    lambda: _call_with_allow_stale(resolved_caps.get, allow_stale=True),
+                    limiter=outbound_limiter,
+                )
+
+        async def _probe_laptop() -> None:
+            nonlocal laptop_status, laptop_available
+            laptop_status = await anyio.to_thread.run_sync(
+                lambda: _call_with_allow_stale(laptop_bridge.status, allow_stale=True),
+                limiter=outbound_limiter,
+            )
+            laptop_available = bool(laptop_status.get("available"))
+
+        async def _probe_android() -> None:
+            nonlocal android_status, android_available
+            android_status = await anyio.to_thread.run_sync(
+                lambda: _call_with_allow_stale(android_bridge.status, allow_stale=True),
+                limiter=outbound_limiter,
+            )
+            android_available = bool(android_status.get("available"))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_probe_caps)
+            if want_laptop:
+                tg.start_soon(_probe_laptop)
+            if want_android:
+                tg.start_soon(_probe_android)
+
         if caps_by_id and fetch_relay is not None and hasattr(fetch_relay, "text"):
             try:
                 from dataclasses import replace as _dc_replace
 
-                new_re = _build_secure_host_regex(caps_by_id)
+                enabled_only_caps = {pid: spec for pid, spec in caps_by_id.items() if pid in eff_fetch_providers}
+                new_re = _build_secure_host_regex(enabled_only_caps)
                 if getattr(fetch_relay.text, "secure_host", None) != new_re:
                     fetch_relay.text = _dc_replace(fetch_relay.text, secure_host=new_re)
             except Exception:
                 pass
-        laptop_status: dict[str, Any] = {}
-        laptop_available = False
-        if laptop_bridge is not None and laptop_bridge.configured() and person == laptop_bridge.allowed_person:
-            laptop_status = await anyio.to_thread.run_sync(laptop_bridge.status, limiter=outbound_limiter)
-            laptop_available = bool(laptop_status.get("available"))
-        android_status: dict[str, Any] = {}
-        android_available = False
-        if android_bridge is not None and android_bridge.configured() and person == android_bridge.allowed_person:
-            android_status = await anyio.to_thread.run_sync(android_bridge.status, limiter=outbound_limiter)
-            android_available = bool(android_status.get("available"))
+        expected_version = ""
+        if resolved_caps is not None:
+            expected_version = str(getattr(resolved_caps, "sidecar_version", "") or "").strip()
+
+        def _runner_drift_fields(bridge: Any, bstatus: dict[str, Any]) -> dict[str, Any]:
+            tool_version = str(bstatus.get("tool_version") or "").strip()
+            agent_version = str(bstatus.get("agent_version") or "").strip()
+            raw_tasks = bstatus.get("tasks") if isinstance(bstatus.get("tasks"), dict) else {}
+            task_name = str(getattr(bridge, "task_name", "") or "").strip()
+            health_task = str(getattr(bridge, "health_task", "") or "").strip()
+            version_drift = bool(tool_version and expected_version and tool_version != expected_version)
+            if raw_tasks:
+                task_args = raw_tasks.get(task_name)
+                has_existing_keys = isinstance(task_args, (list, tuple)) and "existing_keys" in task_args
+                has_health_task = (not health_task) or (health_task in raw_tasks)
+                tasks_drift = (not has_existing_keys) or (not has_health_task)
+            else:
+                tasks_drift = False
+            return {
+                "tool_version": tool_version,
+                "expected_version": expected_version,
+                "version_drift": version_drift,
+                "agent_version": agent_version,
+                "tasks_drift": tasks_drift,
+            }
+
         runners: dict[str, dict[str, Any]] = {
             "vnc": {
                 "available": bool(fetch_relay is not None and fetch_available),
@@ -553,14 +748,15 @@ def build_web_routes(
                 "live_view_url": "",
             },
         }
-        if laptop_bridge is not None and laptop_bridge.configured() and person == laptop_bridge.allowed_person:
+        if want_laptop:
             runners["laptop"] = {
                 "available": laptop_available,
                 "label": laptop_bridge.label,
                 "target_kinds": list(laptop_bridge.target_kinds),
                 "live_view_url": laptop_bridge.live_view_url,
+                **_runner_drift_fields(laptop_bridge, laptop_status),
             }
-        if android_bridge is not None and android_bridge.configured() and person == android_bridge.allowed_person:
+        if want_android:
             runners["android"] = {
                 "available": android_available,
                 "label": android_bridge.label,
@@ -569,6 +765,7 @@ def build_web_routes(
                 "device_ready": bool(android_status.get("device_ready", android_available)),
                 "device_error": str(android_status.get("device_error") or ""),
                 "device_serial": str(android_status.get("device_serial") or ""),
+                **_runner_drift_fields(android_bridge, android_status),
             }
 
         def _available_runners_for(pid: str, target_kind: str) -> list[str]:
@@ -606,11 +803,15 @@ def build_web_routes(
         for pid, spec in caps_by_id.items():
             if pid not in policies:
                 spec_tk = str(spec.get("target_kind") or "web").strip().lower() or "web"
+                spec_arts = [a for a in (spec.get("artifacts") or []) if isinstance(a, dict) and a.get("id")]
+                archive_arts = [str(a["id"]) for a in spec_arts if a.get("archive")]
                 policies[pid] = {
                     "provider": pid,
                     "display_name": str(spec.get("display_name") or pid),
-                    "default_artifacts": [a["id"] for a in (spec.get("artifacts") or []) if isinstance(a, dict) and a.get("default")],
-                    "opt_in_artifacts": [a["id"] for a in (spec.get("artifacts") or []) if isinstance(a, dict) and not a.get("default")],
+                    "default_artifacts": [str(a["id"]) for a in spec_arts if a.get("default")],
+                    "opt_in_artifacts": [str(a["id"]) for a in spec_arts if not a.get("default")],
+                    "archive_artifacts": archive_arts,
+                    "has_archive_mode": bool(archive_arts),
                     "default_cadence": "monthly",
                     "target_kind": spec_tk,
                     "notes": "",
@@ -618,16 +819,6 @@ def build_web_routes(
                     "available_runners": _available_runners_for(pid, spec_tk),
                 }
         effective_labels = dict(resolved_person_labels)
-        live_name = str(who.get("name") or "").strip()
-        cached_labels = await anyio.to_thread.run_sync(store.list_user_labels)
-        if live_name and person and cached_labels.get(person) != live_name:
-            await anyio.to_thread.run_sync(
-                lambda: store.upsert_user(
-                    person,
-                    sub=str(who.get("sub") or ""),
-                    display_name=live_name,
-                )
-            )
         effective_labels.update(cached_labels)
         if live_name and person:
             effective_labels[person] = live_name
@@ -663,25 +854,12 @@ def build_web_routes(
             if raw_ext_ledger.startswith(("https://", "http://"))
             else ""
         )
-        acct_rows = await anyio.to_thread.run_sync(
-            lambda: store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-        )
-        known_channels: set[str] = set(DEFAULT_CHANNELS)
-        known_classes: set[str] = set(DEFAULT_ACCOUNT_CLASSES)
+        known_channels: set[str] = set(DEFAULT_CHANNELS) | acct_channels
+        known_classes: set[str] = set(DEFAULT_ACCOUNT_CLASSES) | acct_classes
         for src in live_sources.values():
             ch = str(getattr(src, "channel", "") or "").strip().lower()
             if ch:
                 known_channels.add(ch)
-        for row in acct_rows:
-            ch = str(row.get("channel") or "").strip().lower()
-            if ch:
-                known_channels.add(ch)
-            sec_ch = str(row.get("secondary_channel") or "").strip().lower()
-            if sec_ch:
-                known_channels.add(sec_ch)
-            cls_slug = str(row.get("account_class") or "").strip().lower()
-            if cls_slug:
-                known_classes.add(cls_slug)
         return _json(
             {
                 "person_id": person,
@@ -692,6 +870,7 @@ def build_web_routes(
                 "policies": policies,
                 "capture_policies": policies,
                 "channels": sorted(known_channels),
+                "manual_channels": sorted(MANUAL_CHANNELS),
                 "account_classes": sorted(known_classes),
                 "runners": runners,
                 "fetch_enabled": fetch_relay is not None,
@@ -789,8 +968,28 @@ def build_web_routes(
                 return _json({"error": "invalid_secondary_channel"}, 400)
 
         currency = str(body.get("currency") or "").strip().upper()
-        acquisition_cadence = str(body.get("acquisition_cadence") or "monthly").strip()
-        close_cadence = str(body.get("close_cadence") or "monthly").strip()
+        raw_cadence = str(body.get("cadence") or body.get("close_cadence") or "monthly").strip().lower()
+        if raw_cadence in ("ad_hoc", "none"):
+            close_cadence = "on_demand"
+        elif raw_cadence in ("monthly", "quarterly", "annual", "on_demand"):
+            close_cadence = raw_cadence
+        else:
+            return _json({"error": "invalid_cadence"}, 400)
+        acquisition_cadence = str(body.get("acquisition_cadence") or close_cadence).strip().lower() or close_cadence
+        raw_lag = body.get("lag_months", 0)
+        if raw_lag is None or raw_lag == "":
+            lag_months = 0
+        elif isinstance(raw_lag, (bool, float)):
+            return _json({"error": "invalid_lag_months"}, 400)
+        else:
+            try:
+                lag_months = int(raw_lag)
+            except (TypeError, ValueError):
+                return _json({"error": "invalid_lag_months"}, 400)
+            if not (0 <= lag_months <= 36):
+                return _json({"error": "invalid_lag_months"}, 400)
+        if close_cadence == "on_demand":
+            lag_months = 0
 
         existing = await anyio.to_thread.run_sync(lambda: store.get_account_row(account_id))  # type: ignore[union-attr]
         if existing is not None:
@@ -810,6 +1009,7 @@ def build_web_routes(
                 secondary_channel=secondary_channel,
                 acquisition_cadence=acquisition_cadence,
                 close_cadence=close_cadence,
+                lag_months=lag_months,
                 currency=currency,
                 provider=provider,
             )
@@ -823,6 +1023,109 @@ def build_web_routes(
         except ValueError as exc:
             return _json({"error": "invalid_request", "detail": str(exc)}, 400)
         return _json({"account": asdict(rec)}, 201)
+
+    async def _api_account_patch(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        account_id = str(request.path_params["account_id"]).strip()
+        if not account_id or account_id.lower().startswith("unmapped:"):
+            return _json({"error": "invalid_account_id"}, 400)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+
+        ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+
+        acct = await anyio.to_thread.run_sync(
+            lambda: store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+        )
+        if acct is None or not _can_view_account(acct, person):  # type: ignore[arg-type]
+            return _json({"error": "not_found"}, 404)
+        if not _can_write_account(acct, person):  # type: ignore[arg-type]
+            return _json({"error": "forbidden_scope"}, 403)
+
+        raw_cad = str(body.get("cadence") or body.get("close_cadence") or acct.get("close_cadence") or "monthly").strip().lower()
+        if raw_cad in ("ad_hoc", "none"):
+            norm_cad = "on_demand"
+        elif raw_cad in ("monthly", "quarterly", "annual", "on_demand"):
+            norm_cad = raw_cad
+        else:
+            return _json({"error": "invalid_cadence"}, 400)
+
+        raw_lag = body.get("lag_months", acct.get("lag_months", 0))
+        if raw_lag is None or raw_lag == "":
+            norm_lag = 0
+        elif isinstance(raw_lag, (bool, float)):
+            return _json({"error": "invalid_lag_months"}, 400)
+        else:
+            try:
+                norm_lag = int(raw_lag)
+            except (TypeError, ValueError):
+                return _json({"error": "invalid_lag_months"}, 400)
+            if not (0 <= norm_lag <= 36):
+                return _json({"error": "invalid_lag_months"}, 400)
+        if norm_cad == "on_demand":
+            norm_lag = 0
+
+        dry_run = bool(body.get("dry_run"))
+        if dry_run:
+            def _preview():
+                def _override(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    out = []
+                    for r in rows:
+                        if r.get("account_id") == account_id:
+                            r = {**r, "close_cadence": norm_cad, "lag_months": norm_lag}
+                        out.append(r)
+                    return out
+
+                matrix = build_ledger_coverage(
+                    store,  # type: ignore[arg-type]
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    enrich_hook=_override,
+                )
+                return next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+
+            cov_row = await anyio.to_thread.run_sync(_preview)
+            return _json(
+                {
+                    "dry_run": True,
+                    "account_id": account_id,
+                    "cadence": norm_cad,
+                    "lag_months": norm_lag,
+                    "coverage": cov_row,
+                }
+            )
+
+        def _update():
+            updated = store.update_account_schedule(  # type: ignore[union-attr]
+                account_id,
+                ledger_id=ledger_id,
+                cadence=norm_cad,
+                lag_months=norm_lag,
+            )
+            store.export_catalog_yaml()  # type: ignore[union-attr]
+            matrix = build_ledger_coverage(
+                store,  # type: ignore[arg-type]
+                person,  # type: ignore[arg-type]
+                ledger_id=ledger_id,
+                enrich_hook=lambda rows: _attach_sync_plans_sync(person, ledger_id, rows, groups=groups),  # type: ignore[arg-type]
+            )
+            cov_row = next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+            return updated, cov_row
+
+        try:
+            updated_acct, cov_row = await anyio.to_thread.run_sync(_update)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json({"account": updated_acct, "coverage": cov_row})
 
     async def _api_account_rules_list(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1021,35 +1324,43 @@ def build_web_routes(
 
         applied_doc_ids: list[str] = []
         merged_doc_ids: list[str] = []
+        skipped_pinned_doc_ids: list[str] = []
         if matching_unmapped:
-            def _apply_docs() -> tuple[list[str], list[str]]:
+            def _apply_docs() -> tuple[list[str], list[str], list[str]]:
                 applied_ids: list[str] = []
                 merged_ids: list[str] = []
+                skipped_pinned_ids: list[str] = []
                 for udoc in matching_unmapped:
-                    rec, was_merged = store.reclassify_document_with_merge(  # type: ignore[union-attr]
-                        udoc.document_id,
-                        account_id=account_id,
-                        owner_scope=eff_scope,
-                        accounting_role=parsed_rule.accounting_role,
-                        ledger_id=ledger_id,
-                        artifact_family=parsed_rule.artifact_family,
-                        actor=person,  # type: ignore[arg-type]
-                    )
+                    try:
+                        rec, was_merged = store.reclassify_document_with_merge(  # type: ignore[union-attr]
+                            udoc.document_id,
+                            account_id=account_id,
+                            owner_scope=eff_scope,
+                            accounting_role=parsed_rule.accounting_role,
+                            ledger_id=ledger_id,
+                            artifact_family=parsed_rule.artifact_family,
+                            actor=person,  # type: ignore[arg-type]
+                        )
+                    except PinnedDocumentError:
+                        skipped_pinned_ids.append(udoc.document_id)
+                        continue
                     if was_merged:
                         merged_ids.append(rec.document_id)
                     else:
                         applied_ids.append(rec.document_id)
-                return applied_ids, merged_ids
+                return applied_ids, merged_ids, skipped_pinned_ids
 
-            applied_doc_ids, merged_doc_ids = await anyio.to_thread.run_sync(_apply_docs)
+            applied_doc_ids, merged_doc_ids, skipped_pinned_doc_ids = await anyio.to_thread.run_sync(_apply_docs)
 
         return _json(
             {
                 "rule": created_rule,
                 "applied_count": len(applied_doc_ids),
                 "merged_count": len(merged_doc_ids),
+                "skipped_pinned_count": len(skipped_pinned_doc_ids),
                 "applied_document_ids": applied_doc_ids,
                 "merged_document_ids": merged_doc_ids,
+                "skipped_pinned_document_ids": skipped_pinned_doc_ids,
             },
             201,
         )
@@ -1172,27 +1483,139 @@ def build_web_routes(
             except ValueError as exc:
                 return _json({"error": "invalid_period", "detail": str(exc)}, 400)
 
-        try:
-            updated_doc, merged = await anyio.to_thread.run_sync(
-                lambda: store.reclassify_document_with_merge(  # type: ignore[union-attr]
-                    doc_id,
-                    account_id=target_account,
-                    owner_scope=target_scope,
-                    accounting_role=target_role,
-                    ledger_id=target_ledger,
-                    artifact_family=target_family,
-                    actor=person,  # type: ignore[arg-type]
-                    allow_scope_widen=confirm_share,
-                    **period_kwargs,
+        has_subaccount_ids = "subaccount_ids" in body
+        parsed_subaccount_ids: list[str] = []
+        if has_subaccount_ids:
+            raw_subs = body.get("subaccount_ids")
+            if not isinstance(raw_subs, list) or any(not isinstance(x, str) or not x.strip() for x in raw_subs):
+                return _json({"error": "invalid_subaccount_ids", "detail": "subaccount_ids must be a list of non-empty strings"}, 400)
+            parsed_subaccount_ids = sorted({x.strip().lower() for x in raw_subs})
+
+        has_placement_scope = "placement_scope" in body
+        target_placement_scope = ""
+        if has_placement_scope:
+            raw_ps = body.get("placement_scope")
+            if raw_ps is None:
+                target_placement_scope = ""
+            elif isinstance(raw_ps, str) and raw_ps.strip().lower() in ("", "account"):
+                target_placement_scope = raw_ps.strip().lower()
+            else:
+                return _json(
+                    {"error": "invalid_placement_scope", "detail": "placement_scope must be 'account' or empty"},
+                    400,
                 )
+
+        if target_placement_scope == "account" and parsed_subaccount_ids:
+            return _json(
+                {
+                    "error": "invalid_placement",
+                    "detail": "Cannot specify both placement_scope='account' and non-empty subaccount_ids",
+                },
+                400,
             )
+
+        if parsed_subaccount_ids:
+            target_subs = await anyio.to_thread.run_sync(
+                lambda: store.list_account_subaccounts(
+                    ledger_id=target_ledger, account_ids=[target_account]
+                ).get(target_account, [])
+            )
+            known_sub_ids = {str(s["subaccount_id"]) for s in target_subs}
+            unknown = [sid for sid in parsed_subaccount_ids if sid not in known_sub_ids or sid in RESERVED_SUBACCOUNT_IDS]
+            if unknown:
+                return _json(
+                    {"error": "unknown_subaccount", "detail": f"Unknown subaccount_id(s): {', '.join(unknown)}"},
+                    400,
+                )
+
+        reclassify_fields_present = any(
+            k in body
+            for k in (
+                "account_id",
+                "owner_scope",
+                "accounting_role",
+                "artifact_family",
+                "period_start",
+                "period_end",
+                "period_label",
+            )
+        ) or (target_ledger != doc.ledger_id)
+        needs_reclassify = reclassify_fields_present or not (has_subaccount_ids or has_placement_scope)
+
+        try:
+            placement_kwargs: dict[str, Any] = {}
+            if has_placement_scope:
+                placement_kwargs["placement_scope"] = target_placement_scope
+            if has_subaccount_ids:
+                placement_kwargs["subaccount_ids"] = parsed_subaccount_ids
+
+            if needs_reclassify:
+                updated_doc, merged = await anyio.to_thread.run_sync(
+                    lambda: store.reclassify_document_with_merge(  # type: ignore[union-attr]
+                        doc_id,
+                        account_id=target_account,
+                        owner_scope=target_scope,
+                        accounting_role=target_role,
+                        ledger_id=target_ledger,
+                        artifact_family=target_family,
+                        actor=person,  # type: ignore[arg-type]
+                        allow_scope_widen=confirm_share,
+                        **period_kwargs,
+                        **placement_kwargs,
+                    )
+                )
+            else:
+                def _apply_placement_only() -> Any:
+                    store.update_document_placement(
+                        doc.account_id,
+                        doc.document_id,
+                        ledger_id=doc.ledger_id,
+                        source="manual",
+                        **placement_kwargs,
+                    )
+                    return store.get_document(person, doc.document_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+
+                refreshed = await anyio.to_thread.run_sync(_apply_placement_only)
+                updated_doc, merged = (refreshed or doc), False
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_scope"}, 403)
+        except PinnedDocumentError as exc:
+            return _json(
+                {
+                    "error": "pinned_by_consumer",
+                    "pins": [{"consumer": p["consumer"], "pin_ref": p["pin_ref"]} for p in exc.pins],
+                },
+                409,
+            )
+        except KeyError as exc:
+            return _json({"error": "unknown_subaccount", "detail": str(exc)}, 400)
         except ValueError as exc:
             return _json({"error": "invalid_request", "detail": str(exc)}, 400)
-        return _json({"document": asdict(updated_doc), "merged": merged})
+
+        def _load_placement() -> dict[str, Any]:
+            if updated_doc.account_id.lower().startswith("unmapped:"):
+                return {"subaccount_ids": [], "scope": "none", "via": None}
+            _, placements = store.account_document_placement(
+                person, updated_doc.account_id, ledger_id=updated_doc.ledger_id  # type: ignore[arg-type]
+            )
+            return placements.get(updated_doc.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
+
+        placement = await anyio.to_thread.run_sync(_load_placement)
+        sub_ids = list(placement.get("subaccount_ids") or ())
+        p_scope = str(placement.get("scope") or "none")
+        doc_payload = asdict(updated_doc)
+        doc_payload["subaccount_ids"] = sub_ids
+        doc_payload["placement_scope"] = p_scope
+        return _json(
+            {
+                "document": doc_payload,
+                "merged": merged,
+                "subaccount_ids": sub_ids,
+                "placement_scope": p_scope,
+            }
+        )
 
     async def _api_document_delete(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1204,15 +1627,140 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
+        permanent = (request.query_params.get("permanent") or "").strip().lower() in ("1", "true", "yes")
+        if permanent:
+            return await _purge_trashed(person, doc_id, ledger_id)  # type: ignore[arg-type]
+
+        doc = await anyio.to_thread.run_sync(
+            lambda: store.get_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+        )
+        if doc is None:
+            return _json({"error": "not_found"}, 404)
+        if doc.account_id.lower().startswith("unmapped:"):
+            try:
+                res = await anyio.to_thread.run_sync(
+                    lambda: store.discard_quarantined_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                )
+            except FileNotFoundError:
+                return _json({"error": "not_found"}, 404)
+            except PermissionError as exc:
+                return _json({"error": "forbidden_discard", "detail": str(exc)}, 403)
+            except PinnedDocumentError as exc:
+                return _json(
+                    {
+                        "error": "pinned_by_consumer",
+                        "pins": [{"consumer": p["consumer"], "pin_ref": p["pin_ref"]} for p in exc.pins],
+                    },
+                    409,
+                )
+            return _json(res)
+
+        if ferr := await _require_writable_account(doc.account_id, ledger_id, person):  # type: ignore[arg-type]
+            return ferr
         try:
             res = await anyio.to_thread.run_sync(
-                lambda: store.discard_quarantined_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.trash_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
             )
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
         except PermissionError as exc:
-            return _json({"error": "forbidden_discard", "detail": str(exc)}, 403)
-        return _json(res)
+            return _json({"error": "cannot_trash", "detail": str(exc)}, 409)
+        except PinnedDocumentError as exc:
+            return _json(
+                {
+                    "error": "pinned_by_consumer",
+                    "pins": [{"consumer": p["consumer"], "pin_ref": p["pin_ref"]} for p in exc.pins],
+                },
+                409,
+            )
+        return _json({"status": "trashed", **res})
+
+    async def _require_writable_account(account_id: str, ledger_id: str, person: str) -> Response | None:
+        acct = await anyio.to_thread.run_sync(lambda: store.get_account_row(account_id, ledger_id=ledger_id))
+        if acct is None or not _can_view_account(acct, person):
+            return _json({"error": "not_found"}, 404)
+        if not _can_write_account(acct, person):
+            return _json({"error": "forbidden_account"}, 403)
+        return None
+
+    async def _trashed_for_write(person: str, doc_id: str, ledger_id: str) -> Response | None:
+        found = await anyio.to_thread.run_sync(
+            lambda: store.get_trashed_document(person, doc_id, ledger_id=ledger_id)
+        )
+        if found is None:
+            active = await anyio.to_thread.run_sync(
+                lambda: store.get_document(person, doc_id, ledger_id=ledger_id)
+            )
+            if active is not None:
+                return _json({"error": "not_in_trash", "detail": "Move the document to Trash first."}, 409)
+            return _json({"error": "not_found"}, 404)
+        return await _require_writable_account(found[1]["account_id"], ledger_id, person)
+
+    async def _purge_trashed(person: str, doc_id: str, ledger_id: str) -> Response:
+        if ferr := await _trashed_for_write(person, doc_id, ledger_id):
+            return ferr
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: store.purge_trashed_document(person, doc_id, ledger_id=ledger_id)
+            )
+        except FileNotFoundError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            return _json({"error": "cannot_purge", "detail": str(exc)}, 409)
+        except PinnedDocumentError as exc:
+            return _json(
+                {
+                    "error": "pinned_by_consumer",
+                    "pins": [{"consumer": p["consumer"], "pin_ref": p["pin_ref"]} for p in exc.pins],
+                },
+                409,
+            )
+        return _json({"status": "purged", "document_id": doc_id, "freed_bytes": res.get("freed_bytes", 0)})
+
+    async def _api_document_restore(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        doc_id = request.path_params["document_id"]
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        if ferr := await _trashed_for_write(person, doc_id, ledger_id):  # type: ignore[arg-type]
+            return ferr
+        try:
+            restored = await anyio.to_thread.run_sync(
+                lambda: store.restore_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+            )
+        except FileNotFoundError:
+            return _json({"error": "not_found"}, 404)
+        except TrashRestoreConflictError as exc:
+            return _json({"error": "restore_conflict", "document_id": exc.document_id, "detail": str(exc)}, 409)
+        return _json({"status": "restored", "document": asdict(restored)})
+
+    async def _api_trash(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        account_id = (request.query_params.get("account_id") or "").strip() or None
+        rows = await anyio.to_thread.run_sync(
+            lambda: store.list_trashed_documents(person, ledger_id=ledger_id, account_id=account_id)  # type: ignore[arg-type]
+        )
+        counts = await anyio.to_thread.run_sync(
+            lambda: store.count_trashed_documents(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+        )
+        return _json(
+            {
+                "ledger_id": ledger_id,
+                "retention_days": TRASH_RETENTION_DAYS,
+                "counts": counts,
+                "documents": [{**asdict(doc), **meta} for doc, meta in rows],
+            }
+        )
 
     async def _api_ocr_requeue(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1245,13 +1793,18 @@ def build_web_routes(
         accts: list[dict[str, Any]],
         groups: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        caps_by_id, _eff_providers, _avail = _effective_fetch_capabilities()
+        caps_by_id, _eff_providers, _avail = _effective_fetch_capabilities(allow_stale=True)
+        capture_policies = get_capture_policies()
         try:
             sync_states = store.list_provider_sync_state(ledger_id=ledger_id, actor=person)
             coverage_marks = store.list_coverage_marks(ledger_id=ledger_id, actor=person)
         except Exception:
             sync_states = []
             coverage_marks = []
+        try:
+            routing_arts_by_acct = store.list_account_routing_artifacts(person, ledger_id=ledger_id)
+        except Exception:
+            routing_arts_by_acct = {}
 
         states_by_prov: dict[str, list[dict[str, Any]]] = {}
         for st in sync_states:
@@ -1265,7 +1818,9 @@ def build_web_routes(
                 marks_by_acct.setdefault(aid, []).append(mk)
 
         # Pre-compute artifact capabilities and batch-fetch portal document periods in one query (no N+1).
-        prepared: list[tuple[dict[str, Any], str, str, bool, list[Any] | None, dict[str, Any] | None]] = []
+        prepared: list[
+            tuple[dict[str, Any], str, str, bool, list[Any] | None, dict[str, Any] | None, list[str] | None]
+        ] = []
         range_acct_ids: list[str] = []
         for acct in accts:
             row = dict(acct)
@@ -1275,7 +1830,7 @@ def build_web_routes(
             is_portal = (
                 row.get("channel") == "vnc"
                 or row.get("secondary_channel") == "vnc"
-                or (bool(prov) and (prov in caps_by_id or prov in get_capture_policies()))
+                or (bool(prov) and (prov in caps_by_id or prov in capture_policies))
             )
             acct_marks = marks_by_acct.get(acct_id, ())
             if status != "closed" and not acct_id.startswith("unmapped:"):
@@ -1291,20 +1846,28 @@ def build_web_routes(
                     row["covered_unavailable_periods"] = unavail_periods
             art_caps = None
             cap_spec = None
+            acct_req_arts: list[str] | None = None
             if status != "closed" and not acct_id.startswith("unmapped:") and is_portal and prov:
                 cap_spec = caps_by_id.get(prov)
+                acct_req_arts = resolve_account_routing_artifacts(
+                    prov,
+                    routing_arts_by_acct.get(acct_id, ()),
+                    capabilities=cap_spec,
+                )
                 art_caps = resolve_artifact_capabilities(
                     prov,
                     account_class=str(row.get("account_class") or "other"),
-                    acquisition_cadence=str(row.get("acquisition_cadence") or "monthly"),
+                    acquisition_cadence=str(row.get("close_cadence") or row.get("acquisition_cadence") or "monthly"),
                     capabilities=cap_spec,
                     mode="standard",
+                    requested_artifacts=acct_req_arts,
                 )
-                if art_caps and all(a.period_mode in ("range", "single_period") for a in art_caps):
+                if art_caps:
                     range_acct_ids.append(acct_id)
-            prepared.append((row, acct_id, prov, bool(art_caps is not None), art_caps, cap_spec))
+            prepared.append((row, acct_id, prov, bool(art_caps is not None), art_caps, cap_spec, acct_req_arts))
 
         portal_docs_by_acct: dict[str, list[dict[str, Any]]] = {}
+        inactive_by_acct: dict[str, tuple[set[tuple[str, str]], set[tuple[str, str]]]] = {}
         if range_acct_ids:
             try:
                 portal_docs_by_acct = store.list_portal_document_periods(
@@ -1314,20 +1877,22 @@ def build_web_routes(
                 )
             except Exception:
                 portal_docs_by_acct = {}
+            try:
+                inactive_by_acct = store.list_inactive_document_periods_by_account(
+                    person,
+                    ledger_id=ledger_id,
+                    account_ids=range_acct_ids,
+                )
+            except Exception:
+                inactive_by_acct = {}
 
         out: list[dict[str, Any]] = []
-        for row, acct_id, prov, has_portal_plan, art_caps, cap_spec in prepared:
+        for row, acct_id, prov, has_portal_plan, art_caps, cap_spec, acct_req_arts in prepared:
             if has_portal_plan and art_caps is not None:
                 docs_for_plan = portal_docs_by_acct.get(acct_id, [])
+                inact_p, trashed_p = inactive_by_acct.get(acct_id, ((), ()))
                 acct_marks = marks_by_acct.get(acct_id, ())
                 prov_states = states_by_prov.get(prov, ())
-                scoped_states = _filter_sync_states_for_account(prov_states, acct_id)
-                verified_to = compute_verified_covered_to(
-                    scoped_states,
-                    required_artifact_ids=tuple(a.artifact_id for a in art_caps),
-                )
-                if verified_to is not None:
-                    row["verified_covered_to"] = verified_to
                 plan = compute_sync_plan(
                     account=row,
                     provider=prov,
@@ -1335,7 +1900,10 @@ def build_web_routes(
                     sync_states=prov_states,
                     documents=docs_for_plan,
                     coverage_marks=acct_marks,
+                    inactive_doc_periods=inact_p,
+                    user_trashed_periods=trashed_p,
                     mode="standard",
+                    requested_artifacts=acct_req_arts,
                 )
                 row["sync_plan"] = plan.to_dict()
             out.append(row)
@@ -1354,10 +1922,19 @@ def build_web_routes(
             )
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
-        accts = await anyio.to_thread.run_sync(
-            lambda: _attach_sync_plans_sync(person, ledger_id, accts, groups=groups)  # type: ignore[arg-type]
-        )
         return _json({"accounts": accts})
+
+    async def _api_decoders(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        status = await anyio.to_thread.run_sync(
+            lambda: list_decoder_registry_status(store, ledger_id=ledger_id, person=person)
+        )
+        return _json({"ledger_id": ledger_id, **status})
 
     async def _api_coverage(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1367,15 +1944,38 @@ def build_web_routes(
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
         try:
-            accts = await anyio.to_thread.run_sync(
-                lambda: store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+            matrix = await anyio.to_thread.run_sync(
+                lambda: build_ledger_coverage(
+                    store,  # type: ignore[arg-type]
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    enrich_hook=lambda rows: _attach_sync_plans_sync(person, ledger_id, rows, groups=groups),  # type: ignore[arg-type]
+                )
             )
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
-        accts = await anyio.to_thread.run_sync(
-            lambda: _attach_sync_plans_sync(person, ledger_id, accts, groups=groups)  # type: ignore[arg-type]
-        )
-        return _json({"ledger_id": ledger_id, **build_coverage_matrix(accts)})
+        return _json({"ledger_id": ledger_id, **matrix})
+
+    async def _api_observed(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        try:
+            live_catalog = await anyio.to_thread.run_sync(_resolve_live_catalog)
+            providers = await anyio.to_thread.run_sync(
+                lambda: build_observed_provider_panel(
+                    store,  # type: ignore[arg-type]
+                    live_catalog,
+                    ledger_id=ledger_id,
+                    actor=person,  # type: ignore[arg-type]
+                )
+            )
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        return _json({"ledger_id": ledger_id, "actor": person, "providers": providers})
 
     async def _api_account_data(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1386,13 +1986,80 @@ def build_web_routes(
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
         include_preview = (request.query_params.get("include_preview") or "1").strip().lower() not in ("0", "false", "no")
+        period = (request.query_params.get("period") or "").strip() or None
+        covers = (request.query_params.get("covers") or "").strip() or None
+        if covers is not None and not is_month_key(covers):
+            return _json({"error": "invalid_covers", "message": "covers must be a YYYY-MM month"}, 400)
         data = await anyio.to_thread.run_sync(
             lambda: store.get_account_data_overview(
-                person, account_id, ledger_id=ledger_id, include_preview=include_preview  # type: ignore[arg-type]
+                person, account_id, ledger_id=ledger_id, include_preview=include_preview, period=period, covers=covers  # type: ignore[arg-type]
             )
         )
         if data is None:
             return _json({"error": "not_found"}, 404)
+
+        def _build_timeline() -> dict[str, Any] | None:
+            from accounts_library.coverage_timeline import compute_account_coverage_grid
+
+            accts = store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+            acct_row = next((a for a in accts if a.get("account_id") == account_id), None)
+            if acct_row is None:
+                return None
+            prov = str(acct_row.get("provider") or "").strip().lower()
+            stored_catalog = store.get_provider_catalog()
+            caps = stored_catalog.get(prov) if prov else None
+            # Use privacy-safe ledger verified_intervals so shared ledger accounts show
+            # identical coverage to every household viewer while keeping private accounts actor-scoped.
+            portal_wide = isinstance(caps, dict) and caps.get("supports_accounts") is False
+            acct_scope = str(acct_row.get("owner_scope") or "").strip().lower()
+            if prov:
+                if acct_scope == "ledger":
+                    target_ids = (
+                        [
+                            str(a["account_id"])
+                            for a in accts
+                            if str(a.get("provider") or "").strip().lower() == prov
+                            and str(a.get("owner_scope") or "").strip().lower() == "ledger"
+                            and not str(a.get("account_id") or "").startswith("unmapped:")
+                        ]
+                        if portal_wide
+                        else [account_id]
+                    )
+                    vi_by_acct = store.list_ledger_verified_intervals(
+                        person, ledger_id=ledger_id, account_ids=target_ids  # type: ignore[arg-type]
+                    )
+                    sync_states = [row for rows in vi_by_acct.values() for row in rows]
+                else:
+                    # Private/restricted accounts stay strictly actor-scoped (never merging another actor's ledger sibling).
+                    sync_states = store.list_provider_sync_state(
+                        ledger_id=ledger_id, actor=person, provider=prov  # type: ignore[arg-type]
+                    )
+            else:
+                sync_states = []
+            marks = store.list_coverage_marks(ledger_id=ledger_id, account_id=account_id, actor=person)  # type: ignore[arg-type]
+            docs = store.list_account_period_documents(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+            subs = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
+            inactive_p, trashed_p = store.list_inactive_document_periods(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+            routing_arts = store.list_account_routing_artifacts(person, ledger_id=ledger_id).get(account_id, ())  # type: ignore[arg-type]
+            req_arts = resolve_account_routing_artifacts(prov, routing_arts, capabilities=caps) if prov else None
+            return compute_account_coverage_grid(
+                account=acct_row,
+                subaccounts=subs,
+                capabilities=caps,
+                documents=docs,
+                sync_states=sync_states,
+                coverage_marks=marks,
+                inactive_doc_periods=inactive_p,
+                user_trashed_periods=trashed_p,
+                requested_artifacts=req_arts,
+            )
+
+        try:
+            tl_dict = await anyio.to_thread.run_sync(_build_timeline)
+            if tl_dict is not None:
+                data["coverage_timeline"] = tl_dict
+        except Exception:
+            logging.getLogger(__name__).exception("Failed to build coverage_timeline for account %s", account_id)
         return _json(data)
 
     async def _api_feeds(request: Request) -> Response:
@@ -1458,14 +2125,23 @@ def build_web_routes(
         ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
+        raw_covers = (qp.get("covers") or "").strip()
+        if raw_covers and not is_month_key(raw_covers):
+            return _json({"error": "invalid_covers", "message": "covers must be a YYYY-MM month"}, 400)
+        raw_sort = (qp.get("sort") or "period").strip().lower()
+        if raw_sort not in ("period", "arrived"):
+            return _json({"error": "invalid_sort", "message": "sort must be period or arrived"}, 400)
         try:
             kwargs: dict[str, Any] = {
+                "sort": raw_sort,
                 "ledger_id": ledger_id,
                 "account_id": qp.get("account_id") or None,
                 "provider": qp.get("provider") or None,
                 "channel": qp.get("channel") or None,
                 "artifact_family": qp.get("family") or None,
+                "exclude_family": qp.get("exclude_family") or None,
                 "period": qp.get("period") or None,
+                "covers": (qp.get("covers") or "").strip() or None,
                 "limit": limit,
                 "offset": offset,
             }
@@ -1478,10 +2154,36 @@ def build_web_routes(
             raw_failed_ocr = (qp.get("failed_ocr") or "").strip().lower()
             if raw_failed_ocr in ("1", "true", "yes") or (qp.get("parse_status") or "").strip().lower() == "failed_ocr":
                 kwargs["failed_ocr_only"] = True
-            docs = await anyio.to_thread.run_sync(lambda: store.list_documents(person, **kwargs))  # type: ignore[arg-type]
+            raw_leg = qp.get("leg")
+            if raw_leg and raw_leg.strip() and kwargs["account_id"]:
+                kwargs["leg_id"] = raw_leg
+
+            def _load_docs() -> tuple[list[Any], list[dict[str, str]], dict[str, str | None], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+                docs = store.list_documents(person, **kwargs)  # type: ignore[arg-type]
+                if kwargs["account_id"]:
+                    tags, doc_tags = store.account_document_tags(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
+                    subs, placements = store.account_document_placement(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
+                else:
+                    tags, doc_tags, subs, placements = [], {}, [], {}
+                return docs, tags, doc_tags, subs, placements
+
+            docs, acct_tags, doc_tags, acct_subs, placements = await anyio.to_thread.run_sync(_load_docs)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
-        return _json({"documents": [asdict(d) for d in docs], "offset": offset, "has_more": len(docs) == limit})
+        payload = []
+        for d in docs:
+            item = asdict(d)
+            if kwargs["account_id"]:
+                p = placements.get(d.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
+                sub_ids = list(p["subaccount_ids"])
+                item["subaccount_ids"] = sub_ids
+                item["placement_scope"] = p["scope"]
+                if acct_tags:
+                    item["leg_id"] = doc_tags.get(d.document_id)
+                elif acct_subs:
+                    item["leg_id"] = sub_ids[0] if len(sub_ids) == 1 else None
+            payload.append(item)
+        return _json({"documents": payload, "offset": offset, "has_more": len(docs) == limit})
 
     async def _api_document_detail(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1498,15 +2200,30 @@ def build_web_routes(
                 return None
             sections = store.get_document_sections(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
             prev_doc = store.get_previous_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            return doc, sections, prev_doc
+            placement = {"subaccount_ids": [], "scope": "none", "via": None}
+            if doc.account_id and not doc.account_id.lower().startswith("unmapped:"):
+                _, placements = store.account_document_placement(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                placement = placements.get(doc.document_id) or placement
+            acct_name = (
+                store.account_display_name(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                if doc.account_id
+                else None
+            )
+            return doc, sections, prev_doc, placement, acct_name
 
         loaded = await anyio.to_thread.run_sync(_load)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc = loaded
+        doc, sections, prev_doc, placement, acct_name = loaded
+        doc_payload = asdict(doc)
+        # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
+        if acct_name:
+            doc_payload["account_display_name"] = acct_name
+        doc_payload["subaccount_ids"] = list(placement.get("subaccount_ids") or ())
+        doc_payload["placement_scope"] = str(placement.get("scope") or "none")
         return _json(
             {
-                "document": asdict(doc),
+                "document": doc_payload,
                 "sections": [asdict(s) for s in sections],
                 "previous_document_id": prev_doc.document_id if prev_doc else None,
             }
@@ -1520,6 +2237,9 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
+        variant = (request.query_params.get("variant") or "").strip().lower()
+        if variant and variant not in VALID_IMAGE_VARIANTS:
+            return _json({"error": "invalid_variant"}, 400)
         range_hdr = request.headers.get("range")
 
         try:
@@ -1543,6 +2263,14 @@ def build_web_routes(
             "Accept-Ranges": "bytes",
         }
         inline_img_mime = _safe_inline_image_mime(mime, payload)
+        if variant and inline_img_mime is not None:
+            rendered = await anyio.to_thread.run_sync(
+                lambda: render_image_variant(payload, doc.source_sha256, inline_img_mime, variant)
+            )
+            if rendered is not None:
+                payload = rendered
+                inline_img_mime = "image/webp"
+                filename = _sanitize_download_filename(f"{Path(filename).stem or 'image'}.webp")
         if mime == "application/pdf" and payload.startswith(b"%PDF-"):
             headers["Content-Disposition"] = f'inline; filename="{filename}"'
             headers["Content-Security-Policy"] = (
@@ -1587,6 +2315,11 @@ def build_web_routes(
         limit = _parse_int_param(qp.get("limit"), PREVIEW_DEFAULT_ROWS, minimum=1, maximum=PREVIEW_MAX_ROWS)
         if limit is None:
             return _json({"error": "invalid_limit"}, 400)
+        section: int | None = None
+        if qp.get("section") is not None:
+            section = _parse_int_param(qp.get("section"), 0, minimum=0, maximum=100)
+            if section is None:
+                return _json({"error": "invalid_section"}, 400)
 
         try:
             loaded = await anyio.to_thread.run_sync(
@@ -1605,7 +2338,9 @@ def build_web_routes(
 
         try:
             preview = await anyio.to_thread.run_sync(
-                lambda: build_document_preview(payload, filename, mime, sheet=sheet, offset=offset, limit=limit)
+                lambda: build_document_preview(
+                    payload, filename, mime, sheet=sheet, offset=offset, limit=limit, section=section
+                )
             )
         except ExtractionError as exc:
             return _json({"error": "preview_failed", "detail": str(exc)}, 422)
@@ -1680,6 +2415,7 @@ def build_web_routes(
                 "account_id": qp.get("account_id") or None,
                 "provider": qp.get("provider") or None,
                 "artifact_family": qp.get("family") or None,
+                "exclude_synci": (qp.get("exclude_synci") or "").strip().lower() in ("1", "true", "yes"),
                 "limit": limit,
                 "highlight_start": "\x01",
                 "highlight_end": "\x02",
@@ -1777,15 +2513,24 @@ def build_web_routes(
             raw_run_id = form.get("run_id")
             if isinstance(raw_run_id, str) and raw_run_id.strip() and not prov.get("run_id"):
                 prov = {**prov, "run_id": raw_run_id.strip()}
-            provider = str(form.get("provider") or prov.get("provider") or "upload").strip().lower()
+            prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
+            provider = str(form.get("provider") or prov.get("provider") or prov_meta.get("provider") or "upload").strip().lower()
             raw_scope = form.get("owner_scope")
             explicit_scope = str(raw_scope).strip().lower() if isinstance(raw_scope, str) and raw_scope.strip() else None
-            if explicit_scope == "restricted" or str(prov.get("owner") or "").strip().lower() == "restricted":
+            prov_owner = str(prov.get("owner") or prov_meta.get("owner") or "").strip().lower()
+            if explicit_scope == "restricted" or prov_owner == "restricted":
                 return _json({"error": "forbidden_scope"}, 403)
             raw_acct = form.get("account_id")
             explicit_acct = str(raw_acct).strip() if isinstance(raw_acct, str) and raw_acct.strip() else None
+            effective_run_id = str(prov.get("run_id") or "").strip()
             if force_catalog_routing:
-                channel = default_channel
+                inferred_runner = _resolve_bridge_runner(person, effective_run_id)
+                if inferred_runner in BRIDGE_CHANNELS:
+                    channel = inferred_runner
+                    if not prov.get("runner"):
+                        prov = {**prov, "runner": inferred_runner}
+                else:
+                    channel = default_channel
             else:
                 channel = str(form.get("channel") or ("statement-fetch" if prov.get("provider") else default_channel)).strip()
             ledger_id = str(form.get("ledger_id") or prov.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
@@ -1793,8 +2538,9 @@ def build_web_routes(
             accounting_role = "unmapped"
             allowed_consumers: list[str] | None = None
             routed_family: str | None = None
+            routed_info: dict[str, Any] | None = None
             live_catalog = await anyio.to_thread.run_sync(_resolve_live_catalog)
-            if force_catalog_routing or (live_catalog is not None and (channel in ("push", "vnc", "statement-fetch") or not explicit_acct)):
+            if force_catalog_routing or (live_catalog is not None and (channel in RUNNER_DELIVERY_CHANNELS or not explicit_acct)):
                 facts = extract_routing_facts(prov)
                 routed = route_capture_file(
                     live_catalog,
@@ -1810,6 +2556,7 @@ def build_web_routes(
                     actor=person,  # type: ignore[arg-type]
                     requested_account_id=explicit_acct,
                 )
+                routed_info = routed
                 account_id = str(routed["account_id"])
                 scope = str(routed["owner_scope"])
                 accounting_role = str(routed["accounting_role"])
@@ -1845,7 +2592,18 @@ def build_web_routes(
                     accounting_role = "bind"
 
             family = routed_family or classify_artifact_family(prov, filename)
-            period = str(form.get("period") or prov.get("period") or "").strip()
+            if (
+                routed_info is not None
+                and routed_info.get("status") == "matched"
+                and not routed_info.get("explicit_accounting_role")
+                and channel.strip().lower() in RUNNER_DELIVERY_CHANNELS
+                and family == "credit_card_statement"
+            ):
+                primary_ch = str(routed_info.get("primary_channel") or "").strip().lower()
+                if primary_ch and primary_ch not in NON_PRIMARY_CHANNELS:
+                    accounting_role = "archive"
+            period = str(form.get("period") or prov.get("period") or prov_meta.get("period") or "").strip()
+            doc_title = clean_doc_title(form.get("title")) or clean_doc_title(prov_meta.get("title"))
             period_start, period_end = parse_period_range(period)
             if period_end is None:
                 fn_start, fn_end = parse_period_range(filename)
@@ -1866,6 +2624,7 @@ def build_web_routes(
                     lambda: store.ingest_bytes(
                         raw,
                         filename=filename,
+                        title=doc_title,
                         account_id=account_id,
                         owner_scope=scope,
                         uploaded_by=person,
@@ -1879,10 +2638,29 @@ def build_web_routes(
                         accounting_role=accounting_role,
                         allowed_consumers=allowed_consumers,
                         provenance=prov,
+                        ingest_run_id=effective_run_id or None,
+                        ensure_ingest_run=bool(effective_run_id),
                     )
+                )
+            except PinnedDocumentError as exc:
+                return _json(
+                    {
+                        "error": "pinned_by_consumer",
+                        "pins": [{"consumer": p["consumer"], "pin_ref": p["pin_ref"]} for p in exc.pins],
+                    },
+                    409,
                 )
             except PermissionError:
                 return _json({"error": "forbidden_account"}, 403)
+            except DocumentInTrashError as exc:
+                return _json(
+                    {
+                        "error": "in_trash",
+                        "document_id": exc.document_id,
+                        "detail": "This file is in Trash; restore it or delete it forever first.",
+                    },
+                    409,
+                )
             except ValueError:
                 return _json({"error": "invalid_request"}, 400)
             return _json({"status": "created" if created else "duplicate", "document": asdict(doc)}, 201 if created else 200)
@@ -2143,8 +2921,14 @@ def build_web_routes(
         account_id = str(body.get("account_id") or "").strip() or None
         channel = str(body.get("channel") or "push").strip().lower() or "push"
         runner = str(body.get("runner") or "").strip().lower()
+        inferred_runner = _resolve_bridge_runner(bound_person, run_id)
+        if not runner and inferred_runner:
+            runner = inferred_runner
+        if channel == "push" and runner in BRIDGE_CHANNELS:
+            channel = runner
         timings_s = body.get("timings_s") if isinstance(body.get("timings_s"), dict) else None
         diagnostics = body.get("diagnostics") if isinstance(body.get("diagnostics"), dict) else None
+        observed = body.get("observed") if isinstance(body.get("observed"), dict) else None
 
         payload: dict[str, Any] = {
             "ledger_id": ledger_id,
@@ -2192,6 +2976,7 @@ def build_web_routes(
                     account_ids=completion_account_ids or (),
                     timings_s=timings_s,
                     diagnostics=diagnostics,
+                    observed=observed,
                     runner=runner,
                 )
             )
@@ -2256,7 +3041,7 @@ def build_web_routes(
 
     async def _internal_cas(request: Request) -> Response:
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip()
+        consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
         try:
@@ -2278,7 +3063,7 @@ def build_web_routes(
 
     async def _internal_alias(request: Request) -> Response:
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip()
+        consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
         legacy_path = (request.query_params.get("path") or "").strip()
@@ -2294,7 +3079,7 @@ def build_web_routes(
     async def _internal_bindings(request: Request) -> Response:
         qp = request.query_params
         ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip()
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
         since = (qp.get("since") or "").strip() or None
@@ -2311,6 +3096,15 @@ def build_web_routes(
         offset = _parse_int_param(qp.get("offset"), 0, minimum=0, maximum=100_000)
         if limit is None or offset is None:
             return _json({"error": "invalid_pagination"}, 400)
+        raw_inc_sup = qp.get("include_superseded")
+        if raw_inc_sup is None or raw_inc_sup.strip() == "":
+            include_superseded = False
+        elif raw_inc_sup.strip().lower() in ("1", "true"):
+            include_superseded = True
+        elif raw_inc_sup.strip().lower() in ("0", "false"):
+            include_superseded = False
+        else:
+            return _json({"error": "invalid_include_superseded"}, 400)
         items = await anyio.to_thread.run_sync(
             lambda: store.list_bindings_internal(
                 ledger_id=ledger_id,
@@ -2318,11 +3112,152 @@ def build_web_routes(
                 since=since,
                 account_id=account_id,
                 exclude_channels=exclude_channels,
+                include_superseded=include_superseded,
                 limit=limit,
                 offset=offset,
             )
         )
         return _json({"ledger_id": ledger_id, "consumer": consumer, "bindings": items})
+
+    async def _internal_extractions(request: Request) -> Response:
+        qp = request.query_params
+        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        raw_sha = (qp.get("sha256") or "").strip().lower() or None
+        if raw_sha is not None:
+            try:
+                raw_sha = validate_sha256(raw_sha)
+            except ValueError:
+                return _json({"error": "invalid_sha256"}, 400)
+        account_id = (qp.get("account_id") or "").strip() or None
+        after = (qp.get("after") or "").strip() or None
+        limit = _parse_int_param(qp.get("limit"), 100, minimum=1, maximum=1000)
+        if limit is None:
+            return _json({"error": "invalid_pagination"}, 400)
+        try:
+            payload = await anyio.to_thread.run_sync(
+                lambda: list_extractions_internal(
+                    store,
+                    ledger_id=ledger_id,
+                    consumer=consumer,
+                    sha256=raw_sha,
+                    account_id=account_id,
+                    after=after,
+                    limit=limit,
+                )
+            )
+        except InvalidExtractionCursorError:
+            return _json({"error": "invalid_cursor"}, 400)
+        return _json({"ledger_id": ledger_id, "consumer": consumer, **payload})
+
+    async def _internal_accounts(request: Request) -> Response:
+        qp = request.query_params
+        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        accounts = await anyio.to_thread.run_sync(
+            lambda: store.list_accounts_internal(ledger_id=ledger_id, consumer=consumer)
+        )
+        return _json({"ledger_id": ledger_id, "consumer": consumer, "accounts": accounts})
+
+    async def _internal_coverage(request: Request) -> Response:
+        """Statement coverage per account and requirement for one internal consumer (read-only)."""
+        qp = request.query_params
+        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        raw_as_of = (qp.get("as_of") or "").strip()
+        as_of: date | None = None
+        if raw_as_of:
+            try:
+                as_of = date.fromisoformat(raw_as_of)
+            except ValueError:
+                return _json({"error": "invalid_as_of"}, 400)
+        payload = await anyio.to_thread.run_sync(
+            lambda: build_consumer_coverage(store, ledger_id=ledger_id, consumer=consumer, as_of=as_of)
+        )
+        return _json(payload)
+
+    async def _internal_pins_list(request: Request) -> Response:
+        qp = request.query_params
+        ledger_id = ((qp.get("ledger_id") or "").strip() or DEFAULT_LEDGER_ID).lower()
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        raw_ref = (qp.get("ref") or "").strip()
+        pin_ref: str | None = None
+        if raw_ref:
+            try:
+                pin_ref = normalize_pin_ref(raw_ref)
+            except ValueError as exc:
+                return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        pins = await anyio.to_thread.run_sync(
+            lambda: store.list_pins(ledger_id=ledger_id, consumer=consumer, pin_ref=pin_ref)
+        )
+        return _json({"ledger_id": ledger_id, "consumer": consumer, "pins": pins})
+
+    async def _internal_pins_create(request: Request) -> Response:
+        qp = request.query_params
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        raw_ledger = body.get("ledger_id")
+        if raw_ledger is not None and not isinstance(raw_ledger, str):
+            return _json({"error": "invalid_request", "detail": "ledger_id must be a string"}, 400)
+        body_ledger = raw_ledger.strip() if isinstance(raw_ledger, str) else ""
+        qp_ledger = (qp.get("ledger_id") or "").strip()
+        ledger_id = (body_ledger or qp_ledger or DEFAULT_LEDGER_ID).lower()
+        try:
+            pin_ref = normalize_pin_ref(body.get("ref"))
+            sha256s = normalize_sha256_list(body.get("sha256"))
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        result = await anyio.to_thread.run_sync(
+            lambda: store.pin_documents(
+                ledger_id=ledger_id,
+                consumer=consumer,
+                pin_ref=pin_ref,
+                sha256s=sha256s,
+            )
+        )
+        return _json({"ledger_id": ledger_id, "consumer": consumer, "ref": pin_ref, **result})
+
+    async def _internal_pins_delete(request: Request) -> Response:
+        qp = request.query_params
+        consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        raw_ledger = body.get("ledger_id")
+        if raw_ledger is not None and not isinstance(raw_ledger, str):
+            return _json({"error": "invalid_request", "detail": "ledger_id must be a string"}, 400)
+        body_ledger = raw_ledger.strip() if isinstance(raw_ledger, str) else ""
+        qp_ledger = (qp.get("ledger_id") or "").strip()
+        ledger_id = (body_ledger or qp_ledger or DEFAULT_LEDGER_ID).lower()
+        try:
+            pin_ref = normalize_pin_ref(body.get("ref"))
+            raw_shas = body.get("sha256")
+            sha256s = normalize_sha256_list(raw_shas) if raw_shas is not None else None
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        removed = await anyio.to_thread.run_sync(
+            lambda: store.unpin_documents(
+                ledger_id=ledger_id,
+                consumer=consumer,
+                pin_ref=pin_ref,
+                sha256s=sha256s,
+            )
+        )
+        return _json({"ledger_id": ledger_id, "consumer": consumer, "ref": pin_ref, "removed": removed})
 
     dev_assets = os.environ.get("AL_DEV_ASSETS", "").strip().lower() in ("1", "true", "yes")
     asset_media_types = {
@@ -2370,7 +3305,16 @@ def build_web_routes(
         if content is None:
             return HTMLResponse("<h1>Accounts Library</h1><p>Static assets missing.</p>", status_code=503, headers=PAGE_SECURITY_HEADERS)
         person_label = html.escape(str(who.get("name") or who.get("person_id") or ""), quote=True)
-        rendered = content.replace("{{USER_LABEL}}", person_label).replace("{{ASSET_VER}}", cur_ver)
+        ident = _build_identity()
+        base_label = f"{ident['service']} {ident['version']}"
+        build_label = f"{base_label} · {ident['short_revision']}" if ident["short_revision"] else base_label
+        build_title = f"{base_label} ({ident['revision']})" if ident["revision"] else base_label
+        rendered = (
+            content.replace("{{USER_LABEL}}", person_label)
+            .replace("{{ASSET_VER}}", cur_ver)
+            .replace("{{BUILD_LABEL}}", html.escape(build_label, quote=True))
+            .replace("{{BUILD_TITLE}}", html.escape(build_title, quote=True))
+        )
         return HTMLResponse(content=rendered, headers=PAGE_SECURITY_HEADERS)
 
     async def _serve_versioned_asset(request: Request) -> Response:
@@ -2397,16 +3341,21 @@ def build_web_routes(
         Route("/api/ledgers", _api_ledgers, methods=["GET"]),
         Route("/api/accounts", _api_accounts, methods=["GET"]),
         Route("/api/accounts", _api_accounts_create, methods=["POST"]),
+        Route("/api/accounts/{account_id}", _api_account_patch, methods=["PATCH"]),
         Route("/api/accounts/{account_id}/data", _api_account_data, methods=["GET"]),
         Route("/api/accounts/{account_id}/rules", _api_account_rules_list, methods=["GET"]),
         Route("/api/accounts/{account_id}/rules", _api_account_rules_create, methods=["POST"]),
         Route("/api/accounts/{account_id}/rules/{rule_id}", _api_account_rules_delete, methods=["DELETE"]),
         Route("/api/coverage", _api_coverage, methods=["GET"]),
+        Route("/api/observed", _api_observed, methods=["GET"]),
+        Route("/api/decoders", _api_decoders, methods=["GET"]),
         Route("/api/feeds", _api_feeds, methods=["GET"]),
         Route("/api/documents", _api_documents, methods=["GET"]),
         Route("/api/documents/{document_id}", _api_document_detail, methods=["GET"]),
         Route("/api/documents/{document_id}", _api_document_patch, methods=["PATCH"]),
         Route("/api/documents/{document_id}", _api_document_delete, methods=["DELETE"]),
+        Route("/api/documents/{document_id}/restore", _api_document_restore, methods=["POST"]),
+        Route("/api/trash", _api_trash, methods=["GET"]),
         Route("/api/ocr/requeue", _api_ocr_requeue, methods=["POST"]),
         Route("/api/documents/{document_id}/raw", _api_document_raw, methods=["GET"]),
         Route("/api/documents/{document_id}/preview", _api_document_preview, methods=["GET"]),
@@ -2420,6 +3369,12 @@ def build_web_routes(
         Route("/internal/cas/{sha256}", _internal_cas, methods=["GET"]),
         Route("/internal/alias", _internal_alias, methods=["GET"]),
         Route("/internal/bindings", _internal_bindings, methods=["GET"]),
+        Route("/internal/v1/extractions", _internal_extractions, methods=["GET"]),
+        Route("/internal/accounts", _internal_accounts, methods=["GET"]),
+        Route("/internal/coverage", _internal_coverage, methods=["GET"]),
+        Route("/internal/pins", _internal_pins_list, methods=["GET"]),
+        Route("/internal/pins", _internal_pins_create, methods=["POST"]),
+        Route("/internal/pins", _internal_pins_delete, methods=["DELETE"]),
         Route("/internal/ingest", _internal_ingest, methods=["POST"]),
         Route("/internal/ingest/complete", _internal_ingest_complete, methods=["POST"]),
         Route("/assets/{ver}/{asset_path:path}", _serve_versioned_asset, methods=["GET"]),

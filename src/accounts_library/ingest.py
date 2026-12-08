@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from accounts_library.catalog import AccountsCatalog
+from accounts_library.channels import NON_PRIMARY_CHANNELS, RUNNER_DELIVERY_CHANNELS
 from accounts_library.models import DEFAULT_LEDGER_ID, DocumentRecord
 from accounts_library.policy import classify_artifact_family, parse_period_range
 from accounts_library.store import LibraryStore
@@ -289,6 +290,8 @@ def sanitize_diagnostics(
         "exit_code",
         "error",
         "stderr_tail",
+        "milestones",
+        "ui_probes",
     )
     trimmed: dict[str, Any] = dict(cleaned)
     for k in list(trimmed.keys()):
@@ -471,6 +474,19 @@ def route_capture_file(
     }
 
 
+DOC_TITLE_MAX = 160
+
+
+def clean_doc_title(raw: Any) -> str | None:
+    """A producer-supplied display title: single line, printable, bounded; None when absent."""
+    if not isinstance(raw, str):
+        return None
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in raw).split())
+    if not text:
+        return None
+    return text if len(text) <= DOC_TITLE_MAX else text[: DOC_TITLE_MAX - 1].rstrip() + "…"
+
+
 def commit_manifest(
     store: LibraryStore,
     catalog: AccountsCatalog | None,
@@ -595,13 +611,27 @@ def commit_manifest(
         account_id = str(routed["account_id"])
         scope = str(routed["owner_scope"])
         accounting_role = str(routed["accounting_role"])
-        if close_doc_id and routed["status"] == "matched":
-            accounting_role = "bind"
         allowed_consumers = list(routed.get("consumers") or [])
         family = str(routed.get("artifact_family") or classify_artifact_family(prov, filename))
+        primary_channel = str(routed.get("primary_channel") or "").strip().lower()
+        if (
+            routed["status"] == "matched"
+            and not close_doc_id
+            and not routed.get("explicit_accounting_role")
+            and channel.strip().lower() in RUNNER_DELIVERY_CHANNELS
+            and family == "credit_card_statement"
+            and primary_channel
+            and primary_channel not in NON_PRIMARY_CHANNELS
+        ):
+            accounting_role = "archive"
+        if close_doc_id and routed["status"] == "matched":
+            accounting_role = "bind"
 
+        prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
         if "period" in prov:
             period_label = str(prov.get("period") or "").strip()
+        elif "period" in prov_meta:
+            period_label = str(prov_meta.get("period") or "").strip()
         else:
             period_label = str(manifest.get("month") or "").strip()
         p_start, p_end = parse_period_range(period_label)
@@ -636,6 +666,7 @@ def commit_manifest(
                 period_start=p_start,
                 period_end=p_end,
                 period_label=period_label,
+                title=clean_doc_title(prov.get("title")) or clean_doc_title(prov_meta.get("title")),
                 accounting_role=accounting_role,
                 allowed_consumers=allowed_consumers,
                 provenance=enriched_prov,
@@ -680,25 +711,20 @@ def commit_manifest(
     else:
         event_account = f"unmapped:{clean_provider}:{clean_actor}"
     if touched_scopes:
-        event_scope = "ledger" if all(s == "ledger" for s in touched_scopes) else "private"
-    elif requested_account_id and catalog is not None:
-        req_spec = catalog.get_account(requested_account_id)
-        event_scope = req_spec.owner_scope if req_spec is not None and req_spec.owner_scope == "ledger" else "private"
+        if any(s == "restricted" for s in touched_scopes):
+            event_scope = "restricted"
+        else:
+            event_scope = "ledger" if all(s == "ledger" for s in touched_scopes) else "private"
+    elif requested_account_id:
+        req_meta = _lookup_account_meta(store, catalog, requested_account_id, ledger_id=clean_ledger)
+        if req_meta is not None and req_meta[0] == "restricted":
+            event_scope = "restricted"
+        elif req_meta is not None and req_meta[0] == "ledger":
+            event_scope = "ledger"
+        else:
+            event_scope = "private"
     else:
         event_scope = "private"
-
-    for skip in skipped:
-        store.record_capture_event(
-            account_id=event_account,
-            provider=clean_provider,
-            channel=channel,
-            actor=clean_actor,
-            owner_scope=event_scope,
-            ledger_id=clean_ledger,
-            status="skipped",
-            reason=sanitize_error_text(skip.get("reason") or "skipped"),
-            details=skip,
-        )
 
     raw_coverage = manifest.get("coverage")
     has_unexhausted_coverage = False
@@ -799,6 +825,17 @@ def commit_manifest(
             default_account_ids=target_account_ids,
         )
 
+    raw_observed = manifest.get("observed")
+    if isinstance(raw_observed, dict) and raw_observed:
+        store.record_observed_portal(
+            ledger_id=clean_ledger,
+            actor=clean_actor,
+            provider=clean_provider,
+            observed=raw_observed,
+            run_id=clean_run_id or window_id,
+            runner=clean_runner,
+        )
+
     if status in ("ok", "empty") and target_account_ids:
         store.touch_accounts_last_synced(target_account_ids, ledger_id=clean_ledger, actor=clean_actor)
     elif status == "partial" and validated_touched:
@@ -823,6 +860,64 @@ def commit_manifest(
         timings_s=clean_timings,
         diagnostics=stored_diagnostics,
     )
+
+
+def _lookup_account_meta(
+    store: LibraryStore,
+    catalog: AccountsCatalog | None,
+    account_id: str,
+    *,
+    ledger_id: str,
+) -> tuple[str, str, str] | None:
+    """Resolve (owner_scope, effective_owner, provider) fail-closed across store and catalog."""
+    clean_ledger = (ledger_id or DEFAULT_LEDGER_ID).strip().lower()
+    store_meta: tuple[str, str, str] | None = None
+    acct = store.get_account_row(account_id)
+    if acct is not None:
+        acct_ledger = str(acct.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if acct_ledger != clean_ledger:
+            return None
+        store_meta = (
+            str(acct.get("owner_scope") or "").strip().lower(),
+            str(acct.get("owner_person") or acct.get("created_by") or "").strip().lower(),
+            str(acct.get("provider") or "").strip().lower(),
+        )
+
+    cat_meta: tuple[str, str, str] | None = None
+    if catalog is not None:
+        spec = catalog.get_account(account_id)
+        if spec is not None:
+            spec_ledger = str(getattr(spec, "ledger_id", DEFAULT_LEDGER_ID) or DEFAULT_LEDGER_ID).strip().lower()
+            if spec_ledger != clean_ledger:
+                return None
+            cat_meta = (
+                str(getattr(spec, "owner_scope", "") or "").strip().lower(),
+                str(getattr(spec, "owner_person", "") or "").strip().lower(),
+                str(getattr(spec, "provider", "") or "").strip().lower(),
+            )
+
+    if store_meta is None:
+        return cat_meta
+    if cat_meta is None:
+        return store_meta
+
+    scope_rank = {"restricted": 0, "private": 1, "ledger": 2}
+    s_scope, s_owner, s_prov = store_meta
+    c_scope, c_owner, c_prov = cat_meta
+    s_rank = scope_rank.get(s_scope, 0)
+    c_rank = scope_rank.get(c_scope, 0)
+    prov = s_prov or c_prov
+    if s_rank == 0 or c_rank == 0:
+        return ("restricted", "", prov)
+    if s_rank < c_rank:
+        return (s_scope, s_owner, prov)
+    if c_rank < s_rank:
+        return (c_scope, c_owner, prov)
+    if s_scope == "private":
+        if s_owner and c_owner and s_owner != c_owner:
+            return ("restricted", "", prov)
+        return ("private", s_owner or c_owner, prov)
+    return ("ledger", s_owner or c_owner, prov)
 
 
 def _resolve_target_accounts(
@@ -857,38 +952,156 @@ def _resolve_target_accounts(
 
     resolved: list[str] = []
     for aid in candidates:
-        acct = store.get_account_row(aid)
-        if acct is not None:
-            acct_ledger = str(acct.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-            acct_scope = str(acct.get("owner_scope") or "").strip().lower()
-            effective_owner = str(acct.get("owner_person") or acct.get("created_by") or "").strip().lower()
-            writable = (
-                clean_actor == "system"
-                or acct_scope == "ledger"
-                or (acct_scope == "private" and effective_owner == clean_actor)
-            )
-            acct_prov = str(acct.get("provider") or "").strip().lower()
-            prov_ok = not clean_provider or acct_prov == clean_provider
-            if acct_ledger == clean_ledger and writable and prov_ok:
-                resolved.append(aid)
+        meta = _lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)
+        if meta is None:
             continue
-
-        if catalog is not None:
-            spec = catalog.get_account(aid)
-            if spec is not None:
-                spec_ledger = str(getattr(spec, "ledger_id", DEFAULT_LEDGER_ID) or DEFAULT_LEDGER_ID).strip().lower()
-                spec_scope = str(getattr(spec, "owner_scope", "") or "").strip().lower()
-                spec_owner = str(getattr(spec, "owner_person", "") or "").strip().lower()
-                writable = (
-                    clean_actor == "system"
-                    or spec_scope == "ledger"
-                    or (spec_scope == "private" and spec_owner == clean_actor)
-                )
-                spec_prov = str(getattr(spec, "provider", "") or "").strip().lower()
-                prov_ok = not clean_provider or spec_prov == clean_provider
-                if spec_ledger == clean_ledger and writable and prov_ok:
-                    resolved.append(aid)
+        acct_scope, effective_owner, acct_prov = meta
+        writable = (
+            clean_actor == "system"
+            or acct_scope == "ledger"
+            or (acct_scope == "private" and effective_owner == clean_actor)
+        )
+        prov_ok = not clean_provider or acct_prov == clean_provider
+        if writable and prov_ok:
+            resolved.append(aid)
     return resolved
+
+
+def _resolve_accounts_from_refs(
+    store: LibraryStore,
+    catalog: AccountsCatalog | None,
+    *,
+    ledger_id: str,
+    actor: str,
+    provider: str,
+    raw_refs: Iterable[str],
+) -> tuple[bool, list[str]]:
+    """Resolve provider-level `account_refs` strictly within actor-writable, same-provider accounts.
+
+    Matches against both seeded `account_subaccounts` refs and explicit `routing_rules.rel`
+    matchers so sibling accounts without sub-accounts (e.g. a single-account container paired
+    with a multi-subaccount sibling on the same portal) still receive sync-state attribution.
+
+    Returns ``(has_visible_ref_selectors, matched_account_ids)``.
+    Because only actor-writable, same-provider accounts are inspected, an unresolvable ref
+    and another user's private ref behave identically (no cross-owner existence oracle, and
+    no cross-provider 4-digit mask collision).
+    """
+    from accounts_library.subaccounts import match_subaccount_refs
+
+    refs = [str(r or "").strip() for r in raw_refs if str(r or "").strip()]
+    if not refs:
+        return False, []
+    subs_by_acct = store.list_account_subaccounts(ledger_id=ledger_id)
+    rule_rels_by_acct: dict[str, set[str]] = {}
+    clean_prov = provider.strip().lower()
+    if catalog is not None:
+        acct_iter = catalog.accounts.values() if isinstance(catalog.accounts, dict) else catalog.accounts
+        for acct in acct_iter:
+            if acct.ledger_id != ledger_id:
+                continue
+            acct_rels: set[str] = set()
+            for rule in acct.routing_rules:
+                rule_rel = str(getattr(rule, "rel", "") or "").strip().lower()
+                if not rule_rel:
+                    continue
+                rule_prov = str(getattr(rule, "provider", "") or "").strip().lower()
+                if rule_prov and clean_prov and rule_prov != clean_prov:
+                    continue
+                acct_rels.add(rule_rel)
+            if acct_rels:
+                rule_rels_by_acct[acct.account_id] = acct_rels
+
+    candidate_aids = sorted(set(subs_by_acct.keys()) | set(rule_rels_by_acct.keys()))
+    if not candidate_aids:
+        return False, []
+    allowed_candidates = _resolve_target_accounts(
+        store,
+        catalog,
+        ledger_id=ledger_id,
+        actor=actor,
+        provider=provider,
+        explicit_account_ids=candidate_aids,
+    )
+    visible_subs = {aid: subs_by_acct[aid] for aid in allowed_candidates if subs_by_acct.get(aid)}
+    visible_rule_rels = {aid: rule_rels_by_acct[aid] for aid in allowed_candidates if rule_rels_by_acct.get(aid)}
+    if not visible_subs and not visible_rule_rels:
+        return False, []
+    matched_aids: list[str] = []
+    for aid in allowed_candidates:
+        sub_list = visible_subs.get(aid)
+        rel_set = visible_rule_rels.get(aid)
+        if not sub_list and not rel_set:
+            continue
+        for ref in refs:
+            if (rel_set and ref.lower() in rel_set) or (
+                sub_list and match_subaccount_refs(sub_list, {"account_ref": ref, "mask": ref})
+            ):
+                matched_aids.append(aid)
+                break
+    return True, matched_aids
+
+
+def _months_beyond_portal_history(
+    requested_from: str,
+    requested_to: str,
+    covered_from: str,
+    *,
+    max_months: int = 120,
+) -> list[str]:
+    """Return `YYYY-MM` periods in `[requested_from, requested_to]` strictly before `covered_from` (or all if empty).
+
+    Fails closed (returns `[]`) on malformed non-empty bounds or reversed windows.
+    """
+    def _parse_ym(raw: str) -> tuple[int, int] | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        if len(s) == 7 and s[4] == "-" and s[:4].isascii() and s[:4].isdigit() and s[5:7].isascii() and s[5:7].isdigit():
+            y, m = int(s[:4]), int(s[5:7])
+            return (y, m) if (1900 <= y <= 2200 and 1 <= m <= 12) else None
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            from datetime import date
+
+            try:
+                parsed = date.fromisoformat(s)
+            except ValueError:
+                return None
+            return (parsed.year, parsed.month) if 1900 <= parsed.year <= 2200 else None
+        return None
+
+    req_from_s = (requested_from or "").strip()
+    req_to_s = (requested_to or "").strip()
+    cov_from_s = (covered_from or "").strip()
+
+    start_ym = _parse_ym(req_from_s)
+    if start_ym is None:
+        return []
+    end_ym = _parse_ym(req_to_s) if req_to_s else None
+    if req_to_s and end_ym is None:
+        return []
+    cov_ym = _parse_ym(cov_from_s) if cov_from_s else None
+    if cov_from_s and cov_ym is None:
+        return []
+    if cov_ym is None and end_ym is None:
+        return []
+    if end_ym is not None and start_ym > end_ym:
+        return []
+
+    y, m = start_ym
+    out: list[str] = []
+    while len(out) < max_months:
+        cur = (y, m)
+        if end_ym is not None and cur > end_ym:
+            break
+        if cov_ym is not None and cur >= cov_ym:
+            break
+        out.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            y += 1
+            m = 1
+    return out
 
 
 def apply_coverage_updates(
@@ -997,7 +1210,16 @@ def apply_coverage_updates(
         raw_ct = str(info.get("covered_to") or "").strip()
         cf = raw_cf or (requested_from if (exhausted or "covered_from" not in info) else "")
         ct = raw_ct or (requested_to if (exhausted or "covered_to" not in info) else "")
-        art_status = str(info.get("status") or status or "ok").strip()
+        raw_art_status = str(info.get("status") or "").strip()
+        trunc_reason = str(info.get("truncated_reason") or "").strip()
+        if raw_art_status:
+            art_status = raw_art_status
+        elif exhausted and not trunc_reason:
+            art_status = "empty" if str(status or "").strip().lower() == "empty" else "ok"
+        elif str(status or "").strip().lower() == "error":
+            art_status = "error"
+        else:
+            art_status = "partial"
 
         raw_explicit_ids: list[str] = []
         raw_entry_ids = info.get("account_ids")
@@ -1011,6 +1233,18 @@ def apply_coverage_updates(
             if single_aid:
                 raw_explicit_ids = [single_aid]
 
+        raw_account_refs: list[str] = []
+        raw_entry_refs = info.get("account_refs")
+        if isinstance(raw_entry_refs, (list, tuple)):
+            for raw_ref in raw_entry_refs:
+                clean_ref = str(raw_ref or "").strip()
+                if clean_ref and clean_ref not in raw_account_refs:
+                    raw_account_refs.append(clean_ref)
+        if not raw_account_refs:
+            single_ref = str(info.get("account_ref") or "").strip()
+            if single_ref:
+                raw_account_refs = [single_ref]
+
         if raw_explicit_ids:
             entry_account_ids = _resolve_target_accounts(
                 store,
@@ -1021,6 +1255,32 @@ def apply_coverage_updates(
                 explicit_account_ids=raw_explicit_ids,
             )
             if not entry_account_ids:
+                continue
+        elif raw_account_refs:
+            matched_any, resolved_by_ref = _resolve_accounts_from_refs(
+                store,
+                catalog,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                raw_refs=raw_account_refs,
+            )
+            if matched_any:
+                if not resolved_by_ref:
+                    continue
+                entry_account_ids = resolved_by_ref
+            elif resolved_defaults:
+                entry_account_ids = _resolve_target_accounts(
+                    store,
+                    catalog,
+                    ledger_id=clean_ledger,
+                    actor=clean_actor,
+                    provider=clean_provider,
+                    explicit_account_ids=resolved_defaults,
+                )
+                if not entry_account_ids:
+                    continue
+            else:
                 continue
         elif resolved_defaults:
             entry_account_ids = _resolve_target_accounts(
@@ -1034,7 +1294,7 @@ def apply_coverage_updates(
             if not entry_account_ids:
                 continue
         else:
-            entry_account_ids = [""]
+            continue
 
         extra_details = {
             k: v
@@ -1046,6 +1306,8 @@ def apply_coverage_updates(
                 "id",
                 "account_id",
                 "account_ids",
+                "account_ref",
+                "account_refs",
                 "covered_from",
                 "covered_to",
                 "exhausted",
@@ -1054,6 +1316,11 @@ def apply_coverage_updates(
         }
         if run_id:
             extra_details["last_run_id"] = run_id
+        beyond_months = (
+            _months_beyond_portal_history(requested_from, requested_to, cf)
+            if trunc_reason.lower() == "beyond-portal-history"
+            else []
+        )
         for entry_acct in entry_account_ids:
             rec = store.upsert_provider_sync_state(
                 ledger_id=clean_ledger,
@@ -1068,6 +1335,21 @@ def apply_coverage_updates(
                 details=extra_details,
             )
             updated.append(rec)
+            if entry_acct and beyond_months:
+                for ym in beyond_months:
+                    try:
+                        store.upsert_coverage_mark(
+                            ledger_id=clean_ledger,
+                            account_id=entry_acct,
+                            artifact_family=aid,
+                            period=ym,
+                            state="beyond_lookback",
+                            reason="beyond-portal-history",
+                            run_id=run_id,
+                            actor=clean_actor,
+                        )
+                    except PermissionError:
+                        break
     return updated
 
 
@@ -1093,6 +1375,7 @@ def record_ingest_completion(
     account_ids: list[str] | tuple[str, ...] = (),
     timings_s: dict[str, Any] | None = None,
     diagnostics: dict[str, Any] | None = None,
+    observed: dict[str, Any] | None = None,
     runner: str = "",
     window_id: str = "",
 ) -> dict[str, Any]:
@@ -1123,6 +1406,21 @@ def record_ingest_completion(
             da = str(doc_entry.get("account_id") or "").strip()
             if da and da not in doc_account_ids:
                 doc_account_ids.append(da)
+    run_candidate_accounts: list[str] = []
+    run_binding_scopes: list[str] = []
+    if (run_id or "").strip():
+        for ra, b_scope, is_active in store.list_run_bindings(
+            run_id,
+            ledger_id=clean_ledger,
+            actor=clean_actor,
+            provider=clean_provider,
+        ):
+            if ra not in run_candidate_accounts:
+                run_candidate_accounts.append(ra)
+            if b_scope:
+                run_binding_scopes.append(b_scope)
+            if is_active and ra not in doc_account_ids:
+                doc_account_ids.append(ra)
     explicit_account_ids = [str(a).strip() for a in (account_ids or ()) if str(a).strip()]
 
     target_account_ids = _resolve_target_accounts(
@@ -1160,6 +1458,16 @@ def record_ingest_completion(
             default_account_ids=target_account_ids,
         )
 
+    if isinstance(observed, dict) and observed:
+        store.record_observed_portal(
+            ledger_id=clean_ledger,
+            actor=clean_actor,
+            provider=clean_provider,
+            observed=observed,
+            run_id=run_id,
+            runner=clean_runner,
+        )
+
     # Determine scoped account & owner_scope fail-closed across all touched/target/coverage accounts.
     coverage_account_ids: list[str] = []
     for st in updated_states:
@@ -1174,24 +1482,51 @@ def record_ingest_completion(
                     m_aid = str(raw_m.get("account_id") or "").strip()
                     if m_aid and m_aid not in coverage_account_ids:
                         coverage_account_ids.append(m_aid)
+        raw_entries: list[Any] = []
+        if isinstance(coverage.get("artifacts"), dict):
+            raw_entries.extend(coverage["artifacts"].values())
+        elif isinstance(coverage.get("artifacts"), list):
+            raw_entries.extend(coverage["artifacts"])
+        else:
+            raw_entries.extend(v for k, v in coverage.items() if k not in ("marks", "coverage_marks"))
+        for entry in raw_entries:
+            if isinstance(entry, dict):
+                e_aid = str(entry.get("account_id") or "").strip()
+                if e_aid and e_aid not in coverage_account_ids:
+                    coverage_account_ids.append(e_aid)
+                if isinstance(entry.get("account_ids"), (list, tuple)):
+                    for ea in entry["account_ids"]:
+                        clean_ea = str(ea or "").strip()
+                        if clean_ea and clean_ea not in coverage_account_ids:
+                            coverage_account_ids.append(clean_ea)
+    elif isinstance(coverage, list):
+        for entry in coverage:
+            if isinstance(entry, dict):
+                e_aid = str(entry.get("account_id") or "").strip()
+                if e_aid and e_aid not in coverage_account_ids:
+                    coverage_account_ids.append(e_aid)
+                if isinstance(entry.get("account_ids"), (list, tuple)):
+                    for ea in entry["account_ids"]:
+                        clean_ea = str(ea or "").strip()
+                        if clean_ea and clean_ea not in coverage_account_ids:
+                            coverage_account_ids.append(clean_ea)
 
     all_candidate_accounts: list[str] = []
-    for aid in [*target_account_ids, *explicit_account_ids, *doc_account_ids, *coverage_account_ids]:
+    for aid in [*target_account_ids, *explicit_account_ids, *doc_account_ids, *run_candidate_accounts, *coverage_account_ids]:
         if aid and aid not in all_candidate_accounts:
             all_candidate_accounts.append(aid)
 
-    touched_scopes: list[str] = []
+    touched_scopes: list[str] = list(run_binding_scopes)
     for aid in all_candidate_accounts:
         if aid.lower().startswith("unmapped:"):
             touched_scopes.append("private")
             continue
-        spec = catalog.get_account(aid) if catalog is not None else None
-        if spec is not None and spec.ledger_id == clean_ledger:
-            touched_scopes.append(spec.owner_scope)
-        else:
-            row = store.get_account_row(aid, ledger_id=clean_ledger)
-            touched_scopes.append(str(row["owner_scope"]) if row is not None else "private")
-    event_scope = "ledger" if (touched_scopes and all(s == "ledger" for s in touched_scopes)) else "private"
+        meta = _lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)
+        touched_scopes.append(meta[0] if meta is not None else "private")
+    if any(s == "restricted" for s in touched_scopes):
+        event_scope = "restricted"
+    else:
+        event_scope = "ledger" if (touched_scopes and all(s == "ledger" for s in touched_scopes)) else "private"
 
     req_clean = (account_id or "").strip()
     if req_clean and req_clean in target_account_ids and (len(all_candidate_accounts) <= 1 or event_scope == "ledger"):
@@ -1218,6 +1553,8 @@ def record_ingest_completion(
         "requested_to": requested_to,
         "artifacts": clean_artifacts,
     }
+    if target_account_ids:
+        details["accounts"] = list(target_account_ids)
     if clean_runner:
         details["runner"] = clean_runner
     if clean_window_id:

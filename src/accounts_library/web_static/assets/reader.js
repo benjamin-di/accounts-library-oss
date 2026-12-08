@@ -4,6 +4,8 @@ import {
   esc,
   fmtBytes,
   fmtChannel,
+  fmtChannelDetail,
+  fmtPeriodExact,
   fmtFamily,
   fmtPeriod,
   fmtRole,
@@ -11,6 +13,7 @@ import {
   fmtShortDate,
   formatPreviewCell,
   highlightTermHtml,
+  highlightTermsInHtml,
   hooks,
   humanizeDocTitle,
   isUnmappedAccount,
@@ -19,50 +22,184 @@ import {
   pickBalanceColumns,
   pickJsonColumns,
   renderGfmSafe,
+  stripExtractionManifest,
   renderRedlineDiffHtml,
+  setPageTitle,
   showToast,
   state,
+  PHONE_LAYOUT_QUERY,
+  scrollHost,
 } from "./core.js";
+
+function _csvEscapeCell(v) {
+  const s = String(v ?? "");
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function _buildTableSectionState(sec, fallbackIdx = 0) {
+  const rows = [...(sec.rows || [])];
+  return {
+    type: "table",
+    index: sec.index ?? fallbackIdx,
+    title: sec.title || null,
+    preamble: sec.preamble || [],
+    headers: sec.headers || [],
+    numericCols: sec.numeric_cols || [],
+    loadedRows: rows,
+    totals: sec.totals || [],
+    footnotes: sec.footnotes || [],
+    totalRows: sec.total_rows ?? rows.length,
+    hasMore: Boolean(sec.has_more),
+    limit: sec.limit || 250,
+    filterQuery: "",
+    sortCol: -1,
+    sortDir: 1,
+    wrapText: false,
+  };
+}
+
+function _computeTableBlockRows(tbl) {
+  const headers = tbl.headers;
+  const numericCols = tbl.numericCols;
+  const q = tbl.filterQuery.trim().toLowerCase();
+  let indexed = tbl.loadedRows.map((row, idx) => ({ row, num: idx + 1 }));
+  if (q) {
+    indexed = indexed.filter(({ row }) => row.some((cell) => String(cell ?? "").toLowerCase().includes(q)));
+  }
+  if (tbl.sortCol >= 0 && tbl.sortCol < headers.length) {
+    const isNum = Boolean(numericCols[tbl.sortCol]);
+    indexed.sort((a, b) => {
+      const av = a.row[tbl.sortCol] ?? "";
+      const bv = b.row[tbl.sortCol] ?? "";
+      if (isNum) {
+        const an = parseNumericForSort(av);
+        const bn = parseNumericForSort(bv);
+        if (an !== null && bn !== null) return (an - bn) * tbl.sortDir;
+        if (an !== null) return -1;
+        if (bn !== null) return 1;
+      }
+      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * tbl.sortDir;
+    });
+  }
+  const countLabel = q
+    ? `${indexed.length} matching (of ${tbl.loadedRows.length} loaded · ${tbl.totalRows} total)`
+    : tbl.totalRows === tbl.loadedRows.length
+      ? `${tbl.totalRows} ${tbl.totalRows === 1 ? "row" : "rows"}`
+      : `Showing ${tbl.loadedRows.length} of ${tbl.totalRows} rows`;
+  const tbodyHtml = indexed.length
+    ? indexed.map(({ row, num }) =>
+        `<tr><td class="row-num">${num}</td>${headers.map((_, cIdx) => {
+          const val = row[cIdx] ?? "";
+          const isNum = Boolean(numericCols[cIdx]);
+          const parsedNum = isNum ? parseNumericForSort(val) : null;
+          const negCls = parsedNum !== null && parsedNum < 0 ? " cell-neg" : "";
+          const stickyCls = cIdx === 0 && headers.length >= 7 ? " sticky-col" : "";
+          return `<td class="copy-cell${isNum ? " num" : ""}${negCls}${stickyCls}" data-copy-val="${esc(val)}" title="${esc(val ? `${val} (click to copy)` : "")}">${esc(val)}</td>`;
+        }).join("")}</tr>`
+      ).join("")
+    : `<tr><td colspan="${headers.length + 1}" class="acct-meta u-empty-cell">${q ? "No rows match filter." : "No data rows."}</td></tr>`;
+  return { indexed, countLabel, tbodyHtml };
+}
+
+function _renderTableBlockHtml(tbl, blockDomId, { showControls = true } = {}) {
+  const headers = tbl.headers;
+  const numericCols = tbl.numericCols;
+  const { indexed, countLabel, tbodyHtml } = _computeTableBlockRows(tbl);
+  const wideCls = headers.length >= 7 ? " wide-table" : "";
+  const inPreambleHtml = tbl.preamble.length
+    ? `<div class="preview-preamble preview-preamble-compact">${tbl.preamble.map((line) => `<div class="preview-preamble-line">${esc(line)}</div>`).join("")}</div>`
+    : "";
+  const tfootHtml = tbl.totals.length
+    ? `<tfoot>${tbl.totals.map((row) =>
+        `<tr class="sheet-total-row"><td class="row-num" title="Total">Σ</td>${headers.map((_, cIdx) => {
+          const val = row[cIdx] ?? "";
+          const isNum = Boolean(numericCols[cIdx]);
+          const parsedNum = isNum ? parseNumericForSort(val) : null;
+          const negCls = parsedNum !== null && parsedNum < 0 ? " cell-neg" : "";
+          const stickyCls = cIdx === 0 && headers.length >= 7 ? " sticky-col" : "";
+          return `<td class="copy-cell${isNum ? " num" : ""}${negCls}${stickyCls}" data-copy-val="${esc(val)}" title="${esc(val ? `${val} (click to copy)` : "")}">${esc(val)}</td>`;
+        }).join("")}</tr>`
+      ).join("")}</tfoot>`
+    : "";
+  const footnotesHtml = tbl.footnotes.length
+    ? `<div class="preview-footnotes">${tbl.footnotes.map((line) => `<div class="preview-footnote-line">${esc(line)}</div>`).join("")}</div>`
+    : "";
+  const controlsHtml = showControls
+    ? `<div class="preview-controls">
+        <div class="preview-controls-left">
+          ${tbl.totalRows > 5 || tbl.filterQuery ? `<input type="search" class="preview-filter-input" data-tbl-filter="${blockDomId}" placeholder="Filter loaded rows…" value="${esc(tbl.filterQuery)}" />` : ""}
+          <span class="acct-meta" data-tbl-count="${blockDomId}">${esc(countLabel)}</span>
+        </div>
+        <div class="preview-controls-right">
+          ${tbl.sortCol >= 0 ? `<button type="button" class="btn btn-xs" data-tbl-reset-sort="${blockDomId}">Reset sort</button>` : ""}
+          <button type="button" class="btn btn-xs sheet-wrap-toggle${tbl.wrapText ? " btn-active" : ""}" data-tbl-wrap="${blockDomId}" aria-pressed="${tbl.wrapText ? "true" : "false"}">${tbl.wrapText ? "Unwrap" : "Wrap text"}</button>
+          <button type="button" class="btn btn-xs sheet-copy-csv" data-tbl-copy="${blockDomId}" title="Copy visible rows as CSV">Copy CSV</button>
+        </div>
+      </div>`
+    : "";
+
+  const gridHtml = headers.length
+    ? `<div class="sheet-grid-wrap">
+        <table class="sheet-grid${wideCls}${tbl.wrapText ? " wrap-cells" : ""}">
+          <thead>
+            <tr>
+              <th class="row-num">#</th>
+              ${headers.map((h, idx) => {
+                const arrow = tbl.sortCol === idx ? (tbl.sortDir > 0 ? " ▲" : " ▼") : "";
+                const stickyCls = idx === 0 && headers.length >= 7 ? " sticky-col" : "";
+                return `<th class="sortable${numericCols[idx] ? " num" : ""}${tbl.sortCol === idx ? " sorted" : ""}${stickyCls}" data-tbl-sort="${blockDomId}" data-sort-col="${idx}" title="Click to sort">${esc(h)}${arrow}</th>`;
+              }).join("")}
+            </tr>
+          </thead>
+          <tbody data-tbl-tbody="${blockDomId}">
+            ${tbodyHtml}
+          </tbody>
+          ${tfootHtml}
+        </table>
+      </div>`
+    : `<div class="loading">This sheet has no tabular rows.</div>`;
+
+  const loadMoreHtml = tbl.hasMore
+    ? `<div class="preview-footer">
+        <span>Showing first ${tbl.loadedRows.length} of ${tbl.totalRows} rows.</span>
+        <button type="button" class="btn btn-xs" data-tbl-load-more="${blockDomId}">Load next ${Math.min(tbl.limit, tbl.totalRows - tbl.loadedRows.length)} rows</button>
+      </div>`
+    : "";
+
+  return {
+    indexed,
+    html: `${inPreambleHtml}${controlsHtml}${gridHtml}${footnotesHtml}${loadMoreHtml}`,
+  };
+}
 
 export function renderSpreadsheetPreview(container, docId, initialData, rawUrl) {
   let activeSheet = initialData.active_sheet || 0;
   let sheets = initialData.sheets || [];
-  let preamble = initialData.preamble || [];
-  let headers = initialData.headers || [];
-  let numericCols = initialData.numeric_cols || [];
-  let loadedRows = [...(initialData.rows || [])];
-  let totalRows = initialData.total_rows || loadedRows.length;
-  let hasMore = Boolean(initialData.has_more);
   let limit = initialData.limit || 250;
-  let filterQuery = "";
-  let sortCol = -1;
-  let sortDir = 1;
-  let wrapText = false;
-
+  let preamble = [];
+  let sectionsState = null; // null => single-table mode; Array => multi-section mode
+  let singleTable = null;
   let sheetReqSeq = 0;
 
-  function renderGrid() {
-    const q = filterQuery.trim().toLowerCase();
-    let indexed = loadedRows.map((row, idx) => ({ row, num: idx + 1 }));
-    if (q) {
-      indexed = indexed.filter(({ row }) => row.some((cell) => String(cell ?? "").toLowerCase().includes(q)));
+  function loadSheetPayload(data) {
+    activeSheet = data.active_sheet || 0;
+    sheets = data.sheets || sheets;
+    preamble = data.preamble || [];
+    limit = data.limit || limit;
+    if (Array.isArray(data.sections) && data.sections.length > 0) {
+      singleTable = null;
+      sectionsState = data.sections.map((sec, idx) =>
+        sec.type === "table" ? _buildTableSectionState(sec, idx) : { ...sec, index: sec.index ?? idx }
+      );
+    } else {
+      sectionsState = null;
+      singleTable = _buildTableSectionState(data, 0);
     }
-    if (sortCol >= 0 && sortCol < headers.length) {
-      const isNum = Boolean(numericCols[sortCol]);
-      indexed.sort((a, b) => {
-        const av = a.row[sortCol] ?? "";
-        const bv = b.row[sortCol] ?? "";
-        if (isNum) {
-          const an = parseNumericForSort(av);
-          const bn = parseNumericForSort(bv);
-          if (an !== null && bn !== null) return (an - bn) * sortDir;
-          if (an !== null) return -1;
-          if (bn !== null) return 1;
-        }
-        return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * sortDir;
-      });
-    }
+  }
 
+  loadSheetPayload(initialData);
+
+  function renderGrid(focusFilterId = null, focusPos = null) {
     const sheetTabsHtml = sheets.length > 1
       ? `<div class="sheet-tabs" role="tablist">${sheets.map((s, idx) =>
           `<button type="button" class="sheet-tab${idx === activeSheet ? " active" : ""}" data-sheet-idx="${idx}" role="tab" aria-selected="${idx === activeSheet ? "true" : "false"}">${esc(s.name)} <span class="acct-meta">(${esc(s.row_count)})</span></button>`
@@ -73,97 +210,144 @@ export function renderSpreadsheetPreview(container, docId, initialData, rawUrl) 
       ? `<div class="preview-preamble">${preamble.map((line) => `<div class="preview-preamble-line">${esc(line)}</div>`).join("")}</div>`
       : "";
 
-    const countLabel = q
-      ? `${indexed.length} matching (of ${loadedRows.length} loaded · ${totalRows} total)`
-      : `Showing ${loadedRows.length} of ${totalRows} rows`;
+    const tableMap = new Map();
+    let bodyHtml = "";
+
+    if (!sectionsState) {
+      const rendered = _renderTableBlockHtml(singleTable, "main");
+      tableMap.set("main", { tbl: singleTable, indexed: rendered.indexed, sectionIdx: null });
+      bodyHtml = rendered.html;
+    } else {
+      const mainParts = [];
+      const noteParts = [];
+      let noteItemCount = 0;
+
+      sectionsState.forEach((sec, arrIdx) => {
+        if (sec.type === "summary") {
+          const titleHtml = sec.title ? `<div class="preview-sec-title">${esc(sec.title)}</div>` : "";
+          const cardsHtml = (sec.items || []).map((item) =>
+            `<div class="preview-summary-card copy-cell" data-copy-val="${esc(item.value)}" title="${esc(`${item.value} (click to copy)`)}">
+              <div class="preview-summary-label">${esc(item.label)}</div>
+              <div class="preview-summary-val">${esc(item.value)}</div>
+            </div>`
+          ).join("");
+          mainParts.push(`<section class="preview-sec preview-sec-summary">${titleHtml}<div class="preview-summary-grid">${cardsHtml}</div></section>`);
+        } else if (sec.type === "table") {
+          const domId = `sec-${arrIdx}`;
+          const rendered = _renderTableBlockHtml(sec, domId);
+          tableMap.set(domId, { tbl: sec, indexed: rendered.indexed, sectionIdx: sec.index });
+          const titleHtml = sec.title ? `<div class="preview-sec-title">${esc(sec.title)}</div>` : "";
+          mainParts.push(`<section class="preview-sec preview-sec-table">${titleHtml}${rendered.html}</section>`);
+        } else if (sec.type === "notes") {
+          const lines = sec.lines || [];
+          noteItemCount += lines.length;
+          const titleHtml = sec.title ? `<div class="preview-notes-subhead">${esc(sec.title)}</div>` : "";
+          noteParts.push(`<div class="preview-notes-group">${titleHtml}${lines.map((l) => `<p class="preview-note-p">${esc(l)}</p>`).join("")}</div>`);
+        } else if (sec.type === "glossary") {
+          const items = sec.items || [];
+          noteItemCount += items.length;
+          const titleHtml = sec.title ? `<div class="preview-notes-subhead">${esc(sec.title)}</div>` : "";
+          const dlHtml = `<dl class="preview-glossary">${items.map((it) =>
+            `<div class="preview-glossary-row"><dt>${esc(it.term)}</dt><dd>${esc(it.definition)}</dd></div>`
+          ).join("")}</dl>`;
+          noteParts.push(`<div class="preview-notes-group">${titleHtml}${dlHtml}</div>`);
+        }
+      });
+
+      if (noteParts.length) {
+        mainParts.push(`
+          <details class="preview-notes-details">
+            <summary>Notes &amp; Definitions <span class="acct-meta">(${noteItemCount})</span></summary>
+            <div class="preview-notes-body">${noteParts.join("")}</div>
+          </details>`);
+      }
+      bodyHtml = mainParts.join("");
+    }
 
     container.innerHTML = `
       <div class="preview-stage">
         ${sheetTabsHtml}
         ${preambleHtml}
-        <div class="preview-controls">
-          <div class="preview-controls-left">
-            <input type="search" class="preview-filter-input" id="sheet-filter-input" placeholder="Filter loaded rows…" value="${esc(filterQuery)}" />
-            <span class="acct-meta">${esc(countLabel)}</span>
-          </div>
-          <div class="preview-controls-right">
-            ${sortCol >= 0 ? `<button type="button" class="btn btn-xs" id="sheet-reset-sort">Reset sort</button>` : ""}
-            <button type="button" class="btn btn-xs${wrapText ? " btn-active" : ""}" id="sheet-wrap-toggle" aria-pressed="${wrapText ? "true" : "false"}">${wrapText ? "Unwrap" : "Wrap text"}</button>
-            <button type="button" class="btn btn-xs" id="sheet-copy-csv" title="Copy visible rows as CSV">Copy CSV</button>
-          </div>
-        </div>
-        ${headers.length
-          ? `<div class="sheet-grid-wrap">
-              <table class="sheet-grid${wrapText ? " wrap-cells" : ""}">
-                <thead>
-                  <tr>
-                    <th class="row-num">#</th>
-                    ${headers.map((h, idx) => {
-                      const arrow = sortCol === idx ? (sortDir > 0 ? " ▲" : " ▼") : "";
-                      return `<th class="sortable${numericCols[idx] ? " num" : ""}${sortCol === idx ? " sorted" : ""}" data-sort-col="${idx}" title="Click to sort">${esc(h)}${arrow}</th>`;
-                    }).join("")}
-                  </tr>
-                </thead>
-                <tbody>
-                  ${indexed.length
-                    ? indexed.map(({ row, num }) =>
-                        `<tr><td class="row-num">${num}</td>${headers.map((_, cIdx) => {
-                          const val = row[cIdx] ?? "";
-                          const isNum = Boolean(numericCols[cIdx]);
-                          const parsedNum = isNum ? parseNumericForSort(val) : null;
-                          const negCls = parsedNum !== null && parsedNum < 0 ? " cell-neg" : "";
-                          return `<td class="copy-cell${isNum ? " num" : ""}${negCls}" data-copy-val="${esc(val)}" title="${esc(val ? `${val} (click to copy)` : "")}">${esc(val)}</td>`;
-                        }).join("")}</tr>`
-                      ).join("")
-                    : `<tr><td colspan="${headers.length + 1}" class="acct-meta u-empty-cell">No rows match filter.</td></tr>`}
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="loading">This sheet has no tabular rows.</div>`}
-        ${hasMore
-          ? `<div class="preview-footer">
-              <span>Showing first ${loadedRows.length} of ${totalRows} rows.</span>
-              <button type="button" class="btn btn-xs" id="sheet-load-more">Load next ${Math.min(limit, totalRows - loadedRows.length)} rows</button>
-            </div>`
-          : ""}
+        ${bodyHtml}
       </div>`;
 
-    const filterInput = container.querySelector("#sheet-filter-input");
-    filterInput?.addEventListener("input", (ev) => {
-      const pos = ev.target.selectionStart;
-      filterQuery = ev.target.value;
-      renderGrid();
-      const nextInput = container.querySelector("#sheet-filter-input");
+    if (focusFilterId) {
+      const nextInput = container.querySelector(`[data-tbl-filter="${focusFilterId}"]`);
       if (nextInput) {
         nextInput.focus();
-        if (typeof pos === "number") nextInput.setSelectionRange(pos, pos);
+        if (typeof focusPos === "number") nextInput.setSelectionRange(focusPos, focusPos);
       }
+    }
+
+    const bindCopyCells = (root) => {
+      root.querySelectorAll(".copy-cell").forEach((td) => {
+        td.addEventListener("click", async () => {
+          const val = td.dataset.copyVal || "";
+          if (!val) return;
+          try {
+            await navigator.clipboard.writeText(val);
+            showToast(`Copied: ${val.length > 48 ? `${val.slice(0, 48)}…` : val}`);
+          } catch {
+            showToast("Copy failed");
+          }
+        });
+      });
+    };
+
+    container.querySelectorAll("[data-tbl-filter]").forEach((inp) => {
+      inp.addEventListener("input", (ev) => {
+        const id = inp.dataset.tblFilter;
+        const entry = tableMap.get(id);
+        if (!entry) return;
+        entry.tbl.filterQuery = ev.target.value;
+        const { indexed, countLabel, tbodyHtml } = _computeTableBlockRows(entry.tbl);
+        entry.indexed = indexed;
+        const tbody = container.querySelector(`[data-tbl-tbody="${id}"]`);
+        const countEl = container.querySelector(`[data-tbl-count="${id}"]`);
+        if (tbody) {
+          tbody.innerHTML = tbodyHtml;
+          bindCopyCells(tbody);
+        }
+        if (countEl) countEl.textContent = countLabel;
+      });
     });
-    container.querySelector("#sheet-reset-sort")?.addEventListener("click", () => {
-      sortCol = -1;
-      sortDir = 1;
-      renderGrid();
+    container.querySelectorAll("[data-tbl-reset-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const entry = tableMap.get(btn.dataset.tblResetSort);
+        if (!entry) return;
+        entry.tbl.sortCol = -1;
+        entry.tbl.sortDir = 1;
+        renderGrid();
+      });
     });
-    container.querySelector("#sheet-wrap-toggle")?.addEventListener("click", () => {
-      wrapText = !wrapText;
-      renderGrid();
+    container.querySelectorAll("[data-tbl-wrap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const entry = tableMap.get(btn.dataset.tblWrap);
+        if (!entry) return;
+        entry.tbl.wrapText = !entry.tbl.wrapText;
+        renderGrid();
+      });
     });
-    container.querySelector("#sheet-copy-csv")?.addEventListener("click", async () => {
-      const csvEsc = (v) => {
-        const s = String(v ?? "");
-        return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-      };
-      const lines = [headers.map(csvEsc).join(","), ...indexed.map(({ row }) => headers.map((_, i) => csvEsc(row[i] ?? "")).join(","))];
-      try {
-        await navigator.clipboard.writeText(lines.join("\n"));
-        showToast(`Copied ${indexed.length} rows as CSV.`);
-      } catch {
-        showToast("Clipboard copy unavailable.");
-      }
+    container.querySelectorAll("[data-tbl-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = tableMap.get(btn.dataset.tblCopy);
+        if (!entry) return;
+        const { tbl, indexed } = entry;
+        const lines = [
+          tbl.headers.map(_csvEscapeCell).join(","),
+          ...indexed.map(({ row }) => tbl.headers.map((_, i) => _csvEscapeCell(row[i] ?? "")).join(",")),
+        ];
+        try {
+          await navigator.clipboard.writeText(lines.join("\n"));
+          showToast(`Copied ${indexed.length} rows as CSV.`);
+        } catch {
+          showToast("Clipboard copy unavailable.");
+        }
+      });
     });
-    container.querySelectorAll("td.copy-cell").forEach((td) => {
-      td.addEventListener("click", async () => {
-        const val = td.dataset.copyVal || "";
+    container.querySelectorAll(".copy-cell").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const val = el.dataset.copyVal || "";
         if (!val) return;
         try {
           await navigator.clipboard.writeText(val);
@@ -173,11 +357,13 @@ export function renderSpreadsheetPreview(container, docId, initialData, rawUrl) 
         }
       });
     });
-    container.querySelectorAll("th[data-sort-col]").forEach((th) => {
+    container.querySelectorAll("th[data-tbl-sort]").forEach((th) => {
       th.addEventListener("click", () => {
+        const entry = tableMap.get(th.dataset.tblSort);
+        if (!entry) return;
         const col = Number(th.dataset.sortCol);
-        if (sortCol === col) sortDir = -sortDir;
-        else { sortCol = col; sortDir = 1; }
+        if (entry.tbl.sortCol === col) entry.tbl.sortDir = -entry.tbl.sortDir;
+        else { entry.tbl.sortCol = col; entry.tbl.sortDir = 1; }
         renderGrid();
       });
     });
@@ -191,16 +377,7 @@ export function renderSpreadsheetPreview(container, docId, initialData, rawUrl) 
         try {
           const next = await api(`/api/documents/${encodeURIComponent(docId)}/preview?${ledgerParam()}&sheet=${nextIdx}&offset=0&limit=${limit}`);
           if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
-          activeSheet = next.active_sheet || nextIdx;
-          sheets = next.sheets || sheets;
-          preamble = next.preamble || [];
-          headers = next.headers || [];
-          numericCols = next.numeric_cols || [];
-          loadedRows = [...(next.rows || [])];
-          totalRows = next.total_rows || loadedRows.length;
-          hasMore = Boolean(next.has_more);
-          filterQuery = "";
-          sortCol = -1;
+          loadSheetPayload(next);
           renderGrid();
         } catch (err) {
           if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
@@ -209,24 +386,29 @@ export function renderSpreadsheetPreview(container, docId, initialData, rawUrl) 
         }
       });
     });
-    container.querySelector("#sheet-load-more")?.addEventListener("click", async (ev) => {
-      const btn = ev.currentTarget;
-      const mySeq = ++sheetReqSeq;
-      btn.disabled = true;
-      btn.textContent = "Loading…";
-      try {
-        const next = await api(`/api/documents/${encodeURIComponent(docId)}/preview?${ledgerParam()}&sheet=${activeSheet}&offset=${loadedRows.length}&limit=${limit}`);
-        if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
-        loadedRows.push(...(next.rows || []));
-        totalRows = next.total_rows || loadedRows.length;
-        hasMore = Boolean(next.has_more);
-        renderGrid();
-      } catch (err) {
-        if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
-        showToast(`Load more failed: ${err.message}`);
-        btn.disabled = false;
-        btn.textContent = "Load more";
-      }
+    container.querySelectorAll("[data-tbl-load-more]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = tableMap.get(btn.dataset.tblLoadMore);
+        if (!entry) return;
+        const { tbl, sectionIdx } = entry;
+        const mySeq = ++sheetReqSeq;
+        btn.disabled = true;
+        btn.textContent = "Loading…";
+        try {
+          const secQ = sectionIdx !== null ? `&section=${sectionIdx}` : "";
+          const next = await api(`/api/documents/${encodeURIComponent(docId)}/preview?${ledgerParam()}&sheet=${activeSheet}${secQ}&offset=${tbl.loadedRows.length}&limit=${tbl.limit}`);
+          if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
+          tbl.loadedRows.push(...(next.rows || []));
+          tbl.totalRows = next.total_rows ?? tbl.loadedRows.length;
+          tbl.hasMore = Boolean(next.has_more);
+          renderGrid();
+        } catch (err) {
+          if (docSeq !== state.renderSeq || mySeq !== sheetReqSeq) return;
+          showToast(`Load more failed: ${err.message}`);
+          btn.disabled = false;
+          btn.textContent = "Load more";
+        }
+      });
     });
   }
 
@@ -417,7 +599,7 @@ export function renderJsonPreview(container, docId, preview, rawUrl) {
 
       const txMeta = sq
         ? `${visibleTxs.length} matching (of ${loadedTxs.length} loaded · ${totalTxs} total)`
-        : `${fmtBytes(preview.byte_size)}${totalTxs ? ` · ${totalTxs} transactions` : ""}`;
+        : `${fmtBytes(preview.byte_size)}${totalTxs ? ` · ${totalTxs} ${totalTxs === 1 ? "transaction" : "transactions"}` : ""}`;
 
       container.innerHTML = `
         <div class="preview-stage">
@@ -435,7 +617,7 @@ export function renderJsonPreview(container, docId, preview, rawUrl) {
           ${txTable}
           ${hasMoreTxs
             ? `<div class="preview-footer">
-                <span>Showing first ${loadedTxs.length} of ${totalTxs} transactions.</span>
+                <span>Showing first ${loadedTxs.length} of ${totalTxs} ${totalTxs === 1 ? "transaction" : "transactions"}.</span>
                 <button type="button" class="btn btn-xs" id="json-load-more">Load next ${Math.min(limit, totalTxs - loadedTxs.length)} rows</button>
               </div>`
             : ""}
@@ -563,8 +745,25 @@ export function renderJsonPreview(container, docId, preview, rawUrl) {
   renderView();
 }
 
-export async function openDocument(docId, push = false, highlightTerm = "", proofMeta = null) {
+export async function openDocument(docId, push = false, highlightTerm = "", proofMeta = null, { prefetchedDocPromise = null } = {}) {
   const seq = ++state.renderSeq;
+  if (push && !state.activeDocId) {
+    const host = scrollHost();
+    const listKey = `${window.location.pathname}${window.location.search}`;
+    state.listScrollCache.set(listKey, {
+      scrollTop: host ? host.scrollTop : 0,
+      loadedCount: Math.max(50, state.docOffset || 0),
+    });
+    state.readerOrigin = {
+      tab: state.tab,
+      triageMode: state.triageMode,
+      selectedAccountId: state.selectedAccountId,
+      listKey,
+      usedHistoryPush: true,
+    };
+  } else if (!push && !state.readerOrigin) {
+    state.readerOrigin = null;
+  }
   state.activeDocId = docId;
   const qp = new URLSearchParams();
   if (highlightTerm) qp.set("highlight", highlightTerm);
@@ -576,7 +775,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   pane.innerHTML = `<div class="loading">Loading document…</div>`;
   let data;
   try {
-    data = await api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`);
+    data = await (prefetchedDocPromise || api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`));
   } catch (err) {
     if (seq !== state.renderSeq) return;
     pane.innerHTML = `<div class="loading">Unable to load document: ${esc(err.message)}</div>`;
@@ -584,7 +783,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   }
   if (seq !== state.renderSeq) return;
   const doc = data.document;
-  const sections = data.sections || [];
+  const sections = (data.sections || []).map((sec) => ({ ...sec, markdown: stripExtractionManifest(sec.markdown) }));
   const prevId = data.previous_document_id;
   const rawUrl = `/api/documents/${encodeURIComponent(docId)}/raw?${ledgerParam()}`;
   const mimeLower = String(doc.source_mime || "").toLowerCase();
@@ -610,13 +809,9 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   const totalSectionChars = sections.reduce((sum, s) => sum + String(s.markdown || "").length, 0);
   const lazySections = sections.length > 3 && totalSectionChars > 60000;
   const needleLower = highlightTerm.trim().toLowerCase();
-  const safeHighlightRe = needleLower.length >= 2
-    ? new RegExp(`(>[^<]*?)(${esc(highlightTerm.trim()).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi")
-    : null;
-
   const renderSectionHtml = (sec, { capRows = lazySections ? 250 : Infinity } = {}) => {
     let html = renderGfmSafe(sec.markdown, { maxTableRows: capRows });
-    if (safeHighlightRe) html = html.replace(safeHighlightRe, `$1<mark class="proof-mark hit-mark">$2</mark>`);
+    if (needleLower.length >= 2) html = highlightTermsInHtml(html, highlightTerm);
     return html;
   };
 
@@ -658,8 +853,9 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     ? `<span class="badge warn" title="Text extraction failed; viewing original file">OCR failed</span>`
     : "";
 
+  const viewImageUrl = `${rawUrl}&variant=view`;
   const imageStageHtml = `<div class="image-stage">
-    <img id="doc-image" class="doc-image" src="${esc(rawUrl)}" alt="${esc(doc.filename)}" title="Click to toggle 100% zoom" />
+    <img id="doc-image" class="doc-image" src="${esc(viewImageUrl)}" alt="${esc(doc.filename)}" title="Click to toggle 100% zoom" />
     <div class="acct-meta">Click image to zoom · ${esc(doc.filename)} (${esc(fmtBytes(doc.source_bytes))})</div>
   </div>`;
 
@@ -668,6 +864,16 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     : "";
 
   const showOutlineNow = hasOutlineSections && defaultMode === "text";
+  // Phones collapse the section list behind a "Sections" control; desktop hides the control and keeps it open.
+  const outlineIsCollapsible = Boolean(window.matchMedia?.(PHONE_LAYOUT_QUERY).matches);
+  const outlineStartsOpen = !outlineIsCollapsible;
+
+  // A direct link draws before /api/accounts arrives; the document carries its account's name for that case.
+  const acctDisplayName = state.accounts.find((a) => a.account_id === doc.account_id)?.display_name
+    || doc.account_display_name || doc.account_id;
+  // The tab is the only place two open documents are told apart, and the title no longer carries a period.
+  const tabPeriod = fmtPeriod(doc, "");
+  setPageTitle(tabPeriod ? `${humanizeDocTitle(doc)} · ${tabPeriod}` : humanizeDocTitle(doc));
 
   pane.innerHTML = `
     <div class="reader-toolbar">
@@ -677,21 +883,28 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         <span class="badge info">${esc(fmtFamily(doc.artifact_family))}</span>
         <span class="badge">${esc(fmtScope(doc.owner_scope))}</span>
         ${ocrFailedBadge}
-        <span class="acct-meta reader-meta-inline">${esc(doc.account_id)} · ${esc(fmtPeriod(doc, "Undated"))}</span>
+        <span class="acct-meta reader-meta-inline" title="${esc(acctDisplayName)}"><span class="reader-acct-name" data-acct-id="${esc(doc.account_id)}">${esc(acctDisplayName)}</span> · <span title="${esc(fmtPeriodExact(doc))}">${esc(fmtPeriod(doc, "Undated"))}</span></span>
       </div>
+      <div class="toolbar-row reader-file-meta acct-meta">${[
+        `<span class="mono">${esc(doc.filename)}</span>`,
+        doc.source_bytes ? esc(fmtBytes(doc.source_bytes)) : "",
+        doc.captured_at ? `captured ${esc(fmtShortDate(doc.captured_at))}` : "",
+        `<span title="${esc(fmtChannelDetail(doc.channel, doc))}">via ${esc(fmtChannel(doc.channel, doc))}</span>`,
+      ].filter(Boolean).join(" · ")}</div>
       <div class="toolbar-row reader-toolbar-actions">
         ${canToggle ? `<div class="reader-mode-toggle" role="group" aria-label="Document view mode">
           <button type="button" class="${defaultMode === previewModeKey ? "active" : ""}" data-reader-mode="${previewModeKey}">${previewTabLabel}</button>
           <button type="button" class="${defaultMode === "text" ? "active" : ""}" data-reader-mode="text">${textTabLabel}</button>
         </div>` : ""}
         <button type="button" class="btn btn-xs" id="move-doc-btn">Move / Reclassify</button>
+        ${String(doc.account_id || "").startsWith("unmapped:") ? "" : `<button type="button" class="btn btn-xs btn-danger" id="trash-doc-btn" title="Recoverable from the account's Trash tab for 30 days">Move to Trash</button>`}
         <a class="btn btn-xs" href="${esc(rawUrl)}" target="_blank" rel="noopener">Download</a>
         ${prevId ? `<button type="button" class="btn btn-xs" id="diff-btn">Redline vs Previous</button>` : ""}
       </div>
     </div>
     ${proofBannerHtml}
     <div id="reader-layout" class="reader-layout${showOutlineNow ? "" : " no-outline"}">
-      ${hasOutlineSections ? `<nav id="reader-outline" class="outline${showOutlineNow ? "" : " hidden"}" aria-label="Document sections">${outlineHtml}</nav>` : ""}
+      ${hasOutlineSections ? `<nav id="reader-outline" class="outline${showOutlineNow ? "" : " hidden"}" aria-label="Document sections"><details class="outline-details"${outlineStartsOpen ? " open" : ""}><summary class="outline-summary">Sections · ${sections.length}</summary>${outlineHtml}</details></nav>` : ""}
       <article id="reader-body">
         ${isImage ? `<div id="reader-image-view" class="${defaultMode === "image" ? "" : "hidden"}">${imageStageHtml}</div>` : ""}
         ${isPdf ? `<div id="reader-pdf-view" class="${defaultMode === "pdf" ? "" : "hidden"}"><iframe class="pdf-frame" ${defaultMode === "pdf" ? `src="${esc(rawUrl)}"` : `data-src="${esc(rawUrl)}"`} title="${esc(doc.filename)}"></iframe></div>` : ""}
@@ -731,17 +944,54 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     hooks.openMoveDocumentModal(doc);
   });
 
-  document.getElementById("back-btn").addEventListener("click", () => {
+  document.getElementById("trash-doc-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const clickSeq = state.renderSeq;
+    btn.disabled = true;
+    try {
+      await api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`, { method: "DELETE" });
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`Could not move to Trash: ${err.message}`, "err");
+      return;
+    }
+    showToast("Moved to Trash. Restore it from the account's Trash tab within 30 days.");
+    if (clickSeq !== state.renderSeq) return;
+    state.readerOrigin = null;
     state.activeDocId = null;
+    state.triageMode = false;
     state.tab = "documents";
-    if (state.triageMode || String(doc.account_id || "").startsWith("unmapped:")) {
+    state.selectedAccountId = doc.account_id;
+    state.accountSubtab = "documents";
+    state.periodFilter = "";
+    state.familyFilter = "";
+    state.channelFilter = "";
+    state.legFilter = "";
+    hooks.syncTabs();
+    hooks.pushAccountUrl();
+    await hooks.refreshDataInPlace({ totalNew: 1 });
+  });
+
+  document.getElementById("back-btn").addEventListener("click", () => {
+    const origin = state.readerOrigin;
+    state.readerOrigin = null;
+    state.activeDocId = null;
+    if (origin?.listKey) {
+      state.restoreListKey = origin.listKey;
+    }
+    if (origin?.usedHistoryPush && window.history.length > 1) {
+      window.history.back();
+      return;
+    }
+    state.tab = origin?.tab || "documents";
+    if (origin?.triageMode || (!origin && (state.triageMode || String(doc.account_id || "").startsWith("unmapped:")))) {
       hooks.openTriageWorkspace(true);
       return;
     }
-    if (!state.selectedAccountId && doc.account_id) {
+    if (!origin && !state.selectedAccountId && doc.account_id) {
       state.selectedAccountId = doc.account_id;
     }
-    syncTabs();
+    hooks.syncTabs();
     hooks.renderRail();
     hooks.pushAccountUrl();
     hooks.renderCurrentWorkspace();
@@ -818,6 +1068,13 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       if (lazy) {
         lazy.open = true;
         ensureLazySectionRendered(lazy);
+      }
+      if (outlineIsCollapsible) {
+        // Collapsing the list moves the target; a smooth scroll started from this click is
+        // cancelled by Chrome on phones, so jump straight to the section.
+        b.closest("details.outline-details")?.removeAttribute("open");
+        target.scrollIntoView();
+        return;
       }
       target.scrollIntoView({ behavior: "smooth" });
     });

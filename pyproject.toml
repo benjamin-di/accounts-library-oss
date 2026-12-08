@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "accounts-library"
-version = "4.0.1"
+version = "4.50.4"
 description = "Primary-source accounts document library, SHA-256 CAS, SQLite FTS5 search, strict-CSP WebUI, and read-only MCP"
 readme = "README.md"
 license = "MIT"
@@ -24,6 +24,7 @@ dependencies = [
     "httpx>=0.28,<1",
     "lxml>=5,<7",
     "openpyxl>=3.1,<4",
+    "pillow>=11,<13",
     "pydantic>=2.11,<3",
     "pypdf>=5,<7",
     "python-multipart>=0.0.20,<1",
@@ -40,7 +41,7 @@ Repository = "https://github.com/benjamin-di/accounts-library-oss"
 
 [project.optional-dependencies]
 oidc = [
-    "signin-window[oidc]>=0.17.1,<0.18",
+    "signin-window[oidc]>=0.20.0,<0.21",
 ]
 
 [project.scripts]

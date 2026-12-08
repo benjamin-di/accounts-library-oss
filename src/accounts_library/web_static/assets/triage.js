@@ -19,8 +19,10 @@ import {
   ledgerParam,
   parseProvenance,
   popModal,
+  pushAccountUrl,
   pushModal,
   renderMatcherPillsHtml,
+  setPageTitle,
   showToast,
   state,
 } from "./core.js";
@@ -47,6 +49,13 @@ export function renderTriageCardsHtml(docs) {
       : `<span class="acct-meta">No provenance matchers available; will assign this document only.</span>`;
     const roleVal = ["bind", "archive", "skip"].includes(d.accounting_role) ? d.accounting_role : "bind";
 
+    const currentUser = String(state.me?.person_id || state.me?.person || state.me?.user || "").trim().toLowerCase();
+    const canDiscard = Boolean(
+      String(d.account_id || "").toLowerCase().startsWith("unmapped:") &&
+      String(d.owner_scope || "").toLowerCase() === "private" &&
+      currentUser &&
+      String(d.uploaded_by || "").trim().toLowerCase() === currentUser
+    );
     return `<article class="triage-card" data-triage-doc="${esc(d.document_id)}">
       <div class="triage-card-head">
         <div>
@@ -103,7 +112,7 @@ export function renderTriageCardsHtml(docs) {
         <div class="triage-form-footer">
           <span class="acct-meta mono">${esc(d.account_id || "")}</span>
           <div class="toolbar-row">
-            <button type="button" class="btn btn-ghost btn-xs btn-danger-ghost triage-discard-btn" data-discard-doc="${esc(d.document_id)}">Discard</button>
+            ${canDiscard ? `<button type="button" class="btn btn-ghost btn-xs btn-danger-ghost triage-discard-btn" data-discard-doc="${esc(d.document_id)}">Discard</button>` : ""}
             <button type="submit" class="btn btn-primary btn-xs triage-submit-btn">Assign &amp; Save</button>
           </div>
         </div>
@@ -178,7 +187,27 @@ export function bindTriageCards(container, docsById) {
       }
     };
 
+    let discardArmedTimer = null;
+    const disarmDiscard = () => {
+      if (discardArmedTimer) {
+        clearTimeout(discardArmedTimer);
+        discardArmedTimer = null;
+      }
+      if (discardBtn) {
+        discardBtn.dataset.armed = "0";
+        discardBtn.textContent = "Discard";
+        discardBtn.classList.remove("btn-danger");
+      }
+    };
     discardBtn?.addEventListener("click", async () => {
+      if (discardBtn.dataset.armed !== "1") {
+        discardBtn.dataset.armed = "1";
+        discardBtn.textContent = "Confirm discard?";
+        discardBtn.classList.add("btn-danger");
+        discardArmedTimer = setTimeout(disarmDiscard, 4500);
+        return;
+      }
+      disarmDiscard();
       discardBtn.disabled = true;
       try {
         await api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`, { method: "DELETE" });
@@ -329,10 +358,12 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
     if (append) {
       const btn = pane.querySelector("#triage-load-more-btn");
       if (btn) { btn.disabled = false; btn.textContent = "Load more documents"; }
-      showToast(`Load failed (${err.message || err.status})`);
+      showToast(`Load failed (${err.message || err.status})`, "err");
       return;
     }
-    throw err;
+    pane.innerHTML = `<div class="form-error">Could not load quarantined documents: ${esc(err.message || err.status)} <button type="button" class="btn btn-xs u-ml-8" id="triage-retry-btn">Retry</button></div>`;
+    pane.querySelector("#triage-retry-btn")?.addEventListener("click", () => renderTriageView(false, ++state.renderSeq));
+    return;
   } finally {
     state.triageLoading = false;
   }
@@ -344,6 +375,7 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
   const docsById = new Map(docs.map((d) => [d.document_id, d]));
 
   if (!append) {
+    setPageTitle("Needs Triage");
     const triageCount = getTriageCount() || docs.length;
     const headerHtml = `<div class="section-header">
       <div>
@@ -415,6 +447,10 @@ export function openNewAccountModal({ provider = "", institution = "", onCreated
   }
   state.newAccountCallback = typeof onCreated === "function" ? onCreated : null;
   backdrop.classList.remove("hidden");
+  pushModal("new-account-backdrop", () => {
+    backdrop.classList.add("hidden");
+    state.newAccountCallback = null;
+  });
   instEl?.focus();
 }
 
@@ -430,6 +466,9 @@ export async function openAccountRulesModal(accountId) {
   if (subEl) subEl.textContent = acct ? `${acct.display_name || acct.account_id} (${acct.account_id})` : accountId;
   bodyEl.innerHTML = `<div class="loading">Loading routing rules…</div>`;
   backdrop.classList.remove("hidden");
+  pushModal("rules-backdrop", () => {
+    backdrop.classList.add("hidden");
+  });
 
   try {
     const data = await api(`/api/accounts/${encodeURIComponent(accountId)}/rules?${ledgerParam()}`);
@@ -475,6 +514,106 @@ export async function openAccountRulesModal(accountId) {
   } catch (err) {
     bodyEl.innerHTML = `<div class="form-error">Could not load rules: ${esc(err.message || err.status)}</div>`;
   }
+}
+
+export async function syncMoveDocSubaccountPicker(accountId, doc) {
+  const wrap = document.getElementById("move-doc-subacct-wrap");
+  const sel = document.getElementById("move-doc-subacct-select");
+  if (!wrap || !sel) return;
+  const acctId = String(accountId || "").trim();
+  if (!acctId || acctId === "__new__" || acctId.startsWith("unmapped:")) {
+    wrap.classList.add("hidden");
+    sel.innerHTML = "";
+    if (state.moveDocContext) state.moveDocContext.subaccountPayloadByKey = new Map();
+    return;
+  }
+  let subs = [];
+  if (state.accountOverview && state.accountOverview.account_id === acctId && Array.isArray(state.accountOverview.subaccounts)) {
+    subs = state.accountOverview.subaccounts;
+  } else {
+    wrap.classList.add("hidden");
+    sel.innerHTML = "";
+    if (state.moveDocContext) state.moveDocContext.subaccountPayloadByKey = new Map();
+    try {
+      const ov = await api(`/api/accounts/${encodeURIComponent(acctId)}/data?${ledgerParam()}&include_preview=0`);
+      if (!state.moveDocContext || document.getElementById("move-doc-account-select")?.value !== acctId) return;
+      subs = Array.isArray(ov?.subaccounts) ? ov.subaccounts : [];
+    } catch {
+      subs = [];
+    }
+  }
+  if (!subs.length) {
+    wrap.classList.add("hidden");
+    sel.innerHTML = "";
+    if (state.moveDocContext) state.moveDocContext.subaccountPayloadByKey = new Map();
+    return;
+  }
+  const payloadByKey = new Map();
+  const opts = [];
+  const sameAccount = doc && String(doc.account_id || "") === acctId;
+  opts.push(`<option value="__keep__">${sameAccount ? "Keep current" : "Auto-detect"}</option>`);
+  payloadByKey.set("account", { placement_scope: "account" });
+  opts.push(`<option value="account">All (whole account)</option>`);
+
+  if (subs.length > 4) {
+    const byKind = new Map();
+    for (const s of subs) {
+      const k = String(s.kind || "").trim().toLowerCase() || "other";
+      if (!byKind.has(k)) byKind.set(k, []);
+      byKind.get(k).push(s);
+    }
+    const groupOpts = [];
+    for (const [k, items] of byKind.entries()) {
+      if (items.length <= 1) continue;
+      const activeIds = items.filter((b) => String(b.status || "active").toLowerCase() === "active").map((b) => b.subaccount_id);
+      const ids = activeIds.length ? activeIds : items.map((b) => b.subaccount_id);
+      const label = `${k.charAt(0).toUpperCase() + k.slice(1).replace(/[_-]+/g, " ")} (${items.length})`;
+      const key = `kind:${k}`;
+      payloadByKey.set(key, { subaccount_ids: ids });
+      groupOpts.push(`<option value="${esc(key)}">${esc(label)}</option>`);
+    }
+    if (groupOpts.length) {
+      opts.push(`<optgroup label="Groups">${groupOpts.join("")}</optgroup>`);
+    }
+  }
+
+  const subOpts = subs.map((s) => {
+    const key = `sub:${s.subaccount_id}`;
+    payloadByKey.set(key, { subaccount_ids: [s.subaccount_id] });
+    return `<option value="${esc(key)}">${esc(s.label || s.subaccount_id)}</option>`;
+  });
+  opts.push(`<optgroup label="Sub-accounts">${subOpts.join("")}</optgroup>`);
+  payloadByKey.set("auto", { subaccount_ids: [] });
+  opts.push(`<option value="auto">Auto / Clear manual</option>`);
+
+  sel.innerHTML = opts.join("");
+  if (sameAccount) {
+    const curScope = String(doc.placement_scope || "none");
+    const curIds = Array.isArray(doc.subaccount_ids) ? [...doc.subaccount_ids].sort() : [];
+    let selectedKey = "__keep__";
+    if (curScope === "account") {
+      selectedKey = "account";
+    } else if (curScope === "subaccounts" && curIds.length === 1 && payloadByKey.has(`sub:${curIds[0]}`)) {
+      selectedKey = `sub:${curIds[0]}`;
+    } else if (curScope === "subaccounts" && curIds.length > 1) {
+      for (const [k, p] of payloadByKey.entries()) {
+        if (!k.startsWith("kind:")) continue;
+        const want = [...(p.subaccount_ids || [])].sort();
+        if (want.length === curIds.length && want.every((v, i) => v === curIds[i])) {
+          selectedKey = k;
+          break;
+        }
+      }
+    }
+    sel.value = selectedKey;
+  } else {
+    sel.value = "__keep__";
+  }
+  if (state.moveDocContext) {
+    state.moveDocContext.subaccountPayloadByKey = payloadByKey;
+    state.moveDocContext.initialSubaccountKey = sel.value;
+  }
+  wrap.classList.remove("hidden");
 }
 
 export function openMoveDocumentModal(doc) {
@@ -527,6 +666,11 @@ export function openMoveDocumentModal(doc) {
   shareNote?.classList.toggle("hidden", !isPromote);
 
   backdrop.classList.remove("hidden");
+  syncMoveDocSubaccountPicker(acctSel.value, doc);
+  pushModal("move-doc-backdrop", () => {
+    backdrop.classList.add("hidden");
+    state.moveDocContext = null;
+  });
   acctSel.focus();
 }
 

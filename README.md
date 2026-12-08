@@ -51,6 +51,55 @@ The compose example binds strictly to `127.0.0.1:8000`, persists state in `./dat
 
 Ledgers (`financial`, `health`, `business`, etc.) isolate domains further with independent consumer grants and optional group requirements.
 
+### Statement requirements
+
+Most accounts receive one kind of statement and need no setup. When one account receives several (a current and a savings export, or one statement per currency), declare them so each is tracked on its own schedule instead of a fresh one hiding a missing one:
+
+```bash
+accounts-library requirements neo-main --suggest     # propose requirements from the statements on file; changes nothing
+accounts-library requirements neo-main --accept      # apply the proposal as it stands
+accounts-library requirements neo-main --set plan.json   # apply an edited proposal ('-' reads stdin)
+accounts-library requirements neo-main --assign savings doc_abc doc_def   # assign documents by example
+accounts-library requirements neo-main               # show requirements with their coverage
+accounts-library requirements neo-main --clear       # remove
+```
+
+A requirement has an `id`, a `label`, an optional `cadence` (`monthly`, `quarterly`, `annual`; default: the account's), `match` rules, `clean_check_artifacts` and `quiet_evidence`. A document counts for a requirement when:
+
+1. it was assigned to it explicitly, or
+2. exactly one requirement has a `match` rule whose recorded facts (`artifact` export type, `rel` sub-account, `currency`, `kind`) all equal the document's, or
+3. its filename has the same shape as documents already assigned by hand, and all of those point to the same requirement.
+
+There are no filename patterns to write. A document matching two requirements counts for neither and is reported as ambiguous; statements that count for none are reported as unassigned. A clean sync check counts only from the export types a requirement names in `clean_check_artifacts`, and a zero feed balance only when it opts in with `quiet_evidence: zero_balance:<CCY>`. The account reports its worst requirement and its earliest due date. Requirements replace currency legs on an account that declares both.
+
+Each requirement also has an `evidence` mode. `official` requirements are satisfied only by official statements (PDF bank, card, or broker statements, bound or archived), and their clean sync checks count only from export types that produced official documents. `export` requirements accept any matching document, as before. Without an explicit `evidence`, the mode is derived: `official` when an official PDF already counts for the requirement, otherwise `export`; listings show which with `evidence_source` (`set` or `derived`). `--suggest` proposes official PDF series alongside data exports and marks each proposal's mode.
+
+Internal consumers read the result from `GET /internal/coverage?ledger_id=&consumer=` (status and dates per account and requirement, for accounts granted to that consumer), and each active `/internal/bindings` item on a granted account carries the `requirement_id` its document counts for (`null` on superseded bindings or ungranted accounts).
+
+### Sub-accounts
+
+Ingest (`/api/ingest`, `/internal/ingest`) takes an optional display title from the producer, as a `title` form field or `meta.title` in provenance; it is folded to one line of at most 160 characters. Without one, the title is the filename stem.
+
+An account can declare sub-accounts (currency, product or pocket): `accounts-library subaccounts <account_id> --set FILE` (JSON list of `subaccount_id`, `label`, `kind`, `currency`, `status`, `refs`), `--assign DOC_ID... --to SUB_ID...` / `--unassign DOC_ID...` for documents, `--clear`. Existing currency legs seed them once. A document is linked by explicit assignment, then by a unique structured reference in its provenance (`account_number`, `iban`, `feed_account`, `account_ref`, `rel`), then by a unique active currency; references that point at two sub-accounts link to none. The CLI masks references to their last four characters.
+
+Internal consumers list their granted accounts and sub-accounts with `GET /internal/accounts?ledger_id=&consumer=` (no references). `/internal/bindings` items carry `facts` (`artifact`, `kind`, `doc_type`, `currency`), `subaccount_ids`, `is_active` and `superseded_by`; add `include_superseded=1` to also list superseded bindings. Account-derived values cover only accounts granted to the consumer and document-derived values only documents it can read.
+
+
+### Consumer pins
+
+An internal consumer pins the documents it has closed a period on: `POST /internal/pins?consumer=` with `{"ledger_id", "pin_ref", "sha256s"}`, `GET /internal/pins` to list them with `available` and any recorded overrides, `DELETE /internal/pins` to release them. A hash the consumer cannot read is answered `not_readable`, whether or not it exists. While a pin holds, any change that would make that document unreadable to the consumer (delete, garbage collection, reclassify or merge, supersession without a readable successor, narrowing a ledger, account or binding) is refused with HTTP 409 `pinned_by_consumer` (CLI exit code 2) and rolls back. `accounts-library delete-document DOC_ID --force-pinned REASON` overrides and records the reason; `accounts-library pins` lists all pins for operators.
+### Currency legs
+
+One account can hold several currency sub-accounts (for example a current account with EUR and USD legs). Declare them so each leg gets its own freshness instead of a fresh leg hiding a stale one:
+
+```bash
+accounts-library legs bank-alpha-current EUR:100000001111 USD:100000002222 --ledger-id financial
+accounts-library legs bank-alpha-current            # show
+accounts-library legs bank-alpha-current --clear    # remove
+```
+
+A document counts for a leg only when its filename carries a 6+ digit suffix of exactly one leg's account number, or else exactly one leg's currency code. Everything else (Synci captures, tax packs, multi-currency statements) stays account-wide. A leg is up to date from its own statements, the account's clean sync check, or a zero balance in the newest Synci capture; the account reports its worst leg.
+
 ## Connecting Producers
 
 ### 1. `statement-fetch-oss` (`--sink accounts-library`)
@@ -72,6 +121,30 @@ Point `ibkr-flex-accounting --archive /imports/ibkr-flex` at a shared folder and
 
 Configure a `synci` entry in `sources.yaml` using either `transport: api` (with `token_env: SYNCI_API_TOKEN`) or `transport: directory` for local `synci-capture/1` JSON drops.
 
+Every stream needs a route (`routes` on the source, or a file named by `AL_SYNCI_ROUTES_PATH`) mapping it to an account. A capture with no route is never ingested, and for as long as one exists the source reports `error` on the Sync & Coverage card and on its accounts' feed health. To leave a stream out on purpose, give it a route with `active: false`. Independently of run status, an account's feed turns `stale` once its newest ingested capture is more than 5 days old.
+
+With `transport: api`, a route key must equal the connection's slug (`<institution>-<cc>-<last4>`) or its connection id; directory captures still match a key contained in the folder or file name. `token_env` may be a list to poll several tokens, `min_interval_hours` spaces polls, and `max_pages` (1-10000) caps pagination.
+
+To trial the API next to an existing directory feed, add a second Synci source under a name other than `synci`, with `transport: api`, `shadow: true` and `compare_dir` pointing at the directory captures. A shadow source ingests nothing and never writes to `compare_dir`; it compares settled booked transactions (older than 48 hours) on both sides and reports mismatches, stale sides and one-sided connections as findings.
+
+## Decoded Extractions
+
+Accounts Library can decode stored statements and feeds into immutable `extraction/1` canonical JSON payloads stored in CAS and indexed in SQLite (`extractions`, `decoder_promotions`).
+
+- **Contract (`extraction/1`):** Pure decoders emit only what a document states — account refs, ordered entries with decimal-string amounts and ISO dates/timestamps, stated opening/closing/interim balances, notes, and optional feed metadata. Reconciliation (`reconcile`) verifies `opening + sum(booked entries) == closing` per account ref and currency; continuity (`continuity`) verifies consecutive statement balances join.
+- **Append-only store & decode queue:** Ingest enqueues a `decode` job when a document's catalog id matches a registered decoder, or when it has no catalog id and at least one registered decoder defines `detect()`; content detection runs in the decode worker (never under the ingest write lock), stamping a unique match or visibly recording ambiguous/unmatched detection on provenance without decoding. Existing `(source_sha256, decoder, decoder_version)` rows are never overwritten; decoder errors are stored as `failed` rows with a short machine error code (never raw exception text).
+- **Promotion gate:** Only promoted decoder versions are served to consumers. Generate CAS-backed evidence and promote via CLI (evidence is retained in `decoder_evidence` across GC, and promotion refuses stale evidence, missing/mismatched/ungoldened fixtures, unaccepted diffs via `--accept-diff`, or unaccepted findings via `--accept-findings`):
+  ```bash
+  accounts-library decode --decoder demo-transactions-csv --all --data-dir ./data
+  accounts-library decoders list --data-dir ./data
+  accounts-library decoders evidence demo-transactions-csv 1 --data-dir ./data
+  accounts-library decoders promote demo-transactions-csv 1 --evidence <sha256> --data-dir ./data
+  ```
+- **APIs & privacy boundary:**
+  - Owner JSON API `GET /api/decoders` reports per-catalog-id decode coverage (`decoded`, `pending`, `not_applicable`, `missing`) with document counts, ordered statements first.
+  - Internal consumer API `GET /internal/v1/extractions?ledger_id=&consumer=&sha256=` (or `&account_id=&after=<cursor>&limit=`) uses the same bearer auth and account/document scoping as `/internal/bindings`, serves only promoted versions, and resolves `subaccount_id` at read time (marking unmatched documents `unassigned`). Own-account identifiers (`accounts[].iban`, `number`, `holder`) are stripped before serving; transaction content (`description`, `counterparty`, `entries[].meta`) is served as stated because consumers need it (for example, counterparty accounts for transfer matching).
+  - **Cursor semantics:** Paging uses an opaque cursor over `(extractions.seq, account_id)` where `seq` is a never-reused `AUTOINCREMENT` sequence, so an old document decoded later still reaches an incremental reader and multi-account bindings never drop across page boundaries. `next_cursor` is always positioned after the last returned item (or echoes the request cursor on an empty page) for tail polling. The cursor covers new extractions; binding moves are visible through `/internal/bindings` (`since`); when `promotion_epoch` changes, re-read from the start.
+
 ## Configuration (`AL_*` Environment Variables)
 
 | Variable | Default | Purpose |
@@ -83,10 +156,11 @@ Configure a `synci` entry in `sources.yaml` using either `transport: api` (with 
 | `AL_SYNC_INTERVAL_SECONDS` | `900` | Background poll interval for configured `sources.yaml` feeds |
 | `AL_INGEST_TOKENS` | *(unset)* | Comma-separated `source:token` pairs for `/api/ingest` and `/internal/ingest` |
 | `AL_MCP_BEARER_TOKEN` | *(unset)* | Bearer token(s) for HTTP `/mcp` gateway admission |
-| `AL_INTERNAL_CONSUMER_TOKEN` | *(unset)* | Comma-separated `consumer:token` pairs for `/internal/bindings` and `/internal/cas/{sha256}` |
+| `AL_INTERNAL_CONSUMER_TOKEN` | *(unset)* | Comma-separated `consumer:token` pairs for `/internal/bindings`, `/internal/coverage` and `/internal/cas/{sha256}` |
 | `AL_OIDC_ISSUER` / `AL_OIDC_CLIENT_ID` | *(unset)* | OIDC provider settings (requires `accounts-library[oidc]`) |
 | `AL_OIDC_REQUIRED_GROUP` | `accounts-library` | Required OIDC group claim when OIDC is enabled |
 | `AL_EXTRACTION_URL` | *(unset)* | Optional external OCR/document extractor endpoint (falls back to in-process `pypdf` when unset) |
+| `AL_FETCH_CONFIRMATION_HANDBACK` | `1` | Ask hosted `statement-fetch` sign-in windows to hand mid-run confirmations (e.g. SMS codes) back to the person (`0`/`false`/`off` disables) |
 | `AL_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 ## Security, Privacy & Deployment Notes

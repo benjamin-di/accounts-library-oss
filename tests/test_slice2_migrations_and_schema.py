@@ -507,7 +507,17 @@ def test_maintenance_backfill_not_called_on_create_app_startup_and_maintain_cli(
     rc = cli_main(["maintain", "--data-dir", str(data_dir)])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert set(payload.keys()) == {"deduped", "reclassified", "roles_repaired", "periods_updated", "sync_states_repaired"}
+    assert set(payload.keys()) == {
+        "deduped",
+        "reclassified",
+        "roles_repaired",
+        "periods_updated",
+        "fabricated_starts_cleared",
+        "sync_states_repaired",
+        "flex_docs_repaired",
+        "flex_docs_superseded",
+        "runner_missing_export_type",
+    }
 
 
 def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:

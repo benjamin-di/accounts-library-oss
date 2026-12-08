@@ -6,8 +6,10 @@ import calendar
 import json
 import os
 import re
+import stat
+import threading
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -128,6 +130,34 @@ def parse_period_end(period: str | None) -> str | None:
     return end
 
 
+def normalize_first_of_month_statement_period(
+    period_start: str | None,
+    period_end: str | None,
+    artifact_family: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Map single-date monthly statements issued on the 1st of a month back to prior month-end.
+
+    Some banks date a prior-month consolidated statement on the 1st of the following month
+    (e.g. ``2026-04-01`` for March). Normalizing ``period_end`` to ``2026-03-31`` (while
+    returning the original ``issue_date`` for provenance) keeps both ``document_month_span``
+    and ``_COVERS_MONTH_SQL`` aligned on the actual covered month.
+
+    Returns ``(period_start, period_end, statement_issue_date_or_None)``.
+    """
+    if period_start is not None or not period_end:
+        return period_start, period_end, None
+    if (artifact_family or "").strip().lower() not in ("estatement", "credit_card_statement"):
+        return period_start, period_end, None
+    if not re.fullmatch(r"\d{4}-\d{2}-01", period_end):
+        return period_start, period_end, None
+    try:
+        parsed = date.fromisoformat(period_end)
+    except ValueError:
+        return period_start, period_end, None
+    prior_end = (parsed - timedelta(days=1)).isoformat()
+    return None, prior_end, period_end
+
+
 @dataclass(frozen=True)
 class ProviderCapturePolicy:
     provider: str
@@ -135,6 +165,7 @@ class ProviderCapturePolicy:
     default_artifacts: tuple[str, ...]
     opt_in_artifacts: tuple[str, ...] = ()
     archive_artifacts: tuple[str, ...] = ()
+    artifacts: tuple[dict[str, Any], ...] = ()
     default_options: tuple[tuple[str, Any], ...] = ()
     archive_options: tuple[tuple[str, Any], ...] = ()
     default_cadence: str = "monthly"
@@ -184,14 +215,77 @@ def _coerce_options(val: Any) -> tuple[tuple[str, Any], ...]:
     return ()
 
 
+def _coerce_positive_int_or_none(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+        return iv if iv > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_artifacts(val: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(val, (list, tuple)):
+        return ()
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip()
+        if not aid or aid in seen_ids:
+            continue
+        seen_ids.add(aid)
+        entry: dict[str, Any] = {"id": aid}
+        raw_pm = str(item.get("period_mode") or "").strip().lower()
+        if raw_pm in ("listing", "range", "single_period"):
+            entry["period_mode"] = raw_pm
+        raw_cad = str(item.get("cadence") or "").strip().lower()
+        if raw_cad:
+            entry["cadence"] = raw_cad
+        max_lb = _coerce_positive_int_or_none(item.get("max_lookback_days"))
+        if max_lb is not None:
+            entry["max_lookback_days"] = max_lb
+        max_span = _coerce_positive_int_or_none(item.get("max_span_days"))
+        if max_span is not None:
+            entry["max_span_days"] = max_span
+        if "content_addressed" in item:
+            entry["content_addressed"] = bool(item["content_addressed"])
+        if "archive" in item:
+            entry["archive"] = bool(item["archive"])
+        if "default" in item:
+            entry["default"] = bool(item["default"])
+        out.append(entry)
+    return tuple(out)
+
+
+_CAPTURE_POLICIES_CACHE_LOCK = threading.Lock()
+_CAPTURE_POLICIES_CACHE: dict[str, tuple[tuple[int, int], dict[str, ProviderCapturePolicy]]] = {}
+
+
 def load_capture_policies(path: Path | str | None = None) -> dict[str, ProviderCapturePolicy]:
-    """Load provider capture policies from a YAML or JSON file (defaults to `AL_CAPTURE_POLICIES_PATH`)."""
+    """Load provider capture policies from a YAML or JSON file (defaults to `AL_CAPTURE_POLICIES_PATH`).
+
+    Results are cached per resolved path and `(st_mtime_ns, st_size)` so repeated per-account lookups
+    do not re-parse the YAML file on every request.
+    """
     raw_path = str(path).strip() if path is not None else os.environ.get("AL_CAPTURE_POLICIES_PATH", "").strip()
     if not raw_path:
         return {}
     p = Path(raw_path)
-    if not p.is_file():
+    try:
+        st = p.stat()
+    except OSError:
         return {}
+    if not stat.S_ISREG(st.st_mode):
+        return {}
+    cache_key = str(p)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _CAPTURE_POLICIES_CACHE_LOCK:
+        cached = _CAPTURE_POLICIES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
     text = p.read_text(encoding="utf-8")
     parsed = json.loads(text) if p.suffix.lower() == ".json" else yaml.safe_load(text)
     if not isinstance(parsed, dict):
@@ -212,6 +306,7 @@ def load_capture_policies(path: Path | str | None = None) -> dict[str, ProviderC
             default_artifacts=_coerce_tuple_str(spec.get("default_artifacts")),
             opt_in_artifacts=_coerce_tuple_str(spec.get("opt_in_artifacts")),
             archive_artifacts=_coerce_tuple_str(spec.get("archive_artifacts")),
+            artifacts=_coerce_artifacts(spec.get("artifacts")),
             default_options=_coerce_options(spec.get("default_options")),
             archive_options=_coerce_options(spec.get("archive_options")),
             default_cadence=str(spec.get("default_cadence") or "monthly").strip().lower() or "monthly",
@@ -219,6 +314,8 @@ def load_capture_policies(path: Path | str | None = None) -> dict[str, ProviderC
             target_kind=target_kind,
             notes=str(spec.get("notes") or ""),
         )
+    with _CAPTURE_POLICIES_CACHE_LOCK:
+        _CAPTURE_POLICIES_CACHE[cache_key] = (sig, dict(out))
     return out
 
 
@@ -228,6 +325,10 @@ def get_capture_policies() -> dict[str, ProviderCapturePolicy]:
     if not loaded:
         return dict(DEFAULT_CAPTURE_POLICIES)
     return {**DEFAULT_CAPTURE_POLICIES, **loaded}
+
+
+# Filename words that mark a spreadsheet as a list of account movements rather than a generic workbook.
+_MOVEMENT_EXPORT_TOKENS = frozenset({"movements", "transactions", "activity"})
 
 
 def classify_artifact_family(provenance: dict[str, Any], filename: str) -> str:
@@ -257,9 +358,11 @@ def classify_artifact_family(provenance: dict[str, Any], filename: str) -> str:
     if lower_name.endswith((".csv", ".xls", ".xlsx")) or artifact == "csv":
         if "pos-exp" in norm_name or "asset-class-distribution" in norm_name:
             return "holdings"
+        name_tokens = set(re.split(r"[^a-z0-9]+", norm_name))
         if (
             "trx-exp" in norm_name
             or "account-bookings" in norm_name
+            or name_tokens & _MOVEMENT_EXPORT_TOKENS
             or kind
             in {
                 "mortgage-loan",

@@ -21,6 +21,7 @@ ARG VERSION=3.0.0
 ARG VCS_REF=0000000000000000000000000000000000000000
 ARG BUILD_DATE=unknown
 ARG SOURCE_URL=https://github.com/benjamin-di/accounts-library-oss
+ENV AL_BUILD_REVISION="${VCS_REF}"
 LABEL org.opencontainers.image.title="accounts-library" \
       org.opencontainers.image.description="Primary-source accounts document library, WebUI, and read-only MCP" \
       org.opencontainers.image.source="${SOURCE_URL}" \

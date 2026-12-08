@@ -9,14 +9,24 @@ import ipaddress
 import json
 import logging
 import os
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Mount
 
+from accounts_library.decode_service import (
+    PromotionRefusedError,
+    build_promotion_evidence,
+    decode_documents,
+    list_decoder_registry_status,
+    promote_decoder,
+    stamp_unstamped_documents,
+)
 from accounts_library.demo import seed_demo_library
 from accounts_library.mcp_server import (
     MCPAuthMiddleware,
@@ -25,6 +35,7 @@ from accounts_library.mcp_server import (
     validate_actor_slug,
 )
 from accounts_library.models import DEFAULT_LEDGER_ID
+from accounts_library.pins import PinnedDocumentError
 from accounts_library.store import LibraryStore, default_oidc_required_group
 from accounts_library.web_api import build_web_routes
 
@@ -46,7 +57,9 @@ from accounts_library.worker import (
     build_configured_sources,
     build_staged_library,
     process_pending_whx1_once,
+    run_decode_worker_loop,
     run_feed_sync_loop,
+    run_trash_retention_loop,
     run_whx1_worker_loop,
 )
 
@@ -268,17 +281,45 @@ def create_app(
         sync_poll_seconds = 900.0
     job_poller = BridgeJobPoller() if BridgeJobPoller is not None else None
 
+    resolved_laptop_bridge = (
+        laptop_bridge
+        if laptop_bridge is not None
+        else (try_build_laptop_bridge_client() if try_build_laptop_bridge_client is not None else None)
+    )
+    resolved_android_bridge = (
+        android_bridge
+        if android_bridge is not None
+        else (try_build_android_bridge_client() if try_build_android_bridge_client is not None else None)
+    )
+    relay_caps = (
+        getattr(relay, "capabilities_cache", None)
+        or getattr(relay, "_al_capabilities_cache", None)
+        if relay is not None
+        else None
+    )
+
     @asynccontextmanager
     async def lifespan(app: Starlette):
         stop_event = asyncio.Event()
         worker_task: asyncio.Task[None] | None = None
+        decode_task: asyncio.Task[None] | None = None
         sync_task: asyncio.Task[None] | None = None
         poller_task: asyncio.Task[None] | None = None
+        trash_task: asyncio.Task[None] | None = None
         async with AsyncExitStack() as stack:
+            # Before the feed loop starts: any collector run still "running" was cut off by a restart.
+            try:
+                store.close_interrupted_collector_runs()
+            except Exception:  # never block startup on this cleanup
+                log.warning("could not close interrupted collector runs", exc_info=True)
             if hasattr(mcp_app, "lifespan"):
                 await stack.enter_async_context(mcp_app.lifespan(app))
             if relay is not None and hasattr(relay, "lifespan"):
                 await stack.enter_async_context(relay.lifespan())
+            for warmable in (relay_caps, resolved_laptop_bridge, resolved_android_bridge):
+                if warmable is not None and hasattr(warmable, "warm_async"):
+                    with contextlib.suppress(Exception):
+                        warmable.warm_async()
             if resolved_worker_enabled and resolved_extraction_url:
                 worker_task = asyncio.create_task(
                     run_whx1_worker_loop(
@@ -298,6 +339,15 @@ def create_app(
                         poll_seconds=sync_poll_seconds,
                     )
                 )
+            if resolved_worker_enabled:
+                decode_task = asyncio.create_task(
+                    run_decode_worker_loop(
+                        store,
+                        stop_event=stop_event,
+                        poll_seconds=worker_poll_seconds,
+                    )
+                )
+            trash_task = asyncio.create_task(run_trash_retention_loop(store, stop_event=stop_event))
             if job_poller is not None:
                 poller_task = asyncio.create_task(
                     job_poller.run_loop(stop_event, poll_seconds=job_poll_seconds)
@@ -308,22 +358,12 @@ def create_app(
                 stop_event.set()
                 if job_poller is not None:
                     job_poller.notify()
-                for task in (worker_task, sync_task, poller_task):
+                for task in (worker_task, decode_task, sync_task, poller_task, trash_task):
                     if task is not None:
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
 
-    resolved_laptop_bridge = (
-        laptop_bridge
-        if laptop_bridge is not None
-        else (try_build_laptop_bridge_client() if try_build_laptop_bridge_client is not None else None)
-    )
-    resolved_android_bridge = (
-        android_bridge
-        if android_bridge is not None
-        else (try_build_android_bridge_client() if try_build_android_bridge_client is not None else None)
-    )
     routes = build_web_routes(
         store,
         auth_resolver=resolved_auth_resolver,
@@ -345,6 +385,25 @@ def create_app(
         routes.append(Mount("/connect", app=relay.app()))
     routes.append(Mount("/", app=mcp_app))
     app: Any = Starlette(routes=routes, lifespan=lifespan)
+
+    class _SelectiveGZipMiddleware:
+        """Compress JSON/HTML/JS/CSS responses while bypassing binary raw/download and proxy paths."""
+
+        def __init__(self, inner: Any, *, minimum_size: int = 500) -> None:
+            self._inner = inner
+            self._gzip = GZipMiddleware(inner, minimum_size=minimum_size)
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self._inner(scope, receive, send)
+                return
+            path = str(scope.get("path") or "")
+            if path.endswith("/raw") or path.endswith("/download") or path.startswith("/connect"):
+                await self._inner(scope, receive, send)
+                return
+            await self._gzip(scope, receive, send)
+
+    app = _SelectiveGZipMiddleware(app, minimum_size=500)
     app = MCPAuthMiddleware(app, mcp_tokens, allowed_persons=resolved_allowed, path_prefix="/mcp")
     if resolved_browser_auth is not None:
         app = resolved_browser_auth.middleware(app)
@@ -365,6 +424,108 @@ def _parse_source_arg(raw: str) -> tuple[str, Path, str]:
     if not ch or not path_str:
         raise argparse.ArgumentTypeError(f"Invalid --source value: {raw!r}")
     return ch, Path(path_str), vault_prefix
+
+
+def _cmd_subaccounts(args: argparse.Namespace) -> int:
+    from accounts_library.subaccounts import mask_subaccount_refs
+
+    if args.to and not args.assign:
+        print(json.dumps({"error": "--to requires --assign"}))
+        return 2
+    if args.assign and not args.to:
+        print(json.dumps({"error": "--assign requires --to with one or more subaccount ids"}))
+        return 2
+
+    store = LibraryStore(args.data_dir)
+    account_id, ledger_id = args.account_id, args.ledger_id
+    try:
+        if args.set:
+            text = sys.stdin.read() if args.set == "-" else Path(args.set).read_text(encoding="utf-8")
+            payload = json.loads(text)
+            items = payload["subaccounts"] if isinstance(payload, dict) and "subaccounts" in payload else payload
+            store.set_account_subaccounts(account_id, items, ledger_id=ledger_id)
+        elif args.clear:
+            store.set_account_subaccounts(account_id, [], ledger_id=ledger_id)
+        elif args.assign:
+            store.assign_document_subaccounts(account_id, args.assign, args.to, ledger_id=ledger_id)
+        elif args.unassign:
+            store.assign_document_subaccounts(account_id, args.unassign, [], ledger_id=ledger_id)
+    except (KeyError, ValueError, json.JSONDecodeError, OSError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+    subs = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
+    print(
+        json.dumps(
+            {
+                "account_id": account_id,
+                "subaccounts": [mask_subaccount_refs(s) for s in subs],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_requirements(args: argparse.Namespace) -> int:
+    from accounts_library.freshness import build_ledger_coverage
+    from accounts_library.store import LEDGER_ONLY_VIEWER
+
+    store = LibraryStore(args.data_dir)
+    viewer = args.person or LEDGER_ONLY_VIEWER
+    account_id, ledger_id = args.account_id, args.ledger_id
+    try:
+        if args.suggest:
+            print(json.dumps(store.suggest_account_requirements(viewer, account_id, ledger_id=ledger_id), indent=2))
+            return 0
+        if args.accept:
+            proposal = store.suggest_account_requirements(viewer, account_id, ledger_id=ledger_id)
+            if proposal["recommendation"] != "track_separately":
+                print(json.dumps({"account_id": account_id, "applied": False, "recommendation": proposal["recommendation"]}, indent=2))
+                return 1
+            store.apply_requirement_plan(account_id, proposal, ledger_id=ledger_id)
+        elif args.set:
+            text = sys.stdin.read() if args.set == "-" else Path(args.set).read_text(encoding="utf-8")
+            store.apply_requirement_plan(account_id, json.loads(text), ledger_id=ledger_id)
+        elif args.assign:
+            if len(args.assign) < 2:
+                print(json.dumps({"error": "--assign needs a requirement id and at least one document id"}))
+                return 2
+            store.assign_documents_to_requirement(account_id, args.assign[0], args.assign[1:], ledger_id=ledger_id)
+        elif args.unassign:
+            store.assign_documents_to_requirement(account_id, None, args.unassign, ledger_id=ledger_id)
+        elif args.clear:
+            store.set_account_requirements(account_id, [], ledger_id=ledger_id)
+    except (KeyError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+    reqs = store.list_account_requirements(ledger_id=ledger_id, person=viewer).get(account_id, [])
+    coverage = build_ledger_coverage(store, viewer, ledger_id=ledger_id)
+    row = next((r for r in coverage["rows"] if r["account_id"] == account_id), None) or {}
+    status_by_id = {r["requirement_id"]: r for r in row.get("requirements") or ()}
+    print(
+        json.dumps(
+            {
+                "account_id": account_id,
+                "coverage_status": row.get("coverage_status"),
+                "next_due_on": row.get("next_due_on"),
+                "requirements": [
+                    req
+                    | {
+                        k: status_by_id.get(req["id"], {}).get(k)
+                        for k in ("coverage_status", "evidence_through", "evidence_kind", "latest_statement_end", "next_due_on", "document_count")
+                    }
+                    for req in reqs
+                ],
+                "ambiguous_documents": row.get("ambiguous_documents", 0),
+                "unassigned_documents": row.get("unassigned_documents", 0),
+                "unassigned_latest_period_end": row.get("unassigned_latest_period_end"),
+            },
+            indent=2,
+        )
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -441,6 +602,69 @@ def main(argv: list[str] | None = None) -> int:
     p_del.add_argument("document_id", help="Document ID to delete")
     p_del.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
     p_del.add_argument("--gc", action="store_true", help="Also garbage-collect unreferenced CAS blobs")
+    p_del.add_argument(
+        "--force-pinned",
+        metavar="REASON",
+        default=None,
+        help="Override active consumer pins with a recorded audit reason",
+    )
+
+    p_pins = sub.add_parser("pins", help="List active consumer document pins")
+    p_pins.add_argument("--consumer", default=None, help="Filter by consumer name")
+    p_pins.add_argument("--ref", default=None, help="Filter by pin reference")
+    p_pins.add_argument("--ledger-id", default=None, help="Filter by ledger_id")
+    p_pins.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_legs = sub.add_parser(
+        "legs",
+        help="Show or set an account's currency legs (CURRENCY[:ACCOUNT_NUMBER[:LABEL]]); --clear removes them",
+    )
+    p_legs.add_argument("account_id")
+    p_legs.add_argument("legs", nargs="*", help="e.g. EUR:100000001111 USD:100000002222")
+    p_legs.add_argument("--clear", action="store_true", help="Remove all legs from the account")
+    p_legs.add_argument("--ledger-id", default="financial")
+    p_legs.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_subs = sub.add_parser(
+        "subaccounts",
+        help="Show, set, clear, or assign an account's sub-accounts",
+    )
+    p_subs.add_argument("account_id")
+    subs_mode = p_subs.add_mutually_exclusive_group()
+    subs_mode.add_argument("--set", metavar="FILE", help="Replace sub-accounts from JSON file ('-' reads stdin)")
+    subs_mode.add_argument("--clear", action="store_true", help="Remove all sub-accounts and assignments from the account")
+    subs_mode.add_argument("--assign", nargs="+", metavar="DOC_ID", help="Assign documents to sub-accounts (requires --to)")
+    subs_mode.add_argument("--unassign", nargs="+", metavar="DOC_ID", help="Remove explicit sub-account assignments")
+    p_subs.add_argument("--to", nargs="+", metavar="SUB_ID", help="Target sub-account IDs for --assign")
+    p_subs.add_argument("--ledger-id", default="financial")
+    p_subs.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_bp = sub.add_parser(
+        "backfill-placement",
+        help="Deterministically enrich provenance_json for unassigned docs on multi-subaccount accounts (dry-run by default)",
+    )
+    p_bp.add_argument("--account", dest="account_id", default=None, help="Optional account_id filter")
+    bp_mode = p_bp.add_mutually_exclusive_group()
+    bp_mode.add_argument("--dry-run", action="store_true", help="Report planned updates without modifying SQLite (default)")
+    bp_mode.add_argument("--apply", action="store_true", help="Commit provenance updates in one transaction")
+    p_bp.add_argument("--ledger-id", default=DEFAULT_LEDGER_ID)
+    p_bp.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_reqs = sub.add_parser(
+        "requirements",
+        help="Show, suggest or set the statements an account must have (no flag: show them with their coverage)",
+    )
+    p_reqs.add_argument("account_id")
+    reqs_mode = p_reqs.add_mutually_exclusive_group()
+    reqs_mode.add_argument("--suggest", action="store_true", help="Propose requirements from the statements on file (changes nothing)")
+    reqs_mode.add_argument("--accept", action="store_true", help="Apply the current suggestion as proposed")
+    reqs_mode.add_argument("--set", metavar="FILE", help="Apply a plan (a suggestion or an edited copy); '-' reads stdin")
+    reqs_mode.add_argument("--assign", nargs="+", metavar=("REQUIREMENT", "DOCUMENT_ID"), help="Assign documents to a requirement by example")
+    reqs_mode.add_argument("--unassign", nargs="+", metavar="DOCUMENT_ID", help="Remove explicit assignments")
+    reqs_mode.add_argument("--clear", action="store_true", help="Remove all requirements and assignments from the account")
+    p_reqs.add_argument("--ledger-id", default="financial")
+    p_reqs.add_argument("--person", default=None, help="View as this person (default: ledger-scope documents only)")
+    p_reqs.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
     p_sup = sub.add_parser(
         "supersede-documents",
@@ -466,12 +690,75 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_maint.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
+    p_reindex = sub.add_parser(
+        "reindex",
+        help="Re-extract sections, FTS5 chunks, and Synci provenance from immutable CAS blobs",
+    )
+    p_reindex.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+    p_reindex.add_argument("--family", dest="artifact_family", default=None, help="Filter by artifact_family (e.g. synci_capture)")
+    p_reindex.add_argument("--account-id", default=None, help="Optional account_id filter")
+    p_reindex.add_argument("--document-id", action="append", default=[], help="Optional document_id filter (repeatable)")
+    p_reindex.add_argument("--dry-run", action="store_true", help="Report matched documents without modifying SQLite")
+
     p_demo = sub.add_parser(
         "demo",
         help="Seed a synthetic multi-domain demo library for quickstart exploration",
     )
     p_demo.add_argument("--data-dir", default="./demo-data", help="Directory to seed (default: ./demo-data)")
     p_demo.add_argument("--user", default="alice", help="Actor slug for seeded uploads (default: alice)")
+
+    p_decode = sub.add_parser(
+        "decode",
+        help="Run a registered decoder over one document or all matching documents (idempotent)",
+    )
+    p_decode.add_argument("--decoder", required=True, help="Registered decoder name")
+    p_decode.add_argument("--version", type=int, default=None, help="Decoder version (default: latest registered)")
+    decode_target = p_decode.add_mutually_exclusive_group(required=True)
+    decode_target.add_argument("--document", dest="document_id", help="Decode one document_id")
+    decode_target.add_argument("--all", dest="decode_all", action="store_true", help="Decode all matching documents")
+    p_decode.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_decoders = sub.add_parser(
+        "decoders",
+        help="Inspect decoder registry status, build promotion evidence, and promote decoder versions",
+    )
+    decoders_sub = p_decoders.add_subparsers(dest="decoders_cmd", required=True)
+
+    p_dec_list = decoders_sub.add_parser("list", help="Print per-catalog-id decode registry statuses")
+    p_dec_list.add_argument("--ledger-id", default=None, help="Optional ledger filter")
+    p_dec_list.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_dec_ev = decoders_sub.add_parser(
+        "evidence",
+        help="Run decoder over all stored documents of its catalog ids and store evidence JSON in CAS",
+    )
+    p_dec_ev.add_argument("name", help="Registered decoder name")
+    p_dec_ev.add_argument("version", type=int, help="Decoder version")
+    p_dec_ev.add_argument("--ledger-id", default="financial", help="Ledger ID for subaccount continuity resolution")
+    p_dec_ev.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_dec_prom = decoders_sub.add_parser(
+        "promote",
+        help="Promote a decoder version after verifying recorded promotion evidence",
+    )
+    p_dec_prom.add_argument("name", help="Registered decoder name")
+    p_dec_prom.add_argument("version", type=int, help="Decoder version")
+    p_dec_prom.add_argument("--evidence", required=True, help="Evidence JSON SHA-256 in CAS")
+    p_dec_prom.add_argument("--accept-diff", action="store_true", help="Accept non-empty diffs vs currently promoted version")
+    p_dec_prom.add_argument(
+        "--accept-findings",
+        action="store_true",
+        help="Accept failed decodes, reconcile failures, or continuity breaks recorded in evidence",
+    )
+    p_dec_prom.add_argument("--by", dest="promoted_by", default="cli", help="Actor recorded on the promotion")
+    p_dec_prom.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_dec_stamp = decoders_sub.add_parser(
+        "stamp",
+        help="Run content detection on unstamped active documents and persist decode_stamped_catalog_id",
+    )
+    p_dec_stamp.add_argument("--dry-run", action="store_true", help="Report matches without modifying SQLite")
+    p_dec_stamp.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
     args = parser.parse_args(argv)
     if args.cmd == "serve":
@@ -491,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
             auth_mode=args.auth_mode,
             local_user=args.local_user,
         )
-        uvicorn.run(app, host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False)
         return 0
     if args.cmd == "mcp":
         actor = resolve_local_user(args.user)
@@ -535,7 +822,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "catalog":
         store = LibraryStore(args.data_dir)
         if args.catalog_cmd == "import":
-            summary = store.import_catalog_yaml(args.source_path, actor=args.actor)
+            try:
+                summary = store.import_catalog_yaml(args.source_path, actor=args.actor)
+            except PinnedDocumentError as exc:
+                print(json.dumps({"imported": False, "error": "pinned_by_consumer", "pins": exc.pins}, indent=2))
+                return 2
             print(json.dumps(summary, indent=2))
             return 0
         if args.catalog_cmd == "export":
@@ -593,20 +884,81 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if missing_count == 0 else 1
     if args.cmd == "delete-document":
+        if args.force_pinned is not None and not args.force_pinned.strip():
+            parser.error("--force-pinned requires a non-empty reason")
         store = LibraryStore(args.data_dir)
-        deleted = store.delete_document(args.document_id)
+        try:
+            deleted = store.delete_document(
+                args.document_id,
+                force_reason=args.force_pinned,
+                actor="cli",
+            )
+        except PinnedDocumentError as exc:
+            print(
+                json.dumps(
+                    {
+                        "document_id": args.document_id,
+                        "deleted": False,
+                        "error": "pinned_by_consumer",
+                        "pins": exc.pins,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
         out: dict[str, Any] = {"document_id": args.document_id, "deleted": deleted}
         if args.gc:
             out["gc"] = store.gc_unreferenced_cas()
         print(json.dumps(out, indent=2))
         return 0 if deleted else 1
-    if args.cmd == "supersede-documents":
+    if args.cmd == "pins":
         store = LibraryStore(args.data_dir)
-        summary = store.supersede_documents(
-            args.superseded_by,
-            args.document_ids,
+        try:
+            pins = store.list_all_pins(
+                ledger_id=args.ledger_id,
+                consumer=args.consumer,
+                pin_ref=args.ref,
+            )
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 2
+        print(json.dumps({"pins": pins}, indent=2))
+        return 0
+    if args.cmd == "legs":
+        print(
+            json.dumps(
+                {
+                    "error": "legs_retired",
+                    "message": "The 'legs' command is retired; manage sub-accounts via 'accounts-library subaccounts'.",
+                },
+                indent=2,
+            )
+        )
+        return 2
+    if args.cmd == "subaccounts":
+        return _cmd_subaccounts(args)
+    if args.cmd == "backfill-placement":
+        store = LibraryStore(args.data_dir)
+        report = store.backfill_placement(
+            account_id=args.account_id,
+            ledger_id=args.ledger_id,
             dry_run=not args.apply,
         )
+        print(json.dumps(report, indent=2))
+        return 0
+    if args.cmd == "requirements":
+        return _cmd_requirements(args)
+    if args.cmd == "supersede-documents":
+        store = LibraryStore(args.data_dir)
+        try:
+            summary = store.supersede_documents(
+                args.superseded_by,
+                args.document_ids,
+                dry_run=not args.apply,
+            )
+        except PinnedDocumentError as exc:
+            print(json.dumps({"superseded": False, "error": "pinned_by_consumer", "pins": exc.pins}, indent=2))
+            return 2
         print(json.dumps(summary, indent=2))
         return 0
     if args.cmd == "reclassify-unmapped":
@@ -623,11 +975,72 @@ def main(argv: list[str] | None = None) -> int:
         summary = store.maintenance_backfill()
         print(json.dumps(summary, indent=2))
         return 0
+    if args.cmd == "reindex":
+        store = LibraryStore(args.data_dir)
+        summary = store.reindex_documents(
+            artifact_family=args.artifact_family,
+            account_id=args.account_id,
+            document_ids=args.document_id or None,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
     if args.cmd == "demo":
         actor = validate_actor_slug(args.user)
         summary = seed_demo_library(args.data_dir, actor=actor)
         print(json.dumps(summary, indent=2))
         return 0
+    if args.cmd == "decode":
+        store = LibraryStore(args.data_dir)
+        try:
+            summary = decode_documents(
+                store,
+                args.decoder,
+                version=args.version,
+                document_id=args.document_id,
+                decode_all=args.decode_all,
+            )
+        except (KeyError, FileNotFoundError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}, indent=2))
+            return 2
+        print(json.dumps(summary, indent=2))
+        return 0
+    if args.cmd == "decoders":
+        store = LibraryStore(args.data_dir)
+        if args.decoders_cmd == "list":
+            summary = list_decoder_registry_status(store, ledger_id=args.ledger_id)
+            print(json.dumps(summary, indent=2))
+            return 0
+        if args.decoders_cmd == "evidence":
+            try:
+                sha, evidence = build_promotion_evidence(
+                    store, args.name, args.version, ledger_id=args.ledger_id
+                )
+            except (KeyError, ValueError) as exc:
+                print(json.dumps({"error": str(exc)}, indent=2))
+                return 2
+            print(json.dumps({"evidence_sha256": sha, "evidence": evidence}, indent=2))
+            return 0
+        if args.decoders_cmd == "promote":
+            try:
+                rec = promote_decoder(
+                    store,
+                    args.name,
+                    args.version,
+                    evidence_sha=args.evidence,
+                    accept_diff=args.accept_diff,
+                    accept_findings=args.accept_findings,
+                    promoted_by=args.promoted_by,
+                )
+            except PromotionRefusedError as exc:
+                print(json.dumps({"promoted": False, "error": str(exc)}, indent=2))
+                return 2
+            print(json.dumps({"promoted": True, **rec}, indent=2))
+            return 0
+        if args.decoders_cmd == "stamp":
+            summary = stamp_unstamped_documents(store, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2))
+            return 0
     return 1
 
 

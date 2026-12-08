@@ -19,6 +19,8 @@ DEFAULT_CHANNELS = frozenset(
         "directory",
         "synci",
         "vnc",
+        "laptop",
+        "android",
         "push",
         "onedrive_inbox",
         "portfolio_flex_export",

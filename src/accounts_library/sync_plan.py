@@ -14,6 +14,45 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
 
+from accounts_library.coverage_timeline import (
+    PRIVATE_FUND_BACKFILL_FLOOR as PRIVATE_FUND_BACKFILL_FLOOR,
+)
+from accounts_library.coverage_timeline import (
+    ROLLING_BACKFILL_DAYS as ROLLING_BACKFILL_DAYS,
+)
+from accounts_library.coverage_timeline import (
+    ArtifactCapability as ArtifactCapability,
+)
+from accounts_library.coverage_timeline import (
+    _coalesce_date_intervals as _coalesce_date_intervals,
+)
+from accounts_library.coverage_timeline import (
+    _covered_months_from_documents as _covered_months_from_documents,
+)
+from accounts_library.coverage_timeline import (
+    _extract_doc_artifact_id as _extract_doc_artifact_id,
+)
+from accounts_library.coverage_timeline import (
+    _extract_verified_months_for_artifact as _extract_verified_months_for_artifact,
+)
+from accounts_library.coverage_timeline import (
+    _filter_sync_states_for_account as _filter_sync_states_for_account,
+)
+from accounts_library.coverage_timeline import (
+    _merge_sync_state_rows as _merge_sync_state_rows,
+)
+from accounts_library.coverage_timeline import (
+    compute_period_coverage,
+)
+from accounts_library.coverage_timeline import (
+    resolve_account_routing_artifacts as resolve_account_routing_artifacts,
+)
+from accounts_library.coverage_timeline import (
+    resolve_artifact_capabilities as resolve_artifact_capabilities,
+)
+from accounts_library.coverage_timeline import (
+    resolve_known_artifact_ids as resolve_known_artifact_ids,
+)
 from accounts_library.periods import (
     iter_calendar_months as _iter_calendar_months,
 )
@@ -28,22 +67,7 @@ from accounts_library.periods import (
 )
 from accounts_library.policy import get_capture_policies
 
-PRIVATE_FUND_BACKFILL_FLOOR = date(2010, 1, 1)
-ROLLING_BACKFILL_DAYS = 730
-
 SyncPlanKind = Literal["backfill", "resume_backfill", "incremental"]
-
-
-@dataclass(frozen=True)
-class ArtifactCapability:
-    artifact_id: str
-    period_mode: str = "listing"  # "listing" | "range" | "single_period"
-    cadence: str = "monthly"
-    max_lookback_days: int | None = None
-    max_span_days: int | None = None
-    content_addressed: bool = True
-    archive: bool = False
-    default: bool = True
 
 
 @dataclass(frozen=True)
@@ -54,9 +78,11 @@ class SyncPlan:
     auto_widen: bool
     artifacts: tuple[str, ...]
     label: str
+    missing_months: int | None = None
+    unexhausted_artifacts: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": self.kind,
             "from_date": self.from_date,
             "to_date": self.to_date,
@@ -64,6 +90,11 @@ class SyncPlan:
             "artifacts": list(self.artifacts),
             "label": self.label,
         }
+        if self.missing_months is not None:
+            out["missing_months"] = self.missing_months
+        if self.unexhausted_artifacts:
+            out["unexhausted_artifacts"] = list(self.unexhausted_artifacts)
+        return out
 
 
 def overlap_for_cadence(cadence: str, lag_months: int = 0) -> timedelta:
@@ -81,134 +112,30 @@ def overlap_for_cadence(cadence: str, lag_months: int = 0) -> timedelta:
     return timedelta(days=60 + lag_days)
 
 
-def _positive_int_or_none(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        iv = int(val)
-        return iv if iv > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def resolve_artifact_capabilities(
-    provider: str,
+def _compute_artifact_backfill_floors(
     *,
-    account_class: str = "other",
-    acquisition_cadence: str = "monthly",
-    capabilities: dict[str, Any] | None = None,
-    mode: str = "standard",
-    requested_artifacts: Iterable[str] | None = None,
-) -> list[ArtifactCapability]:
-    """Resolve normalized artifact capabilities from `/capabilities` with fallback to `DEFAULT_CAPTURE_POLICIES`."""
-    clean_provider = (provider or "").strip().lower()
-    clean_mode = (mode or "standard").strip().lower()
-    policy = get_capture_policies().get(clean_provider)
-    fallback_cadence = (
-        acquisition_cadence.strip().lower()
-        if acquisition_cadence and acquisition_cadence.strip().lower() not in ("", "none")
-        else (policy.default_cadence if policy is not None else "monthly")
+    account_class: str,
+    today: date,
+    artifacts: list[ArtifactCapability],
+    opened_on: date | None = None,
+) -> dict[str, date]:
+    """Return per-artifact effective backfill floors clamped by `max_lookback_days` and `opened_on`."""
+    base_floor = (
+        PRIVATE_FUND_BACKFILL_FLOOR
+        if (account_class or "").strip().lower() == "private_fund"
+        else (today - timedelta(days=ROLLING_BACKFILL_DAYS))
     )
-    default_period_mode = (
-        "listing"
-        if account_class == "private_fund" or fallback_cadence in ("quarterly", "annual", "event", "ad_hoc", "on_demand")
-        else "listing"
-    )
-
-    cap_by_id: dict[str, ArtifactCapability] = {}
-    ordered_ids: list[str] = []
-
-    raw_arts = (capabilities or {}).get("artifacts")
-    if isinstance(raw_arts, list):
-        for entry in raw_arts:
-            if not isinstance(entry, dict) or not entry.get("id"):
-                continue
-            aid = str(entry["id"]).strip()
-            if not aid:
-                continue
-            is_archive = bool(entry.get("archive", False))
-            if not is_archive and policy is not None and aid in policy.archive_artifacts:
-                is_archive = True
-            art_cadence = str(entry.get("cadence") or fallback_cadence).strip().lower() or fallback_cadence
-            raw_pm = str(entry.get("period_mode") or "").strip().lower()
-            if raw_pm in ("listing", "range", "single_period"):
-                period_mode = raw_pm
-            elif _positive_int_or_none(entry.get("max_span_days")) is not None:
-                period_mode = "range"
-            else:
-                period_mode = default_period_mode
-            cap = ArtifactCapability(
-                artifact_id=aid,
-                period_mode=period_mode,
-                cadence=art_cadence,
-                max_lookback_days=_positive_int_or_none(entry.get("max_lookback_days")),
-                max_span_days=_positive_int_or_none(entry.get("max_span_days")),
-                content_addressed=bool(entry.get("content_addressed", True)),
-                archive=is_archive,
-                default=bool(entry.get("default", not is_archive)),
-            )
-            cap_by_id[aid] = cap
-            if aid not in ordered_ids:
-                ordered_ids.append(aid)
-
-    if not cap_by_id and policy is not None:
-        all_policy_ids = list(policy.default_artifacts) + [
-            a for a in policy.archive_artifacts if a not in policy.default_artifacts
-        ]
-        for aid in all_policy_ids:
-            is_arch = aid in policy.archive_artifacts and aid not in policy.default_artifacts
-            cap_by_id[aid] = ArtifactCapability(
-                artifact_id=aid,
-                period_mode=default_period_mode,
-                cadence=policy.default_cadence or fallback_cadence,
-                max_lookback_days=None,
-                max_span_days=None,
-                content_addressed=not aid.endswith("csv"),
-                archive=is_arch,
-                default=aid in policy.default_artifacts,
-            )
-            ordered_ids.append(aid)
-
-    if requested_artifacts is not None:
-        selected: list[ArtifactCapability] = []
-        for raw_a in requested_artifacts:
-            aid = str(raw_a).strip()
-            if not aid:
-                continue
-            if aid in cap_by_id:
-                selected.append(cap_by_id[aid])
-            else:
-                selected.append(
-                    ArtifactCapability(
-                        artifact_id=aid,
-                        period_mode=default_period_mode,
-                        cadence=fallback_cadence,
-                    )
-                )
-        return selected
-
-    if clean_mode == "archive":
-        if policy is not None and policy.archive_artifacts:
-            pol_arch = [cap_by_id[aid] for aid in policy.archive_artifacts if aid in cap_by_id]
-            if pol_arch:
-                return pol_arch
-        arch = [cap_by_id[aid] for aid in ordered_ids if cap_by_id[aid].archive]
-        if arch:
-            return arch
-        return [cap_by_id[aid] for aid in ordered_ids]
-
-    if policy is not None and policy.default_artifacts:
-        pol_std = [cap_by_id[aid] for aid in policy.default_artifacts if aid in cap_by_id]
-        if pol_std:
-            return pol_std
-
-    std = [cap_by_id[aid] for aid in ordered_ids if cap_by_id[aid].default and not cap_by_id[aid].archive]
-    if std:
-        return std
-    non_arch = [cap_by_id[aid] for aid in ordered_ids if not cap_by_id[aid].archive]
-    if non_arch:
-        return non_arch
-    return [cap_by_id[aid] for aid in ordered_ids]
+    floors: dict[str, date] = {}
+    for cap in artifacts:
+        eff = (
+            max(base_floor, today - timedelta(days=int(cap.max_lookback_days)))
+            if cap.max_lookback_days is not None
+            else base_floor
+        )
+        if opened_on is not None:
+            eff = min(max(eff, opened_on), today)
+        floors[cap.artifact_id] = eff
+    return floors
 
 
 def _compute_backfill_floor(
@@ -236,53 +163,21 @@ def _compute_backfill_floor(
     return floor, cap_floor
 
 
-def _covered_months_from_documents(
-    documents: Iterable[dict[str, Any]],
+def _marked_months_from_coverage_marks(
+    coverage_marks: Iterable[dict[str, Any]],
     *,
-    today: date,
+    artifact: ArtifactCapability | None = None,
 ) -> set[str]:
-    """Extract `YYYY-MM` periods covered by active portal documents (ignoring Synci, non-statements, and future docs)."""
-    covered: set[str] = set()
-    today_iso = today.isoformat()
-    cur_ym = f"{today.year:04d}-{today.month:02d}"
-    for doc in documents:
-        channel = str(doc.get("channel") or "").strip().lower()
-        family = str(doc.get("artifact_family") or "").strip().lower()
-        if channel == "synci" or family in ("synci_capture", "screenshot", "note", "legal"):
-            continue
-        role = str(doc.get("accounting_role") or "").strip().lower()
-        if role in ("archive", "skip", "unmapped"):
-            continue
-        p_end_str = str(doc.get("period_end") or "").strip()
-        p_start_str = str(doc.get("period_start") or "").strip()
-        p_label = str(doc.get("period_label") or "").strip()
-
-        p_end = _parse_iso_date(p_end_str)
-        p_start = _parse_iso_date(p_start_str)
-
-        if p_end is not None:
-            if p_end.isoformat() > today_iso:
-                # Ignore future-dated documents when computing historical coverage.
-                continue
-            if p_start is not None and p_start <= p_end:
-                for ym, _ms, me in _iter_calendar_months(p_start, p_end):
-                    if (ym < cur_ym and p_end >= me) or (ym == cur_ym and p_end >= today):
-                        covered.add(ym)
-            else:
-                covered.add(f"{p_end.year:04d}-{p_end.month:02d}")
-        elif len(p_label) >= 7 and p_label[:4].isdigit() and p_label[4] == "-" and p_label[5:7].isdigit():
-            ym = p_label[:7]
-            if ym <= cur_ym:
-                covered.add(ym)
-    return covered
-
-
-def _marked_months_from_coverage_marks(coverage_marks: Iterable[dict[str, Any]]) -> set[str]:
     marked: set[str] = set()
+    want_aid = artifact.artifact_id.strip().lower() if artifact is not None else ""
     for mark in coverage_marks:
         state = str(mark.get("state") or "").strip().lower()
         if state not in ("unavailable", "beyond_lookback"):
             continue
+        if want_aid:
+            mark_fam = str(mark.get("artifact_family") or mark.get("artifact_id") or "").strip().lower()
+            if mark_fam and mark_fam != want_aid:
+                continue
         period = str(mark.get("period") or "").strip()
         if len(period) >= 7 and period[:4].isdigit() and period[4] == "-" and period[5:7].isdigit():
             marked.add(period[:7])
@@ -299,6 +194,13 @@ def _plan_listing(
     cadence: str,
     lag_months: int,
     ignore_standard_exhausted: bool = False,
+    artifact_floors: dict[str, date] | None = None,
+    account: dict[str, Any] | None = None,
+    capabilities: dict[str, Any] | None = None,
+    documents: Iterable[dict[str, Any]] = (),
+    coverage_marks: Iterable[dict[str, Any]] = (),
+    inactive_doc_periods: Iterable[tuple[str, str]] = (),
+    user_trashed_periods: Iterable[tuple[str, str]] = (),
 ) -> SyncPlan:
     artifact_ids = tuple(a.artifact_id for a in artifacts)
     state_by_art: dict[str, dict[str, Any]] = {}
@@ -307,6 +209,11 @@ def _plan_listing(
         if aid:
             state_by_art[aid] = row
 
+    floors_map = artifact_floors or {}
+
+    def _floor_for(aid: str) -> date:
+        return floors_map.get(aid, floor)
+
     def _is_backfilled(aid: str) -> bool:
         if ignore_standard_exhausted:
             return False
@@ -314,15 +221,26 @@ def _plan_listing(
         if not bool(st.get("exhausted")):
             return False
         cf = _parse_iso_date(str(st.get("covered_from") or ""))
-        return not (cf is not None and cf > floor)
+        return not (cf is not None and cf > _floor_for(aid))
 
-    relevant_ids = artifact_ids if artifact_ids else tuple(state_by_art.keys())
-    all_exhausted = bool(relevant_ids) and all(_is_backfilled(aid) for aid in relevant_ids)
+    def _is_skipped_unstarted(aid: str) -> bool:
+        if ignore_standard_exhausted:
+            return False
+        st = state_by_art.get(aid)
+        if not st:
+            return False
+        details = st.get("details") if isinstance(st.get("details"), dict) else {}
+        trunc = str(details.get("truncated_reason") or st.get("truncated_reason") or "").strip()
+        last_status = str(st.get("last_status") or "").strip().lower()
+        return bool(trunc) or last_status in ("skipped", "error", "partial")
 
-    if all_exhausted:
+    def _incremental_from(ids: Iterable[str]) -> date:
         covered_to_dates: list[date] = []
-        for aid in relevant_ids:
-            d = _parse_iso_date(str(state_by_art[aid].get("covered_to") or ""))
+        for aid in ids:
+            st = state_by_art.get(aid)
+            if not st:
+                continue
+            d = _parse_iso_date(str(st.get("covered_to") or ""))
             if d is not None:
                 covered_to_dates.append(d)
         anchor = min(min(covered_to_dates), today) if covered_to_dates else today
@@ -332,6 +250,59 @@ def _plan_listing(
             from_d = max(from_d, cap_floor)
         if from_d > today:
             from_d = today
+        return from_d
+
+    relevant_ids = artifact_ids if artifact_ids else tuple(state_by_art.keys())
+    all_exhausted = bool(relevant_ids) and all(_is_backfilled(aid) for aid in relevant_ids)
+
+    inactive_list = list(inactive_doc_periods)
+    trashed_list = list(user_trashed_periods)
+
+    def _compute_timeline_missing() -> Any:
+        if account is None or ignore_standard_exhausted:
+            return None
+        return compute_period_coverage(
+            account=account,
+            capabilities=capabilities,
+            documents=documents,
+            inactive_doc_periods=inactive_list,
+            user_trashed_periods=trashed_list,
+            sync_states=list(state_by_art.values()),
+            coverage_marks=coverage_marks,
+            requested_artifacts=list(artifact_ids) if artifact_ids else None,
+            today=today,
+        )
+
+    if all_exhausted:
+        from_d = _incremental_from(relevant_ids)
+        # Check for true interior historical gaps strictly older than the incremental overlap
+        # window so sticky exhausted=1 cannot hide interior missing months or unbound docs
+        # while healthy monthly accounts stay on Sync new (incremental).
+        has_explicit_vi = any(
+            isinstance(((state_by_art.get(aid) or {}).get("details") or {}).get("verified_intervals"), list)
+            for aid in relevant_ids
+        )
+        if (has_explicit_vi or bool(inactive_list)) and account is not None:
+            tl = _compute_timeline_missing()
+            inc_from_ym = f"{from_d.year:04d}-{from_d.month:02d}"
+            has_interior_gap = bool(tl is not None and any(ym < inc_from_ym for ym in tl.missing_periods))
+            if has_interior_gap and tl is not None:
+                first_m = tl.missing_periods[0]
+                last_m = tl.missing_periods[-1]
+                ly, lm = int(last_m[:4]), int(last_m[5:7])
+                gap_from = max(date(int(first_m[:4]), int(first_m[5:7]), 1), floor)
+                gap_to = min(_month_end(ly, lm), today)
+                gap_arts = tuple(tl.missing_by_artifact.keys()) or artifact_ids
+                return SyncPlan(
+                    kind="resume_backfill",
+                    from_date=gap_from.isoformat(),
+                    to_date=gap_to.isoformat(),
+                    auto_widen=False,
+                    artifacts=gap_arts,
+                    label="Resume backfill",
+                    missing_months=len(tl.missing_periods),
+                    unexhausted_artifacts=gap_arts,
+                )
         return SyncPlan(
             kind="incremental",
             from_date=from_d.isoformat(),
@@ -341,9 +312,11 @@ def _plan_listing(
             label="Sync new",
         )
 
-    # Not yet exhausted: only target unexhausted artifacts on resume.
+    # Not yet exhausted: target unexhausted artifacts, keeping healthy backfilled artifacts
+    # in the plan if an unstarted artifact was skipped/truncated without progress.
+    backfilled_ids = tuple(aid for aid in relevant_ids if _is_backfilled(aid))
     unexhausted_ids = tuple(aid for aid in relevant_ids if not _is_backfilled(aid)) or artifact_ids
-    has_any_exhausted = any(_is_backfilled(aid) for aid in relevant_ids)
+    has_any_exhausted = bool(backfilled_ids)
     unexhausted_covered_from: list[date] = []
     unstarted_ids: list[str] = []
     for aid in unexhausted_ids:
@@ -354,34 +327,54 @@ def _plan_listing(
         else:
             unstarted_ids.append(aid)
 
+    has_skipped_unstarted = any(_is_skipped_unstarted(aid) for aid in unstarted_ids)
+
     if unexhausted_covered_from or has_any_exhausted:
-        if unstarted_ids and unexhausted_covered_from:
+        if has_any_exhausted and has_skipped_unstarted:
+            target_ids = relevant_ids
+            unexhausted_floor = min((_floor_for(aid) for aid in unexhausted_ids), default=floor)
+            inc_from = max(_incremental_from(backfilled_ids), floor)
+            plan_from = min(unexhausted_floor, inc_from)
+            resume_to = today
+        elif unstarted_ids and unexhausted_covered_from:
             target_ids = tuple(unstarted_ids)
+            plan_from = min((_floor_for(aid) for aid in target_ids), default=floor)
             resume_to = today
         elif unexhausted_covered_from:
             target_ids = unexhausted_ids
-            resume_to = min(max(unexhausted_covered_from), today)
-            if resume_to < floor:
-                resume_to = floor
+            plan_from = min((_floor_for(aid) for aid in target_ids), default=floor)
+            max_cf = max(unexhausted_covered_from)
+            # When an unexhausted artifact already reached or preceded plan_from (e.g. a
+            # partial/provider_error run), retrying through today avoids a degenerate 1-day
+            # historical window at plan_from.
+            resume_to = today if max_cf <= plan_from else min(max_cf, today)
         else:
             target_ids = unexhausted_ids
+            plan_from = min((_floor_for(aid) for aid in target_ids), default=floor)
             resume_to = today
+        tl_missing = _compute_timeline_missing()
         return SyncPlan(
             kind="resume_backfill",
-            from_date=floor.isoformat(),
+            from_date=plan_from.isoformat(),
             to_date=resume_to.isoformat(),
             auto_widen=False,
             artifacts=target_ids,
             label="Resume backfill",
+            missing_months=len(tl_missing.missing_periods) if tl_missing is not None else None,
+            unexhausted_artifacts=unexhausted_ids,
         )
 
+    plan_from = min((_floor_for(aid) for aid in unexhausted_ids), default=floor)
+    tl_missing = _compute_timeline_missing()
     return SyncPlan(
         kind="backfill",
-        from_date=floor.isoformat(),
+        from_date=plan_from.isoformat(),
         to_date=today.isoformat(),
         auto_widen=False,
         artifacts=unexhausted_ids,
-        label=f"Backfill {floor.year}–present",
+        label=f"Backfill {plan_from.year}–present",
+        missing_months=len(tl_missing.missing_periods) if tl_missing is not None else None,
+        unexhausted_artifacts=unexhausted_ids,
     )
 
 
@@ -390,27 +383,34 @@ def _covered_months_from_sync_states(
     sync_states: Iterable[dict[str, Any]],
     *,
     today: date,
+    floor: date | None = None,
+    lag_months: int = 0,
 ) -> set[str]:
     """Months exhaustively checked across all requested range/single_period artifacts."""
-    artifact_ids = [a.artifact_id for a in artifacts]
-    if not artifact_ids:
+    if not artifacts:
         return set()
     state_by_art: dict[str, dict[str, Any]] = {}
     for row in sync_states:
         aid = str(row.get("artifact_id") or "").strip()
         if aid:
             state_by_art[aid] = row
+    reachable_floor = floor or date(1970, 1, 1)
     per_art_months: list[set[str]] = []
-    for aid in artifact_ids:
-        st = state_by_art.get(aid)
-        if not st or not bool(st.get("exhausted")):
+    for cap in artifacts:
+        st = state_by_art.get(cap.artifact_id)
+        if not st:
             return set()
-        cf = _parse_iso_date(str(st.get("covered_from") or ""))
-        ct = _parse_iso_date(str(st.get("covered_to") or ""))
-        if cf is None or ct is None or cf > ct:
+        months = _extract_verified_months_for_artifact(
+            st,
+            reachable_floor=reachable_floor,
+            today=today,
+            cadence=cap.cadence,
+            lag_months=lag_months,
+            allow_pre_due_check=True,
+        )
+        if not months:
             return set()
-        clamped_ct = min(ct, today)
-        per_art_months.append({ym for ym, _, _ in _iter_calendar_months(cf, clamped_ct)})
+        per_art_months.append(months)
     if not per_art_months:
         return set()
     common = set(per_art_months[0])
@@ -427,12 +427,42 @@ def _plan_range_or_single_period(
     sync_states: Iterable[dict[str, Any]] = (),
     floor: date,
     today: date,
+    lag_months: int = 0,
+    inactive_doc_periods: Iterable[tuple[str, str]] = (),
+    user_trashed_periods: Iterable[tuple[str, str]] = (),
 ) -> SyncPlan:
     artifact_ids = tuple(a.artifact_id for a in artifacts)
-    covered = _covered_months_from_documents(documents, today=today)
-    marked = _marked_months_from_coverage_marks(coverage_marks)
-    state_covered = _covered_months_from_sync_states(artifacts, sync_states, today=today)
-    known = covered | marked | state_covered
+    doc_list = list(documents)
+    mark_list = list(coverage_marks)
+    state_list = list(sync_states)
+    inactive_set: set[tuple[str, str]] = {
+        (str(a or "").strip(), str(p or "").strip()[:7]) for a, p in inactive_doc_periods
+    }
+    trashed_set: set[tuple[str, str]] = {
+        (str(a or "").strip(), str(p or "").strip()[:7]) for a, p in user_trashed_periods
+    }
+    # When single_period artifacts are planned alongside auxiliary range snapshots (e.g. monthly + nav-csv),
+    # drive document/mark coverage from the single_period artifact(s) so missing snapshots never mask or spuriously reopen months.
+    primary_caps = [a for a in artifacts if a.period_mode == "single_period"] or list(artifacts)
+    require_aid = len(primary_caps) >= 2
+    per_cap_known: list[set[str]] = []
+    has_any_prior_evidence = False
+    for cap in primary_caps:
+        aid = cap.artifact_id
+        cap_covered = _covered_months_from_documents(
+            doc_list, today=today, artifact=cap, require_artifact_id=require_aid
+        )
+        cap_marked = _marked_months_from_coverage_marks(mark_list, artifact=cap)
+        cap_state = _covered_months_from_sync_states(
+            [cap], state_list, today=today, floor=floor, lag_months=lag_months
+        )
+        if cap_covered or cap_marked or cap_state:
+            has_any_prior_evidence = True
+        cap_trashed = {ym for a, ym in trashed_set if a in ("", aid)}
+        cap_non_trashed_inactive = {ym for a, ym in inactive_set if a in ("", aid)} - cap_trashed
+        cap_known = cap_covered | cap_marked | (cap_state - cap_non_trashed_inactive) | cap_trashed
+        per_cap_known.append(cap_known)
+    known = set.intersection(*per_cap_known) if per_cap_known else set()
 
     # Historical periods are completed calendar months in [floor, prev_month_end].
     prev_month_anchor = _shift_months(date(today.year, today.month, 1), -1)
@@ -444,29 +474,29 @@ def _plan_range_or_single_period(
     max_span_days = min(span_caps) if span_caps else None
 
     if missing:
-        # Take the oldest contiguous missing gap window.
-        gap_start_ym, gap_start_d, gap_end_d = missing[0]
-        gap_prev_ym = gap_start_ym
-        for ym, _ms, me in missing[1:]:
-            # Check if `ym` is the immediate next calendar month after `gap_prev_ym`.
-            py, pm = int(gap_prev_ym[:4]), int(gap_prev_ym[5:7])
-            ny, nm = (py + 1, 1) if pm == 12 else (py, pm + 1)
-            if ym != f"{ny:04d}-{nm:02d}":
+        # Take the newest contiguous missing gap window (walking backward up to max_span_days).
+        gap_end_ym, gap_start_d, gap_end_d = missing[-1]
+        gap_next_ym = gap_end_ym
+        for ym, ms, _me in reversed(missing[:-1]):
+            # Check if `ym` is the immediate previous calendar month before `gap_next_ym`.
+            ny, nm = int(gap_next_ym[:4]), int(gap_next_ym[5:7])
+            py, pm = (ny - 1, 12) if nm == 1 else (ny, nm - 1)
+            if ym != f"{py:04d}-{pm:02d}":
                 break
-            candidate_end = me
-            if max_span_days is not None and (candidate_end - max(gap_start_d, floor)).days > max_span_days:
+            candidate_start = max(ms, floor)
+            if max_span_days is not None and (min(gap_end_d, today) - candidate_start).days > max_span_days:
                 break
-            gap_end_d = candidate_end
-            gap_prev_ym = ym
+            gap_start_d = ms
+            gap_next_ym = ym
 
         win_from = max(gap_start_d, floor)
         win_to = min(gap_end_d, today)
         if max_span_days is not None and (win_to - win_from).days > max_span_days:
-            win_to = min(today, win_from + timedelta(days=max_span_days))
+            win_from = max(win_from, win_to - timedelta(days=max_span_days))
         if win_to < win_from:
             win_to = win_from
 
-        is_fresh = len(covered) == 0 and len(marked) == 0 and len(state_covered) == 0
+        is_fresh = not has_any_prior_evidence
         if is_fresh:
             if max_span_days is None:
                 win_to = today
@@ -480,6 +510,7 @@ def _plan_range_or_single_period(
                 auto_widen=False,
                 artifacts=artifact_ids,
                 label=label,
+                missing_months=len(missing),
             )
         return SyncPlan(
             kind="resume_backfill",
@@ -488,10 +519,14 @@ def _plan_range_or_single_period(
             auto_widen=False,
             artifacts=artifact_ids,
             label="Resume backfill",
+            missing_months=len(missing),
         )
 
-    # No historical gaps remain -> incremental current/previous month.
+    # No historical gaps remain -> incremental current/previous month (clamped to max_span_days, month-aligned).
     inc_from = max(date(prev_month_anchor.year, prev_month_anchor.month, 1), floor)
+    if max_span_days is not None and (today - inc_from).days > max_span_days:
+        cur_month_start = date(today.year, today.month, 1)
+        inc_from = min(today, max(inc_from, cur_month_start, today - timedelta(days=max_span_days)))
     if inc_from > today:
         inc_from = today
     return SyncPlan(
@@ -501,66 +536,8 @@ def _plan_range_or_single_period(
         auto_widen=True,
         artifacts=artifact_ids,
         label="Sync new",
+        missing_months=0,
     )
-
-
-def _filter_sync_states_for_account(
-    sync_states: Iterable[dict[str, Any]],
-    account_id: str,
-) -> list[dict[str, Any]]:
-    """Select sync state rows applicable to `account_id`.
-
-    When `account_id` is non-empty, rows scoped to a different non-empty `account_id` are ignored,
-    and per-(provider, artifact_id) rows matching `account_id` are monotonically merged with any
-    provider-wide (`account_id=''`) row (`min(covered_from)`, `max(covered_to)`, `ex1 or ex2`,
-    preferring account-scoped metadata).
-    """
-    target = (account_id or "").strip()
-    if not target:
-        return [row for row in sync_states if not str(row.get("account_id") or "").strip()]
-    acct_rows: dict[tuple[str, str], dict[str, Any]] = {}
-    legacy_rows: dict[tuple[str, str], dict[str, Any]] = {}
-    ordered_keys: list[tuple[str, str]] = []
-    for row in sync_states:
-        row_acct = str(row.get("account_id") or "").strip()
-        if row_acct and row_acct != target:
-            continue
-        aid = str(row.get("artifact_id") or "").strip()
-        if not aid:
-            continue
-        prov = str(row.get("provider") or "").strip().lower()
-        key = (prov, aid)
-        if key not in ordered_keys:
-            ordered_keys.append(key)
-        if row_acct == target:
-            acct_rows[key] = row
-        else:
-            legacy_rows[key] = row
-    out: list[dict[str, Any]] = []
-    for key in ordered_keys:
-        a_row = acct_rows.get(key)
-        l_row = legacy_rows.get(key)
-        if a_row is not None and l_row is not None:
-            a_cf = str(a_row.get("covered_from") or "").strip()
-            l_cf = str(l_row.get("covered_from") or "").strip()
-            a_ct = str(a_row.get("covered_to") or "").strip()
-            l_ct = str(l_row.get("covered_to") or "").strip()
-            a_det = a_row.get("details") if isinstance(a_row.get("details"), dict) else {}
-            l_det = l_row.get("details") if isinstance(l_row.get("details"), dict) else {}
-            merged = {
-                **a_row,
-                "covered_from": min(a_cf, l_cf) if (a_cf and l_cf) else (a_cf or l_cf),
-                "covered_to": max(a_ct, l_ct) if (a_ct and l_ct) else (a_ct or l_ct),
-                "exhausted": bool(a_row.get("exhausted")) or bool(l_row.get("exhausted")),
-            }
-            if a_det or l_det:
-                merged["details"] = {**l_det, **a_det}
-            out.append(merged)
-        elif a_row is not None:
-            out.append(a_row)
-        elif l_row is not None:
-            out.append(l_row)
-    return out
 
 
 def compute_sync_plan(
@@ -572,6 +549,8 @@ def compute_sync_plan(
     sync_states: Iterable[dict[str, Any]] = (),
     documents: Iterable[dict[str, Any]] = (),
     coverage_marks: Iterable[dict[str, Any]] = (),
+    inactive_doc_periods: Iterable[tuple[str, str]] = (),
+    user_trashed_periods: Iterable[tuple[str, str]] = (),
     mode: str = "standard",
     requested_artifacts: Iterable[str] | None = None,
     today: date | None = None,
@@ -581,9 +560,12 @@ def compute_sync_plan(
     acct = account or {}
     eff_provider = (provider or str(acct.get("provider") or "")).strip().lower()
     eff_account_id = (account_id or str(acct.get("account_id") or "")).strip()
-    scoped_sync_states = _filter_sync_states_for_account(sync_states, eff_account_id)
+    portal_wide = isinstance(capabilities, dict) and capabilities.get("supports_accounts") is False
+    scoped_sync_states = _filter_sync_states_for_account(
+        sync_states, eff_account_id, portal_wide=portal_wide
+    )
     account_class = str(acct.get("account_class") or "other").strip().lower()
-    cadence = str(acct.get("acquisition_cadence") or "monthly").strip().lower()
+    cadence = str(acct.get("close_cadence") or acct.get("acquisition_cadence") or "monthly").strip().lower()
     lag_months = int(acct.get("lag_months") or 0)
 
     artifacts = resolve_artifact_capabilities(
@@ -601,6 +583,12 @@ def compute_sync_plan(
         artifacts=artifacts,
         opened_on=opened_on,
     )
+    artifact_floors = _compute_artifact_backfill_floors(
+        account_class=account_class,
+        today=ref_today,
+        artifacts=artifacts,
+        opened_on=opened_on,
+    )
 
     clean_mode = (mode or "standard").strip().lower()
     policy = get_capture_policies().get(eff_provider)
@@ -613,6 +601,9 @@ def compute_sync_plan(
             sync_states=scoped_sync_states,
             floor=floor,
             today=ref_today,
+            lag_months=lag_months,
+            inactive_doc_periods=inactive_doc_periods,
+            user_trashed_periods=user_trashed_periods,
         )
 
     ignore_std = bool(
@@ -630,4 +621,11 @@ def compute_sync_plan(
         cadence=cadence,
         lag_months=lag_months,
         ignore_standard_exhausted=ignore_std,
+        artifact_floors=artifact_floors,
+        account={**acct, "provider": eff_provider, "account_id": eff_account_id},
+        capabilities=capabilities,
+        documents=documents,
+        coverage_marks=coverage_marks,
+        inactive_doc_periods=inactive_doc_periods,
+        user_trashed_periods=user_trashed_periods,
     )

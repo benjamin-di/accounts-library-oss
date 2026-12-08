@@ -15,32 +15,45 @@
   <div id="app" class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-xs rail-toggle" id="rail-toggle" aria-label="Toggle accounts menu" aria-expanded="false">☰ Accounts</button>
+        <button type="button" class="btn btn-xs rail-toggle" id="rail-toggle" aria-label="Toggle accounts menu" aria-expanded="false">☰<span class="rail-toggle-label"> Accounts</span></button>
         <a href="/" class="brand" id="brand-home">
           <span class="brand-mark" aria-hidden="true">A</span>
           <span class="brand-title"><b>Accounts Library</b><small>Primary Sources</small></span>
         </a>
         <nav class="nav-tabs" aria-label="Primary views">
           <button type="button" class="nav-tab active" data-tab="documents">Documents</button>
-          <button type="button" class="nav-tab" data-tab="coverage">Sync &amp; Coverage</button>
+          <button type="button" class="nav-tab" data-tab="coverage"><span class="nav-tab-full">Sync &amp; </span>Coverage</button>
         </nav>
       </div>
       <button type="button" class="cmd-trigger" id="cmd-trigger" aria-label="Search documents (Cmd+K)">
+        <span class="cmd-icon-mobile" aria-hidden="true">🔍</span>
         <span id="cmd-placeholder">Search statements, amounts, tax forms…</span>
-        <kbd class="kbd">⌘K</kbd>
+        <kbd class="kbd" id="cmd-kbd">⌘K</kbd>
       </button>
       <div class="topbar-right">
         <select id="ledger-switcher" class="ledger-select hidden" aria-label="Active ledger"></select>
-        <button type="button" class="btn btn-primary btn-xs" id="upload-btn">Upload</button>
-        <details id="suite-menu" class="suite-menu hidden">
+        <button type="button" class="btn btn-primary btn-xs desktop-only-ctrl" id="upload-btn">Upload</button>
+        <details id="suite-menu" class="suite-menu desktop-only-ctrl hidden">
           <summary class="btn btn-xs" aria-label="Fleet applications">Apps ▾</summary>
           <div id="suite-menu-list" class="suite-menu-list" role="menu"></div>
         </details>
-        <span id="user-label-static" class="btn btn-ghost btn-xs hidden">{{USER_LABEL}}</span>
-        <details id="user-menu" class="user-menu">
+        <span id="user-label-static" class="btn btn-ghost btn-xs desktop-only-ctrl hidden">{{USER_LABEL}}</span>
+        <details id="user-menu" class="user-menu desktop-only-ctrl">
           <summary class="btn btn-ghost btn-xs" id="user-label">{{USER_LABEL}}</summary>
           <div class="suite-menu-list" id="user-menu-list">
             <form method="post" action="/connections/logout" class="logout-form" id="logout-form">
+              <button type="submit" class="suite-logout-btn">Sign out</button>
+            </form>
+          </div>
+        </details>
+        <details id="mobile-more-menu" class="suite-menu mobile-only-ctrl">
+          <summary class="btn btn-xs" aria-label="More options">⋯</summary>
+          <div class="suite-menu-list" id="mobile-more-list" role="menu">
+            <button type="button" class="suite-menu-item" id="mobile-upload-btn" role="menuitem">Upload document</button>
+            <div id="mobile-suite-links"></div>
+            <div class="sync-menu-sep" id="mobile-user-sep"></div>
+            <div class="acct-meta mobile-user-caption" id="mobile-user-caption">{{USER_LABEL}}</div>
+            <form method="post" action="/connections/logout" class="logout-form" id="mobile-logout-form">
               <button type="submit" class="suite-logout-btn">Sign out</button>
             </form>
           </div>
@@ -60,12 +73,16 @@
           <button type="button" class="btn btn-xs rail-new-account-btn" id="new-account-btn">+ New Account</button>
         </div>
         <div id="account-list" class="account-list"></div>
+        <footer id="page-identity" class="rail-foot" title="{{BUILD_TITLE}}">{{BUILD_LABEL}}</footer>
       </aside>
       <div id="rail-backdrop" class="rail-backdrop" aria-hidden="true"></div>
 
-      <main class="main-pane" id="main-pane">
-        <div class="loading">Loading primary-source accounts library…</div>
-      </main>
+      <div class="main-col">
+        <div id="fetch-job-tray" class="fetch-job-tray hidden" aria-live="polite" aria-label="Fetch jobs"></div>
+        <main class="main-pane" id="main-pane">
+          <div class="loading">Loading primary-source accounts library…</div>
+        </main>
+      </div>
     </div>
   </div>
 
@@ -163,23 +180,18 @@
               <option value="upload"></option>
             </datalist>
           </label>
-          <label>Acquisition Cadence
-            <select name="acquisition_cadence" id="new-acct-acq-cadence">
-              <option value="monthly">Monthly</option>
-              <option value="quarterly">Quarterly</option>
-              <option value="daily">Daily</option>
-              <option value="ad_hoc">Ad hoc</option>
-            </select>
-          </label>
-        </div>
-        <div class="form-row-2">
-          <label>Close Cadence
+          <label>Statement Cadence
             <select name="close_cadence" id="new-acct-close-cadence">
               <option value="monthly">Monthly</option>
               <option value="quarterly">Quarterly</option>
               <option value="annual">Annual</option>
-              <option value="ad_hoc">Ad hoc</option>
+              <option value="on_demand">On demand</option>
             </select>
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Reporting Lag (months)
+            <input type="number" name="lag_months" id="new-acct-lag-months" min="0" max="36" step="1" value="0" />
           </label>
           <label>Account ID (optional)
             <input type="text" name="account_id" id="new-acct-id" placeholder="Auto-generated if blank" />
@@ -221,6 +233,9 @@
       <form id="move-doc-form" class="upload-form">
         <label>Account
           <select name="account_id" id="move-doc-account-select" required></select>
+        </label>
+        <label id="move-doc-subacct-wrap" class="hidden">Sub-account
+          <select name="subaccount" id="move-doc-subacct-select"></select>
         </label>
         <div class="form-row-2">
           <label>Document Type
@@ -284,7 +299,47 @@
     </div>
   </div>
 
-  <div id="fetch-job-tray" class="fetch-job-tray hidden" aria-live="polite" aria-label="Fetch jobs"></div>
+  <div id="schedule-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Edit account schedule">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Edit Schedule</h3>
+          <div id="schedule-subtitle" class="acct-meta"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="schedule-close">Close</button>
+      </div>
+      <form id="schedule-form" class="upload-form">
+        <div class="schedule-field">
+          <span class="schedule-label">Statement Cadence</span>
+          <div class="filter-pills" id="schedule-cadence-pills" role="group" aria-label="Statement cadence">
+            <button type="button" class="filter-pill" data-sched-cadence="monthly">Monthly</button>
+            <button type="button" class="filter-pill" data-sched-cadence="quarterly">Quarterly</button>
+            <button type="button" class="filter-pill" data-sched-cadence="annual">Annual</button>
+            <button type="button" class="filter-pill" data-sched-cadence="on_demand">On demand</button>
+          </div>
+        </div>
+        <div id="schedule-lag-section" class="schedule-field">
+          <span class="schedule-label">Reporting Lag (months)</span>
+          <div class="schedule-lag-row">
+            <div class="filter-pills" id="schedule-lag-pills" role="group" aria-label="Reporting lag presets">
+              <button type="button" class="filter-pill" data-sched-lag="0">0m</button>
+              <button type="button" class="filter-pill" data-sched-lag="1">+1m</button>
+              <button type="button" class="filter-pill" data-sched-lag="2">+2m</button>
+              <button type="button" class="filter-pill" data-sched-lag="3">+3m</button>
+            </div>
+            <input type="number" id="schedule-lag-input" name="lag_months" min="0" max="36" step="1" value="0" aria-label="Custom lag months" />
+          </div>
+        </div>
+        <div id="schedule-preview" class="schedule-preview" aria-live="polite">Calculating preview…</div>
+        <div id="schedule-error" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="schedule-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="schedule-submit">Save Schedule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script type="module" src="/assets/{{ASSET_VER}}/app.js"></script>
 </body>

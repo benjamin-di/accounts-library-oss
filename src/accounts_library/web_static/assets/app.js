@@ -6,15 +6,20 @@ import {
   buildFamilyOptionsHtml,
   closeTopModal,
   defaultPreviousMonth,
+  esc,
   fmtChannel,
+  fmtStatus,
   getRealAccounts,
   hooks,
   ledgerParam,
+  periodFilterQuery,
   popModal,
   pushAccountUrl,
   pushModal,
+  shortcutHint,
   showToast,
   state,
+  scrollHost,
 } from "./core.js";
 import {
   bindCustomRangeModalOnce,
@@ -22,7 +27,7 @@ import {
   pollFetchJobs,
   startVncFetch,
 } from "./jobs.js";
-import { openAccountRulesModal, openMoveDocumentModal, openNewAccountModal } from "./triage.js";
+import { openAccountRulesModal, openMoveDocumentModal, openNewAccountModal, syncMoveDocSubaccountPicker } from "./triage.js";
 import { openDocument } from "./reader.js";
 import {
   applySyncButtonStates,
@@ -33,7 +38,10 @@ import {
   openTriageWorkspace,
   populateMetadataDropdowns,
   populateUploadModalAccounts,
+  refreshAccountHeaderInPlace,
   refreshAccountsAndRail,
+  renderActivityContent,
+  renderCoverage,
   renderCurrentWorkspace,
   renderLedgerSwitcher,
   renderRail,
@@ -47,7 +55,8 @@ import {
 export async function refreshDataInPlace({ totalNew = 0 } = {}) {
   const pane = document.getElementById("main-pane");
   const railList = document.getElementById("account-list");
-  const prevPaneScroll = pane ? pane.scrollTop : 0;
+  const host = scrollHost();
+  const prevPaneScroll = host ? host.scrollTop : 0;
   const prevRailScroll = railList ? railList.scrollTop : 0;
   const prevClosedOpen = Boolean(pane?.querySelector(".closed-section")?.open);
 
@@ -67,6 +76,7 @@ export async function refreshDataInPlace({ totalNew = 0 } = {}) {
   state.accounts = accts.accounts || [];
   state.coverage = cov;
   state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
+  state.coverageStatus = "loaded";
   state.feeds = feeds;
 
   const cmdPh = document.getElementById("cmd-placeholder");
@@ -85,13 +95,15 @@ export async function refreshDataInPlace({ totalNew = 0 } = {}) {
     renderCoverage(cov, feeds);
     const closedEl = pane?.querySelector(".closed-section");
     if (closedEl && prevClosedOpen) closedEl.open = true;
-    if (pane) pane.scrollTop = prevPaneScroll;
+    if (host) host.scrollTop = prevPaneScroll;
   } else if (state.tab === "activity") {
     renderActivityContent(evData?.events || [], feeds);
-    if (pane) pane.scrollTop = prevPaneScroll;
-  } else if (totalNew > 0) {
+    if (host) host.scrollTop = prevPaneScroll;
+  } else if (totalNew > 0 && !state.activeDocId) {
     await renderCurrentWorkspace();
-    if (pane) pane.scrollTop = prevPaneScroll;
+    if (host) host.scrollTop = prevPaneScroll;
+  } else if (!state.activeDocId) {
+    refreshAccountHeaderInPlace();
   }
   applySyncButtonStates();
 }
@@ -144,7 +156,7 @@ export async function triggerFeedSync(sourceName = null, _btn = null) {
 }
 
 
-export async function routeFromLocation({ fromBoot = false } = {}) {
+export async function routeFromLocation({ fromBoot = false, prefetched = null, covPromise = null } = {}) {
   const path = window.location.pathname;
   const hash = window.location.hash;
   const qp = new URLSearchParams(window.location.search);
@@ -154,7 +166,8 @@ export async function routeFromLocation({ fromBoot = false } = {}) {
     if (docId) {
       const pLabel = qp.get("proof_label") || "";
       const pPeriod = qp.get("proof_period") || "";
-      await openDocument(docId, false, qp.get("highlight") || "", pLabel ? { label: pLabel, period: pPeriod } : null);
+      const prefetchedDocPromise = prefetched?.docId === docId ? prefetched.docPromise : null;
+      await openDocument(docId, false, qp.get("highlight") || "", pLabel ? { label: pLabel, period: pPeriod } : null, { prefetchedDocPromise });
       return;
     }
   }
@@ -173,7 +186,18 @@ export async function routeFromLocation({ fromBoot = false } = {}) {
     state.hitIdx = -1;
     state.tab = "coverage";
     syncTabs();
-    await loadCoverage(++state.renderSeq, { reuseCoverage: fromBoot });
+    if (covPromise) {
+      try {
+        const cov = await covPromise;
+        state.coverage = cov;
+        state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
+        state.coverageStatus = "loaded";
+        renderRail();
+      } catch (_err) {
+        // loadCoverage below will fetch/handle error cleanly
+      }
+    }
+    await loadCoverage(++state.renderSeq, { reuseCoverage: fromBoot && Boolean(state.coverage) });
     return;
   }
   if (qp.get("triage") === "1") {
@@ -193,27 +217,106 @@ export async function routeFromLocation({ fromBoot = false } = {}) {
   state.hitIdx = -1;
   state.tab = "documents";
   state.selectedAccountId = qp.get("account") || null;
-  const reqSub = qp.get("tab") || "documents";
-  state.accountSubtab = ["documents", "data", "events"].includes(reqSub) ? reqSub : "documents";
+  const rawSub = qp.get("tab") || "documents";
+  // Events was renamed Activity; the Data & Coverage tab was folded into Documents. Old links land there.
+  const reqSub = rawSub === "events" ? "activity" : rawSub;
+  state.accountSubtab = ["documents", "activity", "trash"].includes(reqSub) ? reqSub : "documents";
   state.familyFilter = qp.get("family") || "";
   state.channelFilter = qp.get("channel") || "";
+  state.legFilter = state.selectedAccountId ? (qp.get("leg") || "") : "";
   state.periodFilter = qp.get("period") || "";
+  state.openSynciDrawerOnce = false;
+  if (rawSub === "events") {
+    const norm = new URLSearchParams(window.location.search);
+    norm.set("tab", "activity");
+    history.replaceState({}, "", `/?${norm.toString()}`);
+  }
+  if (reqSub === "data") {
+    const norm = new URLSearchParams(window.location.search);
+    norm.delete("tab");
+    const qs = norm.toString();
+    history.replaceState({}, "", qs ? `/?${qs}` : "/");
+  }
+  if (state.selectedAccountId && state.accountSubtab !== "documents" && (state.periodFilter || state.familyFilter || state.channelFilter || state.legFilter)) {
+    state.periodFilter = "";
+    state.familyFilter = "";
+    state.channelFilter = "";
+    state.legFilter = "";
+    const norm = new URLSearchParams(window.location.search);
+    norm.delete("period");
+    norm.delete("family");
+    norm.delete("channel");
+    norm.delete("leg");
+    const qs = norm.toString();
+    history.replaceState({}, "", qs ? `/?${qs}` : "/");
+  }
+  if (state.selectedAccountId && state.familyFilter === "synci_capture") {
+    state.familyFilter = "";
+    state.openSynciDrawerOnce = true;
+    const norm = new URLSearchParams(window.location.search);
+    if (norm.get("family") === "synci_capture") norm.delete("family");
+    const qs = norm.toString();
+    history.replaceState({}, "", qs ? `/?${qs}` : "/");
+  }
   syncTabs();
   renderRail();
-  await renderCurrentWorkspace();
+  await renderCurrentWorkspace({ prefetched });
+}
+
+function _buildBootPrefetch() {
+  const path = window.location.pathname;
+  if (path.startsWith("/d/")) {
+    const docId = decodeURIComponent(path.slice(3));
+    if (!docId) return null;
+    const docPromise = api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`);
+    docPromise.catch(() => {});
+    return { docId, docPromise };
+  }
+  if (path !== "/") return null;
+  const qp = new URLSearchParams(window.location.search);
+  if (qp.get("triage") === "1") return null;
+  const acctId = qp.get("account") || "";
+  if (!acctId) return null;
+  const reqSub = qp.get("tab") || "documents";
+  const subtab = ["documents", "events", "activity", "trash"].includes(reqSub) ? reqSub : "documents";
+  if (subtab !== "documents") return null;
+
+  const periodParam = periodFilterQuery(qp.get("period") || "");
+  const overviewUrl = `/api/accounts/${encodeURIComponent(acctId)}/data?${ledgerParam()}&include_preview=0${periodParam}`;
+  const overviewPromise = api(overviewUrl);
+  overviewPromise.catch(() => {});
+
+  let docsUrl = null;
+  let docsPromise = null;
+  if (!qp.get("leg") && !qp.get("channel")) {
+    const rawFam = qp.get("family") || "";
+    const fam = rawFam === "synci_capture" ? "" : rawFam;
+    const famQ = fam ? `&family=${encodeURIComponent(fam)}` : "";
+    docsUrl = `/api/documents?${ledgerParam()}&account_id=${encodeURIComponent(acctId)}${famQ}&exclude_family=synci_capture${periodParam}&limit=50&offset=0`;
+    docsPromise = api(docsUrl);
+    docsPromise.catch(() => {});
+  }
+  return { overviewUrl, overviewPromise, docsUrl, docsPromise };
 }
 
 export async function boot() {
-  const [me, accts, cov] = await Promise.all([
-    api(`/api/me?${ledgerParam()}`),
-    api(`/api/accounts?${ledgerParam()}`),
-    api(`/api/coverage?${ledgerParam()}`),
-  ]);
+  const bootLedger = state.ledgerId;
+  state.coverageStatus = "loading";
+  const prefetched = _buildBootPrefetch();
+  const mePromise = api(`/api/me?${ledgerParam()}`);
+  const acctsPromise = api(`/api/accounts?${ledgerParam()}`);
+  const covPromise = api(`/api/coverage?${ledgerParam()}`);
+  covPromise.catch(() => {});
+
+  // Direct /d/<id> links start rendering immediately without waiting for /api/accounts.
+  const earlyRoutePromise = prefetched?.docId
+    ? routeFromLocation({ fromBoot: true, prefetched, covPromise })
+    : null;
+
+  const [me, accts] = await Promise.all([mePromise, acctsPromise]);
   state.me = me;
   state.ledgers = me.ledgers || [];
   state.accounts = accts.accounts || [];
-  state.coverage = cov;
-  state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
 
   const cmdPh = document.getElementById("cmd-placeholder");
   if (cmdPh && me.stats?.documents != null) {
@@ -225,7 +328,29 @@ export async function boot() {
   populateMetadataDropdowns();
   populateUploadModalAccounts();
   renderRail();
-  await routeFromLocation({ fromBoot: true });
+
+  // Populate coverage asynchronously so account pages never wait on /api/coverage.
+  covPromise
+    .then((cov) => {
+      if (state.ledgerId !== bootLedger) return;
+      state.coverage = cov;
+      state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
+      state.coverageStatus = "loaded";
+      renderRail();
+      refreshAccountHeaderInPlace();
+    })
+    .catch(() => {
+      if (state.ledgerId !== bootLedger) return;
+      state.coverageStatus = "error";
+      renderRail();
+      refreshAccountHeaderInPlace();
+    });
+
+  if (earlyRoutePromise) {
+    await earlyRoutePromise;
+  } else {
+    await routeFromLocation({ fromBoot: true, prefetched, covPromise });
+  }
   pollFetchJobs(false);
 }
 
@@ -239,6 +364,7 @@ document.addEventListener("DOMContentLoaded", () => {
     state.activeDocId = null;
     state.familyFilter = "";
     state.channelFilter = "";
+    state.legFilter = "";
     state.periodFilter = "";
     state.tab = "documents";
     history.pushState({}, "", "/");
@@ -257,7 +383,7 @@ document.addEventListener("DOMContentLoaded", () => {
           ? "/coverage"
           : state.tab === "activity"
             ? "/coverage#activity"
-            : buildAccountUrl(state.selectedAccountId, state.accountSubtab, state.familyFilter, state.periodFilter, state.channelFilter);
+            : buildAccountUrl(state.selectedAccountId, state.accountSubtab, state.familyFilter, state.periodFilter, state.channelFilter, state.legFilter);
       history.pushState({}, "", targetUrl);
       syncTabs();
       renderRail();
@@ -267,11 +393,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("ledger-switcher").addEventListener("change", async (e) => {
     state.ledgerId = e.target.value;
+    state.coverage = null;
+    state.observed = null;
+    state.coverageMap = new Map();
+    state.coverageStatus = "loading";
     state.triageMode = false;
     state.selectedAccountId = null;
     state.activeDocId = null;
     state.familyFilter = "";
     state.channelFilter = "";
+    state.legFilter = "";
     state.periodFilter = "";
     history.pushState({}, "", "/");
     await boot();
@@ -358,6 +489,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("rail-backdrop")?.addEventListener("click", closeMobileRail);
 
+  const kbdHint = shortcutHint(navigator.userAgentData?.platform || navigator.platform || "");
+  const cmdKbd = document.getElementById("cmd-kbd");
+  if (cmdKbd) cmdKbd.textContent = kbdHint;
+  document.getElementById("cmd-trigger")?.setAttribute("aria-label", `Search documents (${kbdHint.replace("⌘", "Cmd+").replace(" ", "+")})`);
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -372,11 +507,6 @@ document.addEventListener("DOMContentLoaded", () => {
       closeCustomRangeModal();
       state.newAccountCallback = null;
       closeMobileRail();
-      const proofDrawer = document.getElementById("proof-drawer");
-      if (proofDrawer && !proofDrawer.classList.contains("hidden")) {
-        proofDrawer.classList.add("hidden");
-        document.querySelectorAll(".proof-cell.selected").forEach((el) => el.classList.remove("selected"));
-      }
     } else if (!["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && (e.key === "n" || e.key === "p")) {
       const marks = Array.from(document.querySelectorAll(".hit-mark")).filter((m) => !m.closest(".hidden"));
       if (marks.length) {
@@ -433,12 +563,18 @@ document.addEventListener("DOMContentLoaded", () => {
     upBackdrop.classList.add("hidden");
     popModal("upload-backdrop");
   };
-  document.getElementById("upload-btn").addEventListener("click", () => {
+  const openUploadModal = () => {
     populateUploadModalAccounts(state.selectedAccountId);
     syncUploadFileSummary();
     upBackdrop.classList.remove("hidden");
     pushModal("upload-backdrop", closeUploadModal);
     upFileInput?.focus();
+  };
+  document.getElementById("upload-btn").addEventListener("click", openUploadModal);
+  document.getElementById("mobile-upload-btn")?.addEventListener("click", () => {
+    const more = document.getElementById("mobile-more-menu");
+    if (more) more.open = false;
+    openUploadModal();
   });
   document.getElementById("upload-account-select").addEventListener("change", syncUploadDefaultsFromSelect);
   document.getElementById("upload-close").addEventListener("click", closeUploadModal);
@@ -459,8 +595,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const baseProvider = document.getElementById("upload-provider-input")?.value || "upload";
     const baseScope = document.getElementById("upload-scope-select")?.value || "ledger";
     const basePeriod = files.length === 1 ? (upPeriodInput?.value || "") : "";
+    let okCount = 0;
     try {
-      let okCount = 0;
       for (const f of files) {
         const fd = new FormData();
         fd.set("file", f);
@@ -478,7 +614,12 @@ document.addEventListener("DOMContentLoaded", () => {
       showToast(okCount > 1 ? `${okCount} documents archived in CAS` : "Document archived in CAS", "ok");
       await refreshDataInPlace({ totalNew: okCount });
     } catch (err) {
-      showToast(`Upload failed (${err.message || err.status})`, "err");
+      if (okCount > 0) {
+        showToast(`${okCount} of ${files.length} archived; remaining upload failed (${err.message || err.status})`, "warn");
+        await refreshDataInPlace({ totalNew: okCount });
+      } else {
+        showToast(`Upload failed (${err.message || err.status})`, "err");
+      }
     } finally {
       uploadInFlight = false;
       if (submitBtn) {
@@ -497,6 +638,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const closeNewAcctModal = () => {
     newAcctBackdrop?.classList.add("hidden");
     state.newAccountCallback = null;
+    popModal("new-account-backdrop");
   };
   document.getElementById("new-account-close")?.addEventListener("click", closeNewAcctModal);
   document.getElementById("new-account-cancel")?.addEventListener("click", closeNewAcctModal);
@@ -521,8 +663,9 @@ document.addEventListener("DOMContentLoaded", () => {
       currency: String(fd.get("currency") || "EUR").trim().toUpperCase(),
       provider: String(fd.get("provider") || "").trim(),
       primary_channel: String(fd.get("primary_channel") || "upload"),
-      acquisition_cadence: String(fd.get("acquisition_cadence") || "monthly"),
+      cadence: String(fd.get("close_cadence") || "monthly"),
       close_cadence: String(fd.get("close_cadence") || "monthly"),
+      lag_months: Number.parseInt(String(fd.get("lag_months") || "0"), 10) || 0,
     };
     const customId = String(fd.get("account_id") || "").trim();
     if (customId) payload.account_id = customId;
@@ -541,8 +684,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const createdAcct = res?.account || payload;
       await refreshAccountsAndRail();
       const cb = state.newAccountCallback;
-      state.newAccountCallback = null;
-      newAcctBackdrop?.classList.add("hidden");
+      closeNewAcctModal();
       showToast(`Account "${createdAcct.display_name || createdAcct.account_id}" created`);
       if (cb) cb(createdAcct);
     } catch (err) {
@@ -561,15 +703,199 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   const rulesBackdrop = document.getElementById("rules-backdrop");
-  document.getElementById("rules-close")?.addEventListener("click", () => rulesBackdrop?.classList.add("hidden"));
+  const closeRulesModal = () => {
+    rulesBackdrop?.classList.add("hidden");
+    popModal("rules-backdrop");
+  };
+  document.getElementById("rules-close")?.addEventListener("click", closeRulesModal);
   rulesBackdrop?.addEventListener("click", (e) => {
-    if (e.target === rulesBackdrop) rulesBackdrop.classList.add("hidden");
+    if (e.target === rulesBackdrop) closeRulesModal();
+  });
+
+  const scheduleBackdrop = document.getElementById("schedule-backdrop");
+  const scheduleForm = document.getElementById("schedule-form");
+  const scheduleSubtitle = document.getElementById("schedule-subtitle");
+  const scheduleLagSection = document.getElementById("schedule-lag-section");
+  const scheduleLagInput = document.getElementById("schedule-lag-input");
+  const schedulePreview = document.getElementById("schedule-preview");
+  const scheduleError = document.getElementById("schedule-error");
+  const scheduleSubmit = document.getElementById("schedule-submit");
+  let scheduleAcctId = null;
+  let scheduleCadence = "monthly";
+  let schedulePreviewSeq = 0;
+
+  const closeScheduleModal = () => {
+    scheduleBackdrop?.classList.add("hidden");
+    scheduleAcctId = null;
+    schedulePreviewSeq += 1;
+    popModal("schedule-backdrop");
+  };
+
+  const syncScheduleControls = () => {
+    document.querySelectorAll("[data-sched-cadence]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.schedCadence === scheduleCadence);
+    });
+    const isOnDemand = scheduleCadence === "on_demand";
+    scheduleLagSection?.classList.toggle("hidden", isOnDemand);
+    const lagVal = isOnDemand ? 0 : Math.max(0, Math.min(36, Number.parseInt(String(scheduleLagInput?.value || "0"), 10) || 0));
+    document.querySelectorAll("[data-sched-lag]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.schedLag) === lagVal);
+    });
+  };
+
+  const refreshSchedulePreview = async () => {
+    if (!scheduleAcctId || !schedulePreview) return;
+    const seq = ++schedulePreviewSeq;
+    const lagVal = scheduleCadence === "on_demand"
+      ? 0
+      : Math.max(0, Math.min(36, Number.parseInt(String(scheduleLagInput?.value || "0"), 10) || 0));
+    schedulePreview.textContent = "Calculating preview…";
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(scheduleAcctId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ledger_id: state.ledgerId,
+          cadence: scheduleCadence,
+          lag_months: lagVal,
+          dry_run: true,
+        }),
+      });
+      if (seq !== schedulePreviewSeq) return;
+      const cov = res?.coverage;
+      if (!cov) {
+        schedulePreview.textContent = "Preview unavailable.";
+        return;
+      }
+      const stLabel = fmtStatus(cov.coverage_status || "current");
+      const through = cov.evidence_through ? `through ${cov.evidence_through}` : "no close-eligible docs yet";
+      const duePart = cov.next_due_on
+        ? `${(cov.coverage_status === "due" || cov.coverage_status === "missing") ? "Due" : "Next due"} ${cov.next_due_on}${cov.next_due_period_end ? ` (period ${cov.next_due_period_end.slice(0, 7)})` : ""}`
+        : "No recurring due date";
+      schedulePreview.innerHTML = `<b>Preview:</b> <span class="badge ${esc(cov.coverage_status || "current")}">${esc(stLabel)}</span> · ${esc(through)} · <b>${esc(duePart)}</b>`;
+    } catch (err) {
+      if (seq !== schedulePreviewSeq) return;
+      schedulePreview.textContent = `Preview failed: ${err.message || `HTTP ${err.status}`}`;
+    }
+  };
+
+  const openScheduleModal = (acctId) => {
+    const cov = state.coverageMap.get(acctId);
+    const acct = state.accounts.find((a) => a.account_id === acctId) || cov;
+    if (!acct) return;
+    scheduleAcctId = acctId;
+    const rawCad = String(cov?.cadence || acct.close_cadence || "monthly").trim().toLowerCase();
+    scheduleCadence = (rawCad === "ad_hoc" || rawCad === "none") ? "on_demand" : rawCad;
+    if (!["monthly", "quarterly", "annual", "on_demand"].includes(scheduleCadence)) {
+      scheduleCadence = "monthly";
+    }
+    const curLag = Number(cov?.lag_months ?? acct.lag_months ?? 0) || 0;
+    if (scheduleLagInput) scheduleLagInput.value = String(scheduleCadence === "on_demand" ? 0 : curLag);
+    if (scheduleSubtitle) {
+      scheduleSubtitle.textContent = `${acct.display_name || acctId} (${acct.institution || acctId})`;
+    }
+    if (scheduleError) {
+      scheduleError.textContent = "";
+      scheduleError.classList.add("hidden");
+    }
+    syncScheduleControls();
+    scheduleBackdrop?.classList.remove("hidden");
+    pushModal("schedule-backdrop", closeScheduleModal);
+    refreshSchedulePreview();
+  };
+  hooks.openScheduleModal = openScheduleModal;
+
+  document.getElementById("schedule-close")?.addEventListener("click", closeScheduleModal);
+  document.getElementById("schedule-cancel")?.addEventListener("click", closeScheduleModal);
+  scheduleBackdrop?.addEventListener("click", (e) => {
+    if (e.target === scheduleBackdrop) closeScheduleModal();
+  });
+  document.querySelectorAll("[data-sched-cadence]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      scheduleCadence = btn.dataset.schedCadence || "monthly";
+      if (scheduleCadence === "on_demand" && scheduleLagInput) scheduleLagInput.value = "0";
+      syncScheduleControls();
+      refreshSchedulePreview();
+    });
+  });
+  document.querySelectorAll("[data-sched-lag]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (scheduleLagInput) scheduleLagInput.value = String(btn.dataset.schedLag || "0");
+      syncScheduleControls();
+      refreshSchedulePreview();
+    });
+  });
+  scheduleLagInput?.addEventListener("input", () => {
+    syncScheduleControls();
+    refreshSchedulePreview();
+  });
+  scheduleForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const targetAcctId = scheduleAcctId;
+    if (!targetAcctId) return;
+    if (scheduleError) {
+      scheduleError.textContent = "";
+      scheduleError.classList.add("hidden");
+    }
+    const lagVal = scheduleCadence === "on_demand"
+      ? 0
+      : Math.max(0, Math.min(36, Number.parseInt(String(scheduleLagInput?.value || "0"), 10) || 0));
+    const origText = scheduleSubmit ? scheduleSubmit.textContent : "Save Schedule";
+    if (scheduleSubmit) {
+      scheduleSubmit.disabled = true;
+      scheduleSubmit.textContent = "Saving…";
+    }
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(targetAcctId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ledger_id: state.ledgerId,
+          cadence: scheduleCadence,
+          lag_months: lagVal,
+        }),
+      });
+      const updatedCov = res?.coverage;
+      const updatedAcct = res?.account;
+      if (updatedAcct) {
+        const idx = state.accounts.findIndex((a) => a.account_id === targetAcctId);
+        if (idx >= 0) state.accounts[idx] = { ...state.accounts[idx], ...updatedAcct };
+      }
+      if (updatedCov) {
+        state.coverageMap.set(targetAcctId, updatedCov);
+        if (state.coverage && Array.isArray(state.coverage.rows)) {
+          const rIdx = state.coverage.rows.findIndex((r) => r.account_id === targetAcctId);
+          if (rIdx >= 0) state.coverage.rows[rIdx] = updatedCov;
+        }
+      }
+      renderRail();
+      if (state.tab === "coverage" && state.coverage && state.feeds) {
+        renderCoverage(state.coverage, state.feeds);
+      } else if (state.selectedAccountId === targetAcctId) {
+        await renderCurrentWorkspace();
+      }
+      if (scheduleAcctId === targetAcctId) closeScheduleModal();
+      showToast("Schedule updated");
+    } catch (err) {
+      const msg = err.message || `HTTP ${err.status}`;
+      if (scheduleAcctId === targetAcctId && scheduleError) {
+        scheduleError.textContent = msg;
+        scheduleError.classList.remove("hidden");
+      }
+      showToast(`Could not update schedule: ${msg}`);
+    } finally {
+      if (scheduleSubmit) {
+        scheduleSubmit.disabled = false;
+        scheduleSubmit.textContent = origText;
+      }
+    }
   });
 
   const moveBackdrop = document.getElementById("move-doc-backdrop");
   const closeMoveModal = () => {
     moveBackdrop?.classList.add("hidden");
     state.moveDocContext = null;
+    popModal("move-doc-backdrop");
   };
   document.getElementById("move-doc-close")?.addEventListener("click", closeMoveModal);
   document.getElementById("move-doc-cancel")?.addEventListener("click", closeMoveModal);
@@ -596,6 +922,7 @@ document.addEventListener("DOMContentLoaded", () => {
           ctx.lastValidAccount = newId;
           const isPromote = Boolean(createdAcct && createdAcct.owner_scope === "ledger" && ctx.doc.owner_scope === "private");
           document.getElementById("move-doc-share-note")?.classList.toggle("hidden", !isPromote);
+          syncMoveDocSubaccountPicker(newId, ctx.doc);
         },
       });
       return;
@@ -604,6 +931,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const targetAcct = getRealAccounts().find((a) => a.account_id === sel.value);
     const isPromote = Boolean(targetAcct && targetAcct.owner_scope === "ledger" && ctx.doc.owner_scope === "private");
     document.getElementById("move-doc-share-note")?.classList.toggle("hidden", !isPromote);
+    syncMoveDocSubaccountPicker(sel.value, ctx.doc);
   });
   document.getElementById("move-doc-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -649,6 +977,13 @@ document.addEventListener("DOMContentLoaded", () => {
     };
     if (periodStart !== (ctx.doc.period_start || "")) patchBody.period_start = periodStart || null;
     if (periodEnd !== (ctx.doc.period_end || "")) patchBody.period_end = periodEnd || null;
+    const subWrap = document.getElementById("move-doc-subacct-wrap");
+    const subSel = document.getElementById("move-doc-subacct-select");
+    if (subWrap && !subWrap.classList.contains("hidden") && subSel && subSel.value !== "__keep__") {
+      const changed = subSel.value !== ctx.initialSubaccountKey || targetAccountId !== ctx.doc.account_id;
+      const subPayload = ctx.subaccountPayloadByKey?.get(subSel.value);
+      if (changed && subPayload) Object.assign(patchBody, subPayload);
+    }
     const origText = submitBtn ? submitBtn.textContent : "Save Changes";
     if (submitBtn) {
       submitBtn.disabled = true;
@@ -673,7 +1008,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const applied = Number(ruleRes?.applied_count ?? 0);
         const mergedCnt = Number(ruleRes?.merged_count ?? 0);
         merged = mergedCnt > 0;
-        if (applied === 0 && mergedCnt === 0) {
+        const hasExplicitPlacement = "subaccount_ids" in patchBody || "placement_scope" in patchBody;
+        if ((applied === 0 && mergedCnt === 0) || (!merged && hasExplicitPlacement)) {
           const patchRes = await api(`/api/documents/${encodeURIComponent(ctx.doc.document_id)}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -715,6 +1051,7 @@ document.addEventListener("DOMContentLoaded", () => {
           openTriageWorkspace(true);
         } else {
           state.selectedAccountId = targetAccountId;
+          state.legFilter = "";
           state.activeDocId = null;
           pushAccountUrl();
           renderRail();
@@ -745,7 +1082,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  window.addEventListener("popstate", () => { routeFromLocation(); });
+  window.addEventListener("popstate", () => {
+    if (state.activeDocId) {
+      state.restoreListKey = `${window.location.pathname}${window.location.search}`;
+    }
+    routeFromLocation();
+  });
   boot().catch((err) => showToast(`Load failed: ${err.message}`));
 });
 
@@ -764,4 +1106,5 @@ Object.assign(hooks, {
   pollFetchJobs,
   startVncFetch,
   pushAccountUrl,
+  syncTabs,
 });

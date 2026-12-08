@@ -447,6 +447,15 @@ class AccountSpec(BaseModel):
         except ValueError as exc:
             raise ValueError(f"Invalid secondary_channel {v!r}") from exc
 
+    @field_validator("acquisition_cadence", "close_cadence")
+    @classmethod
+    def _validate_cadence(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        valid = {"daily", "monthly", "quarterly", "annual", "none", "event", "on_demand", "ad_hoc", "archive_only"}
+        if cleaned not in valid:
+            raise ValueError(f"Invalid cadence {v!r}; expected one of {sorted(valid)}")
+        return cleaned
+
     @field_validator("lag_months")
     @classmethod
     def _validate_lag_months(cls, v: int) -> int:
@@ -630,9 +639,11 @@ class AccountsCatalog:
                 "ledger_id": acct.ledger_id,
                 "owner_scope": res.match.owner_scope,
                 "accounting_role": res.match.accounting_role,
+                "explicit_accounting_role": "accounting_role" in res.match.rule.model_fields_set,
                 "artifact_family": res.match.artifact_family,
                 "provider": acct.provider or provider or acct.institution.lower(),
                 "channel": channel or acct.primary_channel,
+                "primary_channel": acct.primary_channel,
                 "consumers": list(self.effective_consumers(acct)),
             }
         quarantine_slug = (provider or channel or "unknown").strip().lower()

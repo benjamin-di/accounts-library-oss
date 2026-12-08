@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import re
@@ -20,22 +21,33 @@ PUBLIC_SRC_FILES = [
     ROOT / "src/accounts_library/__init__.py",
     ROOT / "src/accounts_library/cas.py",
     ROOT / "src/accounts_library/catalog.py",
+    ROOT / "src/accounts_library/channels.py",
     ROOT / "src/accounts_library/cli.py",
+    ROOT / "src/accounts_library/coverage_timeline.py",
+    ROOT / "src/accounts_library/decode_service.py",
     ROOT / "src/accounts_library/demo.py",
+    ROOT / "src/accounts_library/extraction.py",
     ROOT / "src/accounts_library/extractors.py",
     ROOT / "src/accounts_library/fetch_jobs.py",
     ROOT / "src/accounts_library/freshness.py",
+    ROOT / "src/accounts_library/image_variants.py",
     ROOT / "src/accounts_library/ingest.py",
     ROOT / "src/accounts_library/mcp_server.py",
     ROOT / "src/accounts_library/models.py",
+    ROOT / "src/accounts_library/observed_inventory.py",
     ROOT / "src/accounts_library/periods.py",
+    ROOT / "src/accounts_library/pins.py",
     ROOT / "src/accounts_library/policy.py",
+    ROOT / "src/accounts_library/requirements.py",
     ROOT / "src/accounts_library/search.py",
     ROOT / "src/accounts_library/sources_config.py",
     ROOT / "src/accounts_library/store.py",
+    ROOT / "src/accounts_library/subaccounts.py",
     ROOT / "src/accounts_library/sync_plan.py",
     ROOT / "src/accounts_library/web_api.py",
     ROOT / "src/accounts_library/worker.py",
+    ROOT / "src/accounts_library/decoders/__init__.py",
+    ROOT / "src/accounts_library/decoders/demo.py",
     ROOT / "src/accounts_library/sources/__init__.py",
     ROOT / "src/accounts_library/sources/base.py",
     ROOT / "src/accounts_library/sources/portfolio_flex.py",
@@ -63,6 +75,7 @@ PUBLIC_DOCS_AND_EXAMPLES = [
 ]
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_extraction_and_decoders.py",
     ROOT / "tests/test_slice1_oss_prep.py",
     ROOT / "tests/test_slice2_migrations_and_schema.py",
     ROOT / "tests/test_slice3_standalone_and_mcp.py",
@@ -99,10 +112,11 @@ _DENYLIST_TERMS = tuple(base64.b64decode(item).decode("ascii") for item in _DENY
 _USER_FACING_DENYLIST_TERMS = tuple(
     base64.b64decode(item).decode("ascii") for item in _USER_FACING_DENYLIST_B64
 )
+# Letters and digits bound a word, underscores do not: "<term>_code" identifiers are caught too.
 _WORD_DENYLIST_RE = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9])(?:"
     + "|".join(re.escape(base64.b64decode(item).decode("ascii")) for item in _WORD_DENYLIST_B64)
-    + r")\b",
+    + r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -136,6 +150,100 @@ def test_public_files_have_no_denylist_rfc1918_or_iban_literals() -> None:
 def test_version_matches_pyproject() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert accounts_library.__version__ == pyproject["project"]["version"]
+
+
+def _walk_required_imports(
+    node: ast.AST,
+    *,
+    pkg_parts: tuple[str, ...],
+    in_optional_try: bool = False,
+) -> list[str]:
+    """Collect `accounts_library.*` modules imported outside `try: ... except ImportError:`."""
+    mods: list[str] = []
+    if isinstance(node, ast.Try):
+        catches_import_error = any(
+            h.type is None
+            or (isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError"))
+            or (
+                isinstance(h.type, ast.Tuple)
+                and any(isinstance(e, ast.Name) and e.id in ("ImportError", "ModuleNotFoundError") for e in h.type.elts)
+            )
+            for h in node.handlers
+        )
+        for stmt in node.body:
+            mods.extend(
+                _walk_required_imports(stmt, pkg_parts=pkg_parts, in_optional_try=in_optional_try or catches_import_error)
+            )
+        for handler in node.handlers:
+            for stmt in handler.body:
+                mods.extend(_walk_required_imports(stmt, pkg_parts=pkg_parts, in_optional_try=in_optional_try))
+        for stmt in node.orelse:
+            mods.extend(_walk_required_imports(stmt, pkg_parts=pkg_parts, in_optional_try=in_optional_try))
+        for stmt in node.finalbody:
+            mods.extend(_walk_required_imports(stmt, pkg_parts=pkg_parts, in_optional_try=in_optional_try))
+        return mods
+    if not in_optional_try:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("accounts_library."):
+                    mods.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_mod: str | None = None
+            if node.level > 0:
+                up = len(pkg_parts) - (node.level - 1)
+                if up > 0:
+                    prefix = ".".join(pkg_parts[:up])
+                    base_mod = f"{prefix}.{node.module}" if node.module else prefix
+            elif node.module and (node.module == "accounts_library" or node.module.startswith("accounts_library.")):
+                base_mod = node.module
+            if base_mod:
+                if base_mod != "accounts_library":
+                    mods.append(base_mod)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub = f"{base_mod}.{alias.name}"
+                    sub_parts = sub.split(".")
+                    if (ROOT / "src" / Path(*sub_parts).with_suffix(".py")).is_file() or (
+                        ROOT / "src" / Path(*sub_parts) / "__init__.py"
+                    ).is_file():
+                        mods.append(sub)
+    for child in ast.iter_child_nodes(node):
+        mods.extend(_walk_required_imports(child, pkg_parts=pkg_parts, in_optional_try=in_optional_try))
+    return mods
+
+
+def test_public_src_import_closure_and_gitattributes_sync() -> None:
+    """Every unconditional `accounts_library.*` import from public modules must be exported."""
+    public_rels = {p.relative_to(ROOT).as_posix() for p in PUBLIC_SRC_FILES}
+
+    gitattributes_path = ROOT / ".gitattributes"
+    if gitattributes_path.is_file():
+        ga_rels = {
+            line.strip().split()[0]
+            for line in gitattributes_path.read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith("src/accounts_library/")
+            and line.strip().endswith(" -export-ignore")
+            and line.strip().split()[0].endswith(".py")
+        }
+        assert ga_rels == public_rels, (
+            f".gitattributes and PUBLIC_SRC_FILES drifted: "
+            f"only_in_gitattributes={sorted(ga_rels - public_rels)}, "
+            f"only_in_test={sorted(public_rels - ga_rels)}"
+        )
+
+    missing: list[tuple[str, str]] = []
+    for path in PUBLIC_SRC_FILES:
+        rel = path.relative_to(ROOT).as_posix()
+        pkg_parts = path.relative_to(ROOT / "src").parts[:-1]
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for mod in _walk_required_imports(tree, pkg_parts=pkg_parts):
+            parts = mod.split(".")
+            cand_file = "src/" + "/".join(parts) + ".py"
+            cand_pkg = "src/" + "/".join(parts) + "/__init__.py"
+            if cand_file not in public_rels and cand_pkg not in public_rels:
+                missing.append((rel, mod))
+    assert not missing, f"Public modules import non-exported accounts_library modules: {missing}"
 
 
 def test_demo_cli_seeds_searchable_multidomain_library(
