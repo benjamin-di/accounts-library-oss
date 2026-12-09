@@ -9,7 +9,7 @@ Primary-source document library for personal and household accounts: an immutabl
   - `accounts-index.yaml` declares ledgers, accounts, coverage cadences, and routing rules (see [examples/accounts-index.example.yaml](examples/accounts-index.example.yaml)).
   - `sources.yaml` (read-only, isolated from WebUI catalog writes) configures automated pull sources such as IBKR Flex archives, Synci API/directory captures, and generic folder drops (see [examples/sources.example.yaml](examples/sources.example.yaml)).
 - **Zero-build strict-CSP WebUI:** Plain HTML/CSS/ESM served directly by Starlette with strict Content-Security-Policy (no inline scripts, no build toolchain) for browsing accounts, coverage matrices, full-text search, document previews, and manual uploads.
-- **Scoped read-only MCP server:** Exposes `library_status`, `library_list_accounts`, `library_list_documents`, `library_search`, `library_get_document`, and `library_coverage` over stdio (`accounts-library mcp --stdio`) or stateless HTTP (`/mcp`).
+- **Scoped read-only MCP server:** Exposes `library_status`, `library_list_accounts`, `library_list_documents`, `library_search`, `library_get_document`, and `library_coverage` over stdio (`accounts-library mcp --stdio`) or stateless HTTP (`/mcp`). Search matches every word literally and finds amounts in any written format (`12500.5` finds `12,500.50`, `12'500.50`, `12.500,50`); `covers=YYYY-MM` filters by period overlap; `library_get_document` pages with `offset`/`next_offset` or reads one `locator`; documents whose extraction hit a size cap report `extraction_truncated`.
 
 ## 60-Second Quickstart
 

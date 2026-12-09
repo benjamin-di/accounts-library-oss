@@ -36,6 +36,8 @@ MAX_ZIP_DEPTH = 2
 MAX_SHEETS = 20
 MAX_COLS = 200
 MAX_ROWS = 5000
+# Appended where a size cap cut extraction short; readers (MCP) flag such documents.
+TRUNCATION_MARKER = "[accounts-library: extraction limit reached; later content is not indexed]"
 PREVIEW_DEFAULT_ROWS = 250
 PREVIEW_MAX_ROWS = 500
 PREVIEW_MAX_JSON_BYTES = 262_144
@@ -131,6 +133,19 @@ def classify_whx1_error(message: str) -> PermanentExtractionError | None:
     return None
 
 
+def _mark_truncated(text: str) -> str:
+    return f"{text}\n\n{TRUNCATION_MARKER}" if text else TRUNCATION_MARKER
+
+
+def _cap_text(text: str, limit: int = MAX_EXTRACTED_CHARS) -> str:
+    return _mark_truncated(text[:limit]) if len(text) > limit else text
+
+
+def strip_truncation_marker(text: str) -> str:
+    """Section text without the marker, for the search index (its words must not match queries)."""
+    return text.replace(TRUNCATION_MARKER, "") if TRUNCATION_MARKER in text else text
+
+
 def extract_pdf_text_fallback(
     data: bytes,
     filename: str,
@@ -153,8 +168,10 @@ def extract_pdf_text_fallback(
                 return []
         parts: list[ExtractedPart] = []
         remaining = budget
+        cut = False
         for idx, page in enumerate(reader.pages):
-            if idx >= page_cap or remaining <= 0:
+            if idx >= page_cap:
+                cut = True
                 break
             try:
                 raw_text = page.extract_text() or ""
@@ -163,8 +180,13 @@ def extract_pdf_text_fallback(
             cleaned = raw_text.strip()
             if not cleaned:
                 continue
+            if remaining <= 0:
+                cut = True
+                break
             chunk = cleaned[:remaining]
             remaining -= len(chunk)
+            if len(chunk) < len(cleaned):
+                cut = True
             parts.append(
                 ExtractedPart(
                     locator=f"page-{idx + 1}",
@@ -172,6 +194,13 @@ def extract_pdf_text_fallback(
                     markdown=chunk,
                     ocr_used=False,
                 )
+            )
+            if cut:
+                break
+        if cut and parts:
+            last = parts[-1]
+            parts[-1] = ExtractedPart(
+                locator=last.locator, title=last.title, markdown=_mark_truncated(last.markdown), ocr_used=last.ocr_used
             )
         return parts
     except Exception:
@@ -182,7 +211,13 @@ def _clean_gfm_cell(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip().replace("|", "\\|")
 
 
-def format_gfm_table(headers: list[str], rows: list[list[str]], *, max_chars: int = MAX_EXTRACTED_CHARS) -> str:
+def format_gfm_table(
+    headers: list[str],
+    rows: list[list[str]],
+    *,
+    max_chars: int = MAX_EXTRACTED_CHARS,
+    truncated: bool = False,
+) -> str:
     """Format tabular data as a GitHub-Flavored Markdown table."""
     if not headers and not rows:
         return ""
@@ -199,18 +234,20 @@ def format_gfm_table(headers: list[str], rows: list[list[str]], *, max_chars: in
         padded = [_clean_gfm_cell(row[i]) if i < len(row) else "" for i in range(width)]
         line = "| " + " | ".join(padded) + " |"
         if total_len + len(line) + 1 > max_chars:
+            truncated = True
             break
         lines.append(line)
         total_len += len(line) + 1
-    return "\n".join(lines)[:max_chars]
+    table = "\n".join(lines)[:max_chars]
+    return _mark_truncated(table) if truncated else table
 
 
-def _rows_to_gfm_table(rows: list[list[str]]) -> str:
+def _rows_to_gfm_table(rows: list[list[str]], *, truncated: bool = False) -> str:
     if not rows:
-        return ""
+        return TRUNCATION_MARKER if truncated else ""
     if len(rows) == 1:
-        return format_gfm_table(rows[0], [])
-    return format_gfm_table(rows[0], rows[1:])
+        return format_gfm_table(rows[0], [], truncated=truncated)
+    return format_gfm_table(rows[0], rows[1:], truncated=truncated)
 
 
 def guess_mime(filename: str, data: bytes) -> str:
@@ -254,13 +291,15 @@ def _extract_csv(data: bytes, filename: str) -> list[ExtractedPart]:
     delimiter = ";" if sample.count(";") > sample.count(",") else ","
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
     rows: list[list[str]] = []
+    capped = False
     for idx, row in enumerate(reader):
         if idx >= MAX_ROWS:
+            capped = True
             break
         cleaned = [cell.strip() for cell in row[:MAX_COLS]]
         if any(cleaned):
             rows.append(cleaned)
-    body = _rows_to_gfm_table(rows)
+    body = _rows_to_gfm_table(rows, truncated=capped)
     return [ExtractedPart(locator="table", title=filename, markdown=body)]
 
 
@@ -448,7 +487,7 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
     try:
         parsed = json.loads(text)
     except ValueError:
-        return [ExtractedPart(locator="body", title=filename, markdown=text[:MAX_EXTRACTED_CHARS])]
+        return [ExtractedPart(locator="body", title=filename, markdown=_cap_text(text))]
 
     if isinstance(parsed, dict) and parsed.get("schema") == "synci-capture/1":
         parts: list[ExtractedPart] = []
@@ -494,7 +533,9 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
                 ExtractedPart(
                     locator="transactions",
                     title="Transactions",
-                    markdown=format_gfm_table(["Date", "Amount", "Currency", "Description"], tx_rows),
+                    markdown=format_gfm_table(
+                        ["Date", "Amount", "Currency", "Description"], tx_rows, truncated=len(txns) > MAX_ROWS
+                    ),
                 )
             )
         pending = parsed.get("pending") or []
@@ -512,13 +553,15 @@ def _extract_json(data: bytes, filename: str) -> list[ExtractedPart]:
                 ExtractedPart(
                     locator="pending",
                     title="Pending Transactions",
-                    markdown=format_gfm_table(["Date", "Amount", "Currency", "Description"], pend_rows),
+                    markdown=format_gfm_table(
+                        ["Date", "Amount", "Currency", "Description"], pend_rows, truncated=len(pending) > MAX_ROWS
+                    ),
                 )
             )
         if parts:
             return parts
 
-    pretty = json.dumps(parsed, indent=2, ensure_ascii=False)[:MAX_EXTRACTED_CHARS]
+    pretty = _cap_text(json.dumps(parsed, indent=2, ensure_ascii=False))
     return [ExtractedPart(locator="json", title=filename, markdown=pretty)]
 
 
@@ -559,7 +602,7 @@ def _flatten_element_record(el: lxml_etree._Element, prefix: str = "") -> dict[s
     return record
 
 
-def _records_to_gfm(records: list[dict[str, str]]) -> str:
+def _records_to_gfm(records: list[dict[str, str]], *, truncated: bool = False) -> str:
     if not records:
         return ""
     columns: list[str] = []
@@ -570,7 +613,7 @@ def _records_to_gfm(records: list[dict[str, str]]) -> str:
                 seen.add(col)
                 columns.append(col)
     rows = [[rec.get(col, "") for col in columns] for rec in records[:MAX_ROWS]]
-    return format_gfm_table(columns, rows)
+    return format_gfm_table(columns, rows, truncated=truncated or len(records) > MAX_ROWS)
 
 
 _FLEX_SECTION_LABELS: dict[str, str] = {
@@ -690,7 +733,7 @@ def _extract_ibkr_flex_xml(root: lxml_etree._Element, filename: str) -> list[Ext
                 ExtractedPart(
                     locator=f"{prefix}{slug}",
                     title=humanize_flex_section_name(sec_name),
-                    markdown=_records_to_gfm(records),
+                    markdown=_records_to_gfm(records, truncated=len(items) > MAX_ROWS),
                 )
             )
     return parts
@@ -742,7 +785,7 @@ def _extract_tabular_xml(root: lxml_etree._Element, filename: str) -> list[Extra
                         ExtractedPart(
                             locator=locator,
                             title=f"{_local_tag(container)} / {tag}",
-                            markdown=_records_to_gfm(records),
+                            markdown=_records_to_gfm(records, truncated=len(structured) > MAX_ROWS),
                         )
                     )
 
@@ -762,7 +805,7 @@ def _extract_tabular_xml(root: lxml_etree._Element, filename: str) -> list[Extra
         ]
 
     text = re.sub(r"\s+", " ", " ".join(root.itertext())).strip()
-    return [ExtractedPart(locator="xml", title=filename, markdown=text[:MAX_EXTRACTED_CHARS])]
+    return [ExtractedPart(locator="xml", title=filename, markdown=_cap_text(text))]
 
 
 def _extract_xml(data: bytes, filename: str) -> list[ExtractedPart]:
@@ -794,22 +837,28 @@ def _extract_xml(data: bytes, filename: str) -> list[ExtractedPart]:
 
 
 def _extract_html_table_rows(data: bytes) -> tuple[list[list[str]], str]:
+    rows, fallback_text, _ = _extract_html_table_rows_capped(data)
+    return rows, fallback_text
+
+
+def _extract_html_table_rows_capped(data: bytes) -> tuple[list[list[str]], str, bool]:
     parser = lxml_html.HTMLParser(no_network=True)
     doc = lxml_html.fromstring(data, parser=parser)
     rows: list[list[str]] = []
-    for tr in doc.xpath("//tr[not(.//table)]")[:MAX_ROWS]:
+    all_rows = doc.xpath("//tr[not(.//table)]")
+    for tr in all_rows[:MAX_ROWS]:
         cells = [re.sub(r"\s+", " ", td.text_content()).strip() for td in tr.xpath("./th|./td")[:MAX_COLS]]
         if any(cells):
             rows.append(cells)
-    fallback_text = re.sub(r"\s+", " ", doc.text_content()).strip()[:MAX_EXTRACTED_CHARS] if not rows else ""
-    return rows, fallback_text
+    fallback_text = _cap_text(re.sub(r"\s+", " ", doc.text_content()).strip()) if not rows else ""
+    return rows, fallback_text, len(all_rows) > MAX_ROWS
 
 
 def _extract_html_table(data: bytes, filename: str) -> list[ExtractedPart]:
     if Path(filename).suffix.lower() == ".xml" or data.lstrip().startswith(b"<?xml"):
         return _extract_xml(data, filename)
-    rows, fallback_text = _extract_html_table_rows(data)
-    body = _rows_to_gfm_table(rows) if rows else fallback_text
+    rows, fallback_text, capped = _extract_html_table_rows_capped(data)
+    body = _rows_to_gfm_table(rows, truncated=capped) if rows else fallback_text
     return [ExtractedPart(locator="table", title=filename, markdown=body)]
 
 
@@ -859,11 +908,12 @@ def _extract_xls(data: bytes, filename: str) -> list[ExtractedPart]:
             vals = [_format_xlrd_cell(sheet, book, r, c) for c in range(ncols)]
             if any(vals):
                 rows.append(vals)
+        capped = sheet.nrows > MAX_ROWS or (idx == MAX_SHEETS - 1 and book.nsheets > MAX_SHEETS)
         parts.append(
             ExtractedPart(
                 locator=f"sheet-{idx + 1}",
                 title=sheet.name or f"Sheet {idx + 1}",
-                markdown=_rows_to_gfm_table(rows),
+                markdown=_rows_to_gfm_table(rows, truncated=capped),
             )
         )
     return parts or [ExtractedPart(locator="sheet-1", title=filename, markdown="")]
@@ -901,8 +951,10 @@ def _extract_xlsx(data: bytes, filename: str, *, _budget: list[int] | None = Non
         for idx, name in enumerate(wb.sheetnames[:MAX_SHEETS]):
             ws = wb[name]
             rows: list[list[str]] = []
+            capped = idx == MAX_SHEETS - 1 and len(wb.sheetnames) > MAX_SHEETS
             for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
                 if r_idx >= MAX_ROWS:
+                    capped = True
                     break
                 vals = [_format_openpyxl_cell(v) for v in row[:MAX_COLS]]
                 if any(vals):
@@ -911,7 +963,7 @@ def _extract_xlsx(data: bytes, filename: str, *, _budget: list[int] | None = Non
                 ExtractedPart(
                     locator=f"sheet-{idx + 1}",
                     title=name,
-                    markdown=_rows_to_gfm_table(rows),
+                    markdown=_rows_to_gfm_table(rows, truncated=capped),
                 )
             )
     finally:
@@ -1054,7 +1106,7 @@ def extract_structured(
                         )
         return parts or [ExtractedPart(locator="zip", title=filename, markdown="")]
     if suffix in (".txt", ".md", ".yaml", ".yml"):
-        return [ExtractedPart(locator="body", title=filename, markdown=_decode_text(data)[:MAX_EXTRACTED_CHARS])]
+        return [ExtractedPart(locator="body", title=filename, markdown=_cap_text(_decode_text(data)))]
     return []
 
 
@@ -1177,7 +1229,7 @@ async def extract_via_whx1(
                     ExtractedPart(
                         locator=f"page-{idx + 1}" if len(texts) > 1 else "document",
                         title=filename,
-                        markdown=txt[:MAX_EXTRACTED_CHARS],
+                        markdown=_cap_text(txt),
                         ocr_used=ocr_used,
                     )
                 )

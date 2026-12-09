@@ -573,6 +573,16 @@ def _compute_requirement_rows(account: dict[str, Any], row: dict[str, Any], toda
     return out
 
 
+def row_needs_attention(row: dict[str, Any]) -> bool:
+    """True when a coverage row is due/missing or its active feed is unhealthy."""
+    feed = row.get("feed_health")
+    return row.get("coverage_status") in ("due", "missing") or (
+        row.get("status") == "active"
+        and isinstance(feed, dict)
+        and feed.get("status") in ("stale", "error", "quiet")
+    )
+
+
 def build_coverage_matrix(
     accounts: list[dict[str, Any]],
     *,
@@ -582,18 +592,7 @@ def build_coverage_matrix(
     today = as_of or date.today()
     real_accounts = [a for a in accounts if not str(a.get("account_id") or "").startswith("unmapped:")]
     rows = [compute_account_freshness(a, as_of=today) for a in real_accounts]
-    needs_attention = sum(
-        1
-        for r in rows
-        if (
-            r["coverage_status"] in ("due", "missing")
-            or (
-                r["status"] == "active"
-                and isinstance(r.get("feed_health"), dict)
-                and r["feed_health"].get("status") in ("stale", "error", "quiet")
-            )
-        )
-    )
+    needs_attention = sum(1 for r in rows if row_needs_attention(r))
     summary = {
         "total": len(rows),
         "active": sum(1 for r in rows if r["status"] == "active"),

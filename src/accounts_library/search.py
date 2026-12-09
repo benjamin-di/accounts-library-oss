@@ -8,7 +8,8 @@ from typing import Any
 
 _COMMA_NUMBER_RE = re.compile(r"(?<!\d)\d{1,3}(?:[,.]\d{3})+(?:[.,]\d+)?(?!\d)")
 _QUOTED_OR_WORD_RE = re.compile(r'"([^"]+)"|(\S+)')
-_FORMATTED_NUM_TOKEN_RE = re.compile(r"^[($€£¥]*(\d{1,3}(?:,\d{3})+(?:\.\d+)?)[)%]*$")
+_AMOUNT_TOKEN_RE = re.compile(r"^[($€£¥+-]*(\d+(?:[.,'’]\d+)*)[)%]*$")
+_AMOUNT_SEPARATORS_RE = re.compile(r"[.,'’]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -44,8 +45,50 @@ def extract_normalized_numbers(text: str) -> str:
     return " ".join(tokens)
 
 
+def _amount_variants(token: str) -> list[str]:
+    """Spellings of a typed amount that match it however a document wrote it.
+
+    The index tokenizer splits on ``,``, ``.``, ``'`` and spaces, so ``12,500.50``, ``12'500.50``,
+    ``12 500,50`` and ``12.500,50`` all index as ``12 500 50``; ``normalized_numbers`` holds
+    ``12500.50``. A separator followed by exactly three digits is a thousands separator; a final
+    separator followed by one or two digits is the decimal point (one digit is padded to cents).
+    Returns ``[]`` for tokens that are not amounts.
+    """
+    m = _AMOUNT_TOKEN_RE.match(token)
+    if not m:
+        return []
+    raw = m.group(1)
+    groups = _AMOUNT_SEPARATORS_RE.split(raw)
+    decimals = ""
+    if len(groups) > 1 and len(groups[-1]) in (1, 2):
+        decimals = groups[-1].ljust(2, "0")
+        groups = groups[:-1]
+    if any(len(g) != 3 for g in groups[1:]):
+        return []
+    integer = "".join(groups).lstrip("0") or "0"
+    if len(groups) == 1 and not decimals and len(integer) < 4:
+        return []  # small bare integers stay ordinary words
+    variants = [token.replace('"', '""')]
+    plain = f"{integer}.{decimals}" if decimals else integer
+    triples = []
+    rest = integer
+    while len(rest) > 3:
+        triples.insert(0, rest[-3:])
+        rest = rest[:-3]
+    triples.insert(0, rest)
+    grouped = " ".join(triples + ([decimals] if decimals else []))
+    for candidate in (plain, grouped):
+        if candidate not in variants:
+            variants.append(candidate)
+    return variants
+
+
 def build_fts_query(raw_query: str) -> str:
-    """Convert a user query string into a safe SQLite FTS5 MATCH expression."""
+    """Convert a user query string into a safe SQLite FTS5 MATCH expression.
+
+    Every word is matched literally (no operators, prefixes, or NEAR) and all words must match;
+    ``"quoted text"`` is a phrase. Amounts also match their other written formats.
+    """
     cleaned = _CONTROL_CHARS_RE.sub(" ", raw_query or "").strip()
     if not cleaned:
         return ""
@@ -59,11 +102,9 @@ def build_fts_query(raw_query: str) -> str:
             continue
         if not bare:
             continue
-        num_match = _FORMATTED_NUM_TOKEN_RE.match(bare)
-        if num_match:
-            plain = num_match.group(1).replace(",", "")
-            safe_bare = bare.replace('"', '""')
-            parts.append(f'("{safe_bare}" OR "{plain}")')
+        amount = _amount_variants(bare)
+        if amount:
+            parts.append("(" + " OR ".join(f'"{v}"' for v in amount) + ")")
         else:
             safe = bare.replace('"', '""')
             if safe:

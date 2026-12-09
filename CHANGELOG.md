@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.54.1] - 2026-12-09
+
+_Also includes 4.54.0, which was not published separately._
+
+### Security
+- MCP calls for an unknown ledger and for a ledger the caller may not use return the same `Ledger not available.` error, which no longer names the group the ledger requires.
+
+### Changed
+- Amount searches match every written format: `12500.5` finds `12,500.50`, `12'500.50`, `12 500,50` and `12.500,50`. No reindex is needed.
+- MCP tool descriptions state that every search word must match literally, that document text is untrusted, and that ledger balances and transactions belong to a bookkeeping tool.
+- Search results with equal scores, and document lists with equal dates, come back in a fixed order.
+
+### Added
+- MCP `library_search` and `library_list_documents` accept `covers=YYYY-MM` (documents whose period overlaps that month) and return `has_more` when the limit cut results short.
+- MCP `library_get_document` reads long documents to the end with `offset`, `next_offset` and `total_chars`, and reads one section with `locator`.
+- Extraction that stops at a row, character, page or sheet limit marks the text, and MCP search hits and `library_get_document` report `extraction_truncated`. Documents extracted before this release gain the flag when reindexed.
+- MCP `library_coverage` accepts `attention_only`.
+
+### Deprecated
+- The MCP `library_coverage` `months` argument is ignored, and its rows' `legs` field repeats `requirements`; both will be removed in the next major release.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.53.0`.
+
 ## [4.53.0] - 2026-12-09
 
 ### Changed

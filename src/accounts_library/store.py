@@ -35,6 +35,7 @@ from accounts_library.channels import (
     STATEMENT_RUNNER_CHANNELS,
 )
 from accounts_library.extractors import (
+    TRUNCATION_MARKER,
     ExtractedPart,
     ExtractionError,
     compute_structural_equivalence_hash,
@@ -42,6 +43,7 @@ from accounts_library.extractors import (
     extract_structured,
     guess_mime,
     needs_whx1,
+    strip_truncation_marker,
     synci_zero_balance_currencies,
     unpack_zip_members,
 )
@@ -3351,13 +3353,14 @@ class LibraryStore:
                                             (sec_title, sr["_rowid"]),
                                         )
                                     full_title = f"{new_title} {sec_title} {new_fn}".strip()
-                                    nums = extract_normalized_numbers(f"{full_title}\n{sr['markdown']}")
+                                    body = strip_truncation_marker(sr["markdown"])
+                                    nums = extract_normalized_numbers(f"{full_title}\n{body}")
                                     conn.execute(
                                         """
                                         INSERT INTO fts_chunks(title, body, normalized_numbers, document_id, account_id, locator)
                                         VALUES (?, ?, ?, ?, ?, ?)
                                         """,
-                                        (full_title, sr["markdown"], nums, existing_doc_id, existing["account_id"], sr["locator"]),
+                                        (full_title, body, nums, existing_doc_id, existing["account_id"], sr["locator"]),
                                     )
                             else:
                                 self._write_metadata_fts_conn(conn, existing_doc_id, existing["account_id"], str(new_title), str(new_fn))
@@ -5064,13 +5067,14 @@ class LibraryStore:
                 (doc_id, part.locator, part.title, idx, part.markdown, int(part.ocr_used)),
             )
             full_title = f"{doc_title} {part.title} {filename}".strip()
-            nums = extract_normalized_numbers(f"{full_title}\n{part.markdown}")
+            body = strip_truncation_marker(part.markdown)
+            nums = extract_normalized_numbers(f"{full_title}\n{body}")
             conn.execute(
                 """
                 INSERT INTO fts_chunks(title, body, normalized_numbers, document_id, account_id, locator)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (full_title, part.markdown, nums, doc_id, account_id, part.locator),
+                (full_title, body, nums, doc_id, account_id, part.locator),
             )
 
     def store_extracted_sections(
@@ -5677,13 +5681,14 @@ class LibraryStore:
                                 (sec_title, sr["_rowid"]),
                             )
                         full_title = f"{new_title} {sec_title} {new_fn}".strip()
-                        nums = extract_normalized_numbers(f"{full_title}\n{sr['markdown']}")
+                        body = strip_truncation_marker(sr["markdown"])
+                        nums = extract_normalized_numbers(f"{full_title}\n{body}")
                         conn.execute(
                             """
                             INSERT INTO fts_chunks(title, body, normalized_numbers, document_id, account_id, locator)
                             VALUES (?, ?, ?, ?, ?, ?)
                             """,
-                            (full_title, sr["markdown"], nums, document_id, row["account_id"], sr["locator"]),
+                            (full_title, body, nums, document_id, row["account_id"], sr["locator"]),
                         )
                 else:
                     self._write_metadata_fts_conn(conn, document_id, row["account_id"], new_title, new_fn)
@@ -8559,7 +8564,7 @@ class LibraryStore:
         order_sql = (
             "d.captured_at DESC, d.document_id DESC"
             if sort == "arrived"
-            else "(d.period_end IS NULL OR d.period_end = '') ASC, d.period_end DESC, d.captured_at DESC"
+            else "(d.period_end IS NULL OR d.period_end = '') ASC, d.period_end DESC, d.captured_at DESC, d.document_id DESC"
         )
         with self._read_conn() as conn:
             rows = conn.execute(
@@ -8624,6 +8629,34 @@ class LibraryStore:
                 )
                 for r in rows
             ]
+
+    def truncated_extraction_ids(
+        self,
+        person: str,
+        document_ids: Iterable[str],
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+    ) -> set[str]:
+        """Those of ``document_ids`` visible to ``person`` whose extraction hit a size cap."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        ids = sorted({d for d in document_ids if d})
+        found: set[str] = set()
+        with self._read_conn() as conn:
+            for i in range(0, len(ids), _SQLITE_IN_CHUNK):
+                chunk = ids[i : i + _SQLITE_IN_CHUNK]
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT s.document_id FROM sections s
+                    JOIN document_bindings b ON b.document_id = s.document_id AND b.is_active = 1
+                    WHERE s.document_id IN ({', '.join('?' for _ in chunk)})
+                      AND b.ledger_id = ? AND {self._binding_scope_sql("b")}
+                      AND instr(s.markdown, ?) > 0
+                    """,
+                    [*chunk, lid, who, TRUNCATION_MARKER],
+                ).fetchall()
+                found.update(r["document_id"] for r in rows)
+        return found
 
     def get_document_raw(
         self,
@@ -8696,6 +8729,7 @@ class LibraryStore:
         provider: str | None = None,
         artifact_family: str | None = None,
         exclude_synci: bool = False,
+        covers: str | None = None,
         limit: int = 30,
         highlight_start: str = "[",
         highlight_end: str = "]",
@@ -8720,6 +8754,11 @@ class LibraryStore:
         if artifact_family:
             clauses.append("d.artifact_family = ?")
             params.append(artifact_family)
+        if covers is not None:
+            if not is_month_key(covers):
+                return []
+            clauses.append(_COVERS_MONTH_SQL)
+            params.extend([covers, covers, covers])
         if exclude_synci:
             clauses.append("d.artifact_family != 'synci_capture'")
         else:
@@ -8742,7 +8781,8 @@ class LibraryStore:
                 )"""
             )
             params.append(who)
-        safe_limit = max(1, min(int(limit), 100))
+        # 101 lets a 100-hit caller detect that more matches exist.
+        safe_limit = max(1, min(int(limit), 101))
         params.append(safe_limit)
         with self._read_conn() as conn:
             rows = conn.execute(
@@ -8768,7 +8808,7 @@ class LibraryStore:
                        title, filename, period_label, locator, snippet, rank
                 FROM ranked
                 WHERE doc_rn = 1
-                ORDER BY rank
+                ORDER BY rank, document_id
                 LIMIT ?
                 """,
                 params,
