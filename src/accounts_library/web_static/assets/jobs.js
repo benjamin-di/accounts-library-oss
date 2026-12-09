@@ -1215,7 +1215,9 @@ export function renderActionControlHtml(row, { compact = false, extraMenuItemsHt
     const curRunner = effectiveFetchRunner(providerSlug);
     const isAndroid = curRunner === "android";
     let primaryText;
-    if (planKind === "backfill") {
+    if (row.coverage_status === "on_demand" && planKind === "backfill") {
+      primaryText = compact ? "Check" : "Check all documents";
+    } else if (planKind === "backfill") {
       primaryText = compact ? "Backfill" : (isAndroid ? "Backfill via phone" : "Backfill");
     } else if (planKind === "resume_backfill") {
       primaryText = compact ? "Resume" : (isAndroid ? "Resume via phone" : "Resume backfill");

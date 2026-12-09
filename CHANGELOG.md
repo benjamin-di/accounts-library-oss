@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.53.0] - 2026-12-09
+
+### Changed
+- Portal fetches run in the ledger of their provider rather than always the default ledger: starting, seeing or cancelling a run needs that ledger's group, and its files route and quarantine inside it. A provider whose accounts span ledgers is refused (`provider_spans_ledgers`), and Laptop and Android runners are refused and no longer offered outside the default ledger (`runner_ledger_unsupported`).
+- On-demand listing accounts check their whole history on every run and label the action "Check all documents"; files already held are skipped by name, and a sibling account's sync state no longer narrows the check.
+
+### Added
+- `correspondence` is an immutable artifact family, so held letters are skipped by name on later checks.
+
+### Fixed
+- A fetch for an account outside the default ledger now requests that account's routing artifacts and no longer quarantines its files in the default ledger.
+- A running fetch whose provider the catalog moves to another ledger, or splits across ledgers, is refused instead of committed to a stale ledger, including pending-window recovery after a restart.
+
+### Upgrade
+- Action required: none. Providers whose catalog accounts span ledgers must be moved into one ledger before they can be fetched.
+- Rollback: compatible with `v4.52.0`.
+
 ## [4.52.0] - 2026-12-09
 
 _Also includes 4.51.0, which was not published separately._

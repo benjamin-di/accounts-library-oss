@@ -110,9 +110,14 @@ try:
         _sanitize_laptop_error,
         build_bridge_routes,
         build_fetch_relay,
+        resolve_fetch_ledger,
     )
 except ImportError:
     DEFAULT_FETCH_PROVIDERS: frozenset[str] = frozenset()
+
+    def resolve_fetch_ledger(catalog: Any, provider: str) -> str | None:  # type: ignore[misc]
+        return DEFAULT_LEDGER_ID
+
     TERMINAL_JOB_STATES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "timed_out"})
     BridgeJobPoller = Any  # type: ignore[assignment,misc]
     _CapabilitiesCache = Any  # type: ignore[assignment,misc]
@@ -612,6 +617,9 @@ def build_web_routes(
     async def _authorize_default_ledger(person: str, groups: tuple[str, ...] | None) -> Response | None:
         return _authorize_local_ledger(person, DEFAULT_LEDGER_ID, groups)
 
+    async def _authorize_ledger(person: str, ledger_id: str, groups: tuple[str, ...] | None) -> Response | None:
+        return _authorize_local_ledger(person, ledger_id, groups)
+
     async def _health(_request: Request) -> Response:
         ident = _build_identity()
         return _json({
@@ -768,8 +776,13 @@ def build_web_routes(
                 **_runner_drift_fields(android_bridge, android_status),
             }
 
+        live_catalog_for_runners = await anyio.to_thread.run_sync(_resolve_live_catalog)
+
         def _available_runners_for(pid: str, target_kind: str) -> list[str]:
             eligible: list[str] = []
+            pid_ledger = resolve_fetch_ledger(live_catalog_for_runners, pid)
+            if pid_ledger is None:
+                return eligible
             if (
                 target_kind in runners["vnc"]["target_kinds"]
                 and fetch_relay is not None
@@ -778,6 +791,9 @@ def build_web_routes(
             ):
                 eligible.append("vnc")
             for rid in ("laptop", "android"):
+                if pid_ledger != DEFAULT_LEDGER_ID:
+                    # Bridge deliveries cannot carry a non-default ledger (see /api/fetch/start).
+                    break
                 rinfo = runners.get(rid)
                 bridge = _bridge_for_runner(rid)
                 if (
@@ -3405,6 +3421,7 @@ def build_web_routes(
         relay_state_lock=relay_state_lock,
         require_actor=_require_actor,
         authorize_default_ledger=_authorize_default_ledger,
+        authorize_ledger=_authorize_ledger,
         origin_matches=_origin_matches,
         read_json_dict=_read_json_dict,
         resolve_live_catalog=_resolve_live_catalog,

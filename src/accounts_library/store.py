@@ -217,6 +217,7 @@ def document_kind_key(filename: str) -> str:
 
 IMMUTABLE_KEY_ARTIFACT_FAMILIES: frozenset[str] = frozenset({
     "estatement",
+    "correspondence",
     "credit_card_statement",
     "holdings",
     "tax",

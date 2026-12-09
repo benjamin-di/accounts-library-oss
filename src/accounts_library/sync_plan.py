@@ -69,6 +69,9 @@ from accounts_library.policy import get_capture_policies
 
 SyncPlanKind = Literal["backfill", "resume_backfill", "incremental"]
 
+# Acquisition cadences of accounts whose portal is checked whenever something new is announced.
+ON_DEMAND_ACQUISITION_CADENCES: frozenset[str] = frozenset({"on_demand", "ad_hoc", "event"})
+
 
 @dataclass(frozen=True)
 class SyncPlan:
@@ -591,6 +594,25 @@ def compute_sync_plan(
     )
 
     clean_mode = (mode or "standard").strip().lower()
+    acquisition = str(acct.get("acquisition_cadence") or "").strip().lower()
+    if (
+        clean_mode == "standard"
+        and acquisition in ON_DEMAND_ACQUISITION_CADENCES
+        and artifacts
+        and all(a.period_mode == "listing" for a in artifacts)
+    ):
+        # On-demand listing portals (an insurer's postbox) post documents at no fixed rhythm and
+        # list their whole history. Check all of it every time: files already held are skipped by
+        # name, and no sibling account's sync state can narrow this account's check. Range and
+        # single-period providers keep their span-limited planner below.
+        return SyncPlan(
+            kind="backfill",
+            from_date=floor.isoformat(),
+            to_date=ref_today.isoformat(),
+            auto_widen=False,
+            artifacts=tuple(a.artifact_id for a in artifacts),
+            label="Check all documents",
+        )
     policy = get_capture_policies().get(eff_provider)
     has_range_only = clean_mode != "archive" and bool(artifacts) and all(a.period_mode in ("range", "single_period") for a in artifacts)
     if has_range_only:
