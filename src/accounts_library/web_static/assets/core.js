@@ -721,6 +721,83 @@ export function fmtRole(role) {
   return ROLE_LABELS[role] || role || "Primary Statement";
 }
 
+function isZipDoc(d) {
+  const mime = String(d?.source_mime || "").split(";")[0].trim().toLowerCase();
+  return mime === "application/zip" || mime === "application/x-zip-compressed" || String(d?.filename || "").toLowerCase().endsWith(".zip");
+}
+
+function archiveMemberLabel(m) {
+  return m.document_id
+    ? humanizeDocTitle({ title: m.title, filename: m.filename, artifact_family: m.artifact_family })
+    : m.filename;
+}
+
+function archiveDocLink(id, label, { cls = "", title = "", current = false } = {}) {
+  return `<a class="${cls}${current ? " is-current" : ""}" href="/d/${encodeURIComponent(id)}" data-archive-doc="${esc(id)}"${title ? ` title="${esc(title)}"` : ""}${current ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
+}
+
+/** List-row marker for a file unpacked from a ZIP; the reader's archive strip links back to the ZIP. */
+export function fromArchiveBadgeHtml(d) {
+  const path = d?.parent_document_id ? parseProvenance(d).zip_member_path : "";
+  return path
+    ? ` <span class="badge archive-badge" title="${esc(`Unpacked from a ZIP archive (${path})`)}">from ZIP</span>`
+    : "";
+}
+
+/**
+ * The ZIP a document is, or came from, as a row of tabs: each file opens in the normal reader, the
+ * current one is marked, and the original archive stays one click away.
+ */
+export function archiveStripHtml(archive, currentDocId, rawZipUrl) {
+  if (!archive || !Array.isArray(archive.members)) return "";
+  const onArchive = archive.document_id === currentDocId;
+  const name = onArchive
+    ? `<span class="archive-name">${esc(archive.filename)}</span>`
+    : archiveDocLink(archive.document_id, archive.filename, { cls: "archive-name", title: "Show everything in this archive" });
+  const tabs = archive.members.map((m) => (m.document_id
+    ? archiveDocLink(m.document_id, archiveMemberLabel(m), { cls: "archive-tab", title: m.member_path, current: m.document_id === currentDocId })
+    : `<span class="archive-tab is-unlinked" title="${esc(`${m.member_path} — not available as a document here`)}">${esc(m.filename)}</span>`)).join("");
+  return `<nav class="archive-strip" aria-label="Files in this ZIP archive">
+    <span class="badge">ZIP</span>${name}
+    <span class="archive-tabs">${tabs}</span>
+    <a class="btn btn-xs archive-download" href="${esc(rawZipUrl)}" target="_blank" rel="noopener">Download .zip</a>
+  </nav>`;
+}
+
+/** The archive's own page: what it holds, each file linked to its document. */
+export function archiveContentsHtml(archive) {
+  const members = Array.isArray(archive?.members) ? archive.members : [];
+  if (!members.length) {
+    return `<div class="loading">None of this archive's files are available to you as documents. Download the .zip above to see them.</div>`;
+  }
+  const rows = members.map((m) => {
+    const label = archiveMemberLabel(m);
+    const nameCell = m.document_id
+      ? archiveDocLink(m.document_id, label, { cls: "doc-title-link", title: m.member_path })
+      : `<span class="acct-meta">${esc(label)}</span>`;
+    const ext = (String(m.filename || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1] || "";
+    return `<tr>
+      <td>${nameCell}</td>
+      <td>${m.document_id ? `<span class="badge info">${esc(fmtFamily(m.artifact_family))}</span>` : `<span class="badge">Not in library</span>`}</td>
+      <td class="fmt-badge-cell">${ext ? `<span class="fmt-badge">${esc(ext.toUpperCase())}</span>` : ""}</td>
+      <td class="acct-meta">${m.source_bytes ? esc(fmtBytes(m.source_bytes)) : ""}</td>
+      <td class="acct-meta mono">${esc(m.member_path)}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="table-scroll"><table class="archive-contents">
+    <thead><tr><th>File</th><th>Type</th><th>Format</th><th>Size</th><th>Path in archive</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+/** A file the library stored but could not read: say so and why, instead of an empty page. */
+export function extractionErrorBannerHtml(doc) {
+  if (doc?.parse_status !== "parse_error") return "";
+  const reason = String(parseProvenance(doc).extraction_error || "").trim();
+  const what = isZipDoc(doc) ? "Couldn't unpack this archive" : "Couldn't read this file";
+  return `<div class="extraction-error-banner" role="status"><b>${what}.</b> ${esc(reason || "No reason was recorded.")} The original is kept; use Download to open it.</div>`;
+}
+
 export function parseProvenance(doc) {
   const raw = doc?.provenance_json;
   if (!raw) return {};

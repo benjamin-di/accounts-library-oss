@@ -190,6 +190,30 @@ _EXPORT_TS_TOKEN_RE = re.compile(
     r"(?:exported_\d{4}-\d{2}-\d{2}(?:[T_]\d{2}[-:]\d{2}[-:]\d{2})?(?:UTC|Z)?|\d{4}-\d{2}-\d{2}[T_]\d{2}[-:]\d{2}[-:]\d{2}(?:UTC|Z)?)",
     re.IGNORECASE,
 )
+_PERIOD_TOKEN_RE = re.compile(
+    r"(?<![0-9])(?:\d{4}[-_.]?(?:q[1-4]|\d{2})(?:[-_.]?\d{2})?|q[1-4][-_.]?\d{4})(?![0-9])",
+    re.IGNORECASE,
+)
+
+
+def _zip_document_sql(alias: str = "d") -> str:
+    return (
+        f"(LOWER(COALESCE({alias}.source_mime, '')) IN ('application/zip', 'application/x-zip-compressed')"
+        f" OR LOWER(COALESCE({alias}.filename, '')) LIKE '%.zip')"
+    )
+
+
+def _is_zip_document(doc: DocumentRecord) -> bool:
+    mime = (doc.source_mime or "").split(";", 1)[0].strip().lower()
+    return mime in ("application/zip", "application/x-zip-compressed") or (doc.filename or "").lower().endswith(".zip")
+
+
+def document_kind_key(filename: str) -> str:
+    """Name a file by what it is, not when it was made: ``transactions-export-exported_2026-12-06…UTC.pdf``
+    and ``transactions-export_2026-10.pdf`` both become ``transactions-export.pdf``."""
+    stem, ext = os.path.splitext((filename or "").lower())
+    stem = _PERIOD_TOKEN_RE.sub(" ", _EXPORT_TS_TOKEN_RE.sub(" ", stem))
+    return "-".join(re.findall(r"[a-z0-9]+", stem)) + ext
 
 IMMUTABLE_KEY_ARTIFACT_FAMILIES: frozenset[str] = frozenset({
     "estatement",
@@ -1285,6 +1309,22 @@ class LibraryStore:
         return (
             f"({alias}.owner_scope = 'ledger' "
             f"OR ({alias}.owner_scope = 'private' AND {alias}.uploaded_by = ?))"
+        )
+
+    @classmethod
+    def _visible_archive_container_sql(cls, d: str = "d", b: str = "b") -> str:
+        """True for a ZIP whose unpacked files the caller can see in the same account (binds one person ``?``).
+
+        Those files stand in for the archive in lists, counts and search; an archive that failed to
+        unpack, or whose files were moved, trashed or hidden from the caller, stays visible on its own.
+        """
+        return (
+            f"({_zip_document_sql(d)} AND EXISTS ("
+            " SELECT 1 FROM documents zc"
+            " JOIN document_bindings zb ON zb.document_id = zc.document_id AND zb.is_active = 1"
+            f" WHERE zc.parent_document_id = {d}.document_id"
+            f" AND zb.ledger_id = {b}.ledger_id AND zb.account_id = {b}.account_id"
+            f" AND {cls._binding_scope_sql('zb')}))"
         )
 
     @staticmethod
@@ -3928,6 +3968,75 @@ class LibraryStore:
             ).fetchall()
             return [self._row_to_doc(r) for r in rows]
 
+    def get_archive_view(self, person: str, doc: DocumentRecord) -> dict[str, Any] | None:
+        """The ZIP ``doc`` is, or was unpacked from, with the files inside it, for folder-style browsing.
+
+        Files link only to documents the caller can see. Names the archive recorded at unpack time with
+        no visible document (moved elsewhere, private to someone else, or reused from an earlier ZIP)
+        are listed without a link; they come from the archive's own index, which the caller can read.
+        """
+        if _is_zip_document(doc):
+            parent: DocumentRecord | None = doc
+        elif doc.parent_document_id:
+            parent = self.get_document(person, doc.parent_document_id, ledger_id=doc.ledger_id)
+            if parent is None or not _is_zip_document(parent):
+                return None
+        else:
+            return None
+        members: list[dict[str, Any]] = []
+        known_names: set[str] = set()
+        for child in self.list_child_documents(parent.document_id, person=person, ledger_id=parent.ledger_id):
+            try:
+                prov = json.loads(child.provenance_json or "{}")
+            except ValueError:
+                prov = {}
+            raw_path = prov.get("zip_member_path") if isinstance(prov, dict) else None
+            member_path = str(raw_path or child.filename)
+            known_names.update(part.lower() for part in member_path.split("/"))
+            known_names.add(child.filename.lower())
+            members.append(
+                {
+                    "member_path": member_path,
+                    "filename": child.filename,
+                    "document_id": child.document_id,
+                    "title": child.title,
+                    "artifact_family": child.artifact_family,
+                    "source_mime": child.source_mime,
+                    "source_bytes": child.source_bytes,
+                }
+            )
+        with self._read_conn() as conn:
+            section_rows = conn.execute(
+                "SELECT locator, title, markdown FROM sections WHERE document_id = ? AND locator LIKE 'zip-%' ORDER BY ordinal",
+                (parent.document_id,),
+            ).fetchall()
+        for row in section_rows:
+            name = str(row["title"] or "").split(" \u2014 ", 1)[0].strip()
+            if not name or name.lower() in known_names:
+                continue
+            known_names.add(name.lower())
+            size = re.search(r"\((\d+) bytes\)", str(row["markdown"] or ""))
+            members.append(
+                {
+                    "member_path": name,
+                    "filename": name,
+                    "document_id": None,
+                    "title": "",
+                    "artifact_family": "",
+                    "source_mime": "",
+                    "source_bytes": int(size.group(1)) if size else None,
+                }
+            )
+        members.sort(key=lambda m: str(m["member_path"]).lower())
+        return {
+            "document_id": parent.document_id,
+            "filename": parent.filename,
+            "title": parent.title,
+            "source_bytes": parent.source_bytes,
+            "parse_status": parent.parse_status,
+            "members": members,
+        }
+
     def reclassify_document(
         self,
         document_id: str,
@@ -6232,9 +6341,10 @@ class LibraryStore:
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                 WHERE b.ledger_id = ? AND b.account_id = ? AND {self._binding_scope_sql('b')}
+                  AND NOT {self._visible_archive_container_sql()}
                 ORDER BY (d.period_end IS NULL OR d.period_end = '') ASC, d.period_end DESC, d.captured_at DESC
                 """,
-                (lid, account_id, who),
+                (lid, account_id, who, who),
             ).fetchall()
 
         legs, doc_tags = self.account_document_tags(who, account_id, ledger_id=lid)
@@ -6632,12 +6742,13 @@ class LibraryStore:
             doc_rows = conn.execute(
                 f"""
                 SELECT b.account_id, b.accounting_role, d.document_id, d.filename,
-                       d.artifact_family, d.period_end, d.captured_at
+                       d.artifact_family, d.period_end, d.captured_at,
+                       {self._visible_archive_container_sql()} AS archive_container
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                 WHERE b.ledger_id = ? AND {self._binding_scope_sql('b')}
                 """,
-                (lid, who),
+                (who, lid, who),
             ).fetchall()
 
         accounts: list[dict[str, Any]] = []
@@ -6671,7 +6782,8 @@ class LibraryStore:
             acct = acct_by_id.get(aid)
             if acct is None:
                 continue
-            acct["document_count"] += 1
+            if not row["archive_container"]:
+                acct["document_count"] += 1
             fam = row["artifact_family"] or ""
             is_synci = fam == "synci_capture"
             if is_synci:
@@ -8317,12 +8429,20 @@ class LibraryStore:
         limit: int = 100,
         offset: int = 0,
         sort: str = "period",
+        hide_archive_containers: bool = False,
     ) -> list[DocumentRecord]:
-        """List bound documents, newest period first; ``sort="arrived"`` orders by when each was added."""
+        """List bound documents, newest period first; ``sort="arrived"`` orders by when each was added.
+
+        ``hide_archive_containers`` drops ZIPs whose unpacked files the caller can see in the same account,
+        so browsing shows the files instead of the archive they came in.
+        """
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
         params: list[Any] = [lid, who]
+        if hide_archive_containers:
+            clauses.append(f"NOT {self._visible_archive_container_sql()}")
+            params.append(who)
         if leg_id is not None:
             if not account_id:
                 return []
@@ -8524,38 +8644,46 @@ class LibraryStore:
         *,
         ledger_id: str | None = None,
     ) -> DocumentRecord | None:
+        """Earlier document of the same kind in the same account, for Redline vs Previous.
+
+        A ZIP has no previous document and is never one. When either side was unpacked from a ZIP, an
+        archive usually holds several files of one family, so they must also share a name once export
+        timestamps and periods are removed (``document_kind_key``); no match means no redline.
+        """
         doc = self.get_document(person, document_id, ledger_id=ledger_id)
-        if doc is None:
+        if doc is None or _is_zip_document(doc):
             return None
         who = _normalize_person(person)
+        if doc.period_end:
+            order_cond, order_sql, anchor = (
+                "d.period_end IS NOT NULL AND d.period_end < ?",
+                "d.period_end DESC, d.captured_at DESC",
+                doc.period_end,
+            )
+        else:
+            order_cond, order_sql, anchor = "d.captured_at < ?", "d.captured_at DESC", doc.captured_at
         with self._read_conn() as conn:
-            if doc.period_end:
-                row = conn.execute(
-                    f"""
-                    SELECT d.* FROM documents d
-                    JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-                    WHERE b.ledger_id = ? AND b.account_id = ? AND d.artifact_family = ? AND d.document_id != ?
-                      AND {self._binding_scope_sql('b')}
-                      AND d.period_end IS NOT NULL AND d.period_end < ?
-                    ORDER BY d.period_end DESC, d.captured_at DESC
-                    LIMIT 1
-                    """,
-                    (doc.ledger_id, doc.account_id, doc.artifact_family, doc.document_id, who, doc.period_end),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    f"""
-                    SELECT d.* FROM documents d
-                    JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-                    WHERE b.ledger_id = ? AND b.account_id = ? AND d.artifact_family = ? AND d.document_id != ?
-                      AND {self._binding_scope_sql('b')}
-                      AND d.captured_at < ?
-                    ORDER BY d.captured_at DESC
-                    LIMIT 1
-                    """,
-                    (doc.ledger_id, doc.account_id, doc.artifact_family, doc.document_id, who, doc.captured_at),
-                ).fetchone()
-            return self._row_to_doc(row) if row is not None else None
+            rows = conn.execute(
+                f"""
+                SELECT d.* FROM documents d
+                JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+                WHERE b.ledger_id = ? AND b.account_id = ? AND d.artifact_family = ? AND d.document_id != ?
+                  AND {self._binding_scope_sql('b')}
+                  AND NOT {_zip_document_sql('d')}
+                  AND {order_cond}
+                ORDER BY {order_sql}
+                LIMIT 200
+                """,
+                (doc.ledger_id, doc.account_id, doc.artifact_family, doc.document_id, who, anchor),
+            ).fetchall()
+        own_key = document_kind_key(doc.filename)
+        for row in rows:
+            cand = self._row_to_doc(row)
+            if not (doc.parent_document_id or cand.parent_document_id):
+                return cand
+            if document_kind_key(cand.filename) == own_key:
+                return cand
+        return None
 
     def search(
         self,
@@ -8570,6 +8698,7 @@ class LibraryStore:
         limit: int = 30,
         highlight_start: str = "[",
         highlight_end: str = "]",
+        hide_archive_containers: bool = False,
     ) -> list[SearchHit]:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
@@ -8578,6 +8707,9 @@ class LibraryStore:
             return []
         clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
         params: list[Any] = [highlight_start, highlight_end, fts_expr, lid, who]
+        if hide_archive_containers:
+            clauses.append(f"NOT {self._visible_archive_container_sql()}")
+            params.append(who)
         if account_id:
             clauses.append("b.account_id = ?")
             params.append(account_id)
@@ -10020,12 +10152,13 @@ class LibraryStore:
         with self._read_conn() as conn:
             row = conn.execute(
                 f"""
-                SELECT COUNT(*) AS cnt, COALESCE(SUM(d.source_bytes), 0) AS total_bytes
+                SELECT COALESCE(SUM(CASE WHEN {self._visible_archive_container_sql()} THEN 0 ELSE 1 END), 0) AS cnt,
+                       COALESCE(SUM(d.source_bytes), 0) AS total_bytes
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                 WHERE b.ledger_id = ? AND {self._binding_scope_sql('b')}
                 """,
-                (lid, who),
+                (who, lid, who),
             ).fetchone()
             pending_jobs = conn.execute(
                 f"""

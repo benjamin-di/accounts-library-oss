@@ -1,6 +1,9 @@
 import {
   api,
+  archiveContentsHtml,
+  archiveStripHtml,
   debounce,
+  extractionErrorBannerHtml,
   esc,
   fmtBytes,
   fmtChannel,
@@ -785,6 +788,10 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   const doc = data.document;
   const sections = (data.sections || []).map((sec) => ({ ...sec, markdown: stripExtractionManifest(sec.markdown) }));
   const prevId = data.previous_document_id;
+  // A ZIP and the files unpacked from it share one archive view: the ZIP's page lists its files and
+  // every file's page carries tabs to its siblings, so the archive reads like an opened folder.
+  const archive = data.archive || null;
+  const isArchivePage = Boolean(archive && archive.document_id === doc.document_id);
   const rawUrl = `/api/documents/${encodeURIComponent(docId)}/raw?${ledgerParam()}`;
   const mimeLower = String(doc.source_mime || "").toLowerCase();
   const fnameLower = String(doc.filename || "").toLowerCase();
@@ -798,7 +805,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   const isJson = mimeLower === "application/json" || fnameLower.endsWith(".json");
   const hasStructuredPreview = isSpreadsheet || isJson;
 
-  const hasOutlineSections = !isImage && sections.length > 1;
+  const hasOutlineSections = !isImage && !isArchivePage && sections.length > 1;
   const outlineHtml = hasOutlineSections
     ? sections.map((s, idx) => {
         const label = s.title || s.locator || `Section ${idx + 1}`;
@@ -836,6 +843,8 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       ? `<div class="loading">No extracted text; switch to Preview or download the raw file.</div>`
       : `<div class="loading">No extracted text; download raw artifact above.</div>`;
   }
+
+  if (isArchivePage) bodyHtml = archiveContentsHtml(archive);
 
   // Preview-first default for all visual/structured formats unless arriving via search/proof highlight.
   let defaultMode = "text";
@@ -902,6 +911,8 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         ${prevId ? `<button type="button" class="btn btn-xs" id="diff-btn">Redline vs Previous</button>` : ""}
       </div>
     </div>
+    ${archive ? archiveStripHtml(archive, doc.document_id, `/api/documents/${encodeURIComponent(archive.document_id)}/raw?${ledgerParam()}`) : ""}
+    ${extractionErrorBannerHtml(doc)}
     ${proofBannerHtml}
     <div id="reader-layout" class="reader-layout${showOutlineNow ? "" : " no-outline"}">
       ${hasOutlineSections ? `<nav id="reader-outline" class="outline${showOutlineNow ? "" : " hidden"}" aria-label="Document sections"><details class="outline-details"${outlineStartsOpen ? " open" : ""}><summary class="outline-summary">Sections · ${sections.length}</summary>${outlineHtml}</details></nav>` : ""}
@@ -1077,6 +1088,13 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         return;
       }
       target.scrollIntoView({ behavior: "smooth" });
+    });
+  });
+  pane.querySelectorAll("[data-archive-doc]").forEach((a) => {
+    a.addEventListener("click", (ev) => {
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button === 1) return;
+      ev.preventDefault();
+      openDocument(a.dataset.archiveDoc, true);
     });
   });
   if (prevId) {

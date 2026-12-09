@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import re
 from dataclasses import asdict
@@ -25,7 +26,7 @@ from mcp.types import ToolAnnotations
 from starlette.responses import JSONResponse
 
 from accounts_library.freshness import build_ledger_coverage
-from accounts_library.models import DEFAULT_LEDGER_ID
+from accounts_library.models import DEFAULT_LEDGER_ID, DocumentRecord
 from accounts_library.store import LibraryStore
 
 _RESERVED_PERSONS = frozenset({"ledger", "private", "restricted", "joint", "private_unscoped", "all", "system"})
@@ -148,6 +149,15 @@ class MCPAuthMiddleware:
         await self.app(scope, receive, send)
 
 
+def _zip_member_path(doc: DocumentRecord) -> str | None:
+    """Path inside the ZIP a document was unpacked from, if it was."""
+    try:
+        prov = json.loads(doc.provenance_json or "{}")
+    except ValueError:
+        return None
+    value = prov.get("zip_member_path") if isinstance(prov, dict) else None
+    return str(value) if value else None
+
 def build_mcp_server(
     store: LibraryStore,
     *,
@@ -266,6 +276,7 @@ def build_mcp_server(
             period=period,
             limit=safe_limit,
             offset=safe_offset,
+            hide_archive_containers=True,
         )
         return {
             "ledger_id": lid,
@@ -287,6 +298,8 @@ def build_mcp_server(
                     "source_mime": d.source_mime,
                     "accounting_role": d.accounting_role,
                     "parse_status": d.parse_status,
+                    "parent_document_id": d.parent_document_id,
+                    "zip_member_path": _zip_member_path(d),
                     "viewer_url": _viewer_url(d.document_id),
                 }
                 for d in docs
@@ -315,6 +328,7 @@ def build_mcp_server(
             artifact_family=artifact_family,
             exclude_synci=exclude_synci,
             limit=safe_limit,
+            hide_archive_containers=True,
         )
         return {
             "ledger_id": lid,
@@ -388,6 +402,8 @@ def build_mcp_server(
                 "source_mime": doc.source_mime,
                 "accounting_role": doc.accounting_role,
                 "parse_status": doc.parse_status,
+                "parent_document_id": doc.parent_document_id,
+                "zip_member_path": _zip_member_path(doc),
                 "viewer_url": _viewer_url(doc.document_id),
             },
             "sections": bounded_sections,

@@ -1059,3 +1059,28 @@ a.sync-menu-item { text-decoration: none; box-sizing: border-box; }
   .reader-toolbar-actions { flex: 1 1 100%; flex-shrink: 1; flex-wrap: wrap; }
   #trash-doc-btn { order: 9; margin-left: auto; }
 }
+
+/* ZIP archives read like opened folders: tabs to each file inside, the archive one click away. */
+.archive-strip {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px;
+}
+.archive-name { font-family: var(--mono, ui-monospace, monospace); color: var(--muted); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 32ch; }
+a.archive-name:hover { color: var(--accent); text-decoration: underline; }
+.archive-tabs { display: inline-flex; gap: 4px; flex-wrap: wrap; flex: 1 1 auto; min-width: 0; }
+.archive-tab {
+  padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text);
+  text-decoration: none; white-space: nowrap; background: var(--surface-2);
+}
+a.archive-tab:hover { border-color: var(--accent); color: var(--accent); }
+.archive-tab.is-current { background: var(--accent); border-color: var(--accent); color: #fff; }
+.archive-tab.is-unlinked { color: var(--muted); border-style: dashed; background: none; }
+.archive-download { margin-left: auto; }
+.archive-contents { width: 100%; border-collapse: collapse; font-size: 13px; }
+.archive-contents th, .archive-contents td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.archive-contents th { color: var(--muted); font-weight: 600; font-size: 12px; }
+.extraction-error-banner {
+  background: rgba(224, 168, 62, 0.12); border: 1px solid var(--warn); border-radius: 8px;
+  padding: 8px 12px; margin-bottom: 12px; font-size: 12px;
+}
+.archive-badge { margin-left: 4px; }

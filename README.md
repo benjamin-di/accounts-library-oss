@@ -4,7 +4,7 @@ Primary-source document library for personal and household accounts: an immutabl
 
 ## Architecture
 
-- **Immutable SHA-256 CAS + SQLite FTS5:** Every uploaded or synced file is stored once under `objects/sha256/<aa>/<sha256>` and indexed in `library.db` (SQLite WAL + FTS5) with structured in-process extraction for CSV, JSON (`synci-capture/1`), XML (including IBKR Flex), XLS/XLSX, ZIP archives, and digital PDFs (`pypdf` text-layer fallback when no external OCR extractor is configured).
+- **Immutable SHA-256 CAS + SQLite FTS5:** Every uploaded or synced file is stored once under `objects/sha256/<aa>/<sha256>` and indexed in `library.db` (SQLite WAL + FTS5) with structured in-process extraction for CSV, JSON (`synci-capture/1`), XML (including IBKR Flex), XLS/XLSX, ZIP archives, and digital PDFs (`pypdf` text-layer fallback when no external OCR extractor is configured). A ZIP is kept as the original and each file inside becomes its own linked document; the WebUI browses an archive like an opened folder and lists the files instead of the ZIP.
 - **Declarative catalog & sources:**
   - `accounts-index.yaml` declares ledgers, accounts, coverage cadences, and routing rules (see [examples/accounts-index.example.yaml](examples/accounts-index.example.yaml)).
   - `sources.yaml` (read-only, isolated from WebUI catalog writes) configures automated pull sources such as IBKR Flex archives, Synci API/directory captures, and generic folder drops (see [examples/sources.example.yaml](examples/sources.example.yaml)).

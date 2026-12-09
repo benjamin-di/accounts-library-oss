@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  archiveContentsHtml,
+  archiveStripHtml,
+  extractionErrorBannerHtml,
+  fromArchiveBadgeHtml,
   activityDayLabel,
   activityEventTitle,
   buildAccountActivity,
@@ -837,4 +841,58 @@ test("activityEventTitle distinguishes zero-error session-budget pauses from par
   const items = buildAccountActivity({ events: [budgetEv, errEv], account: ACCT, now }).days.flatMap((d) => d.items);
   assert.equal(items[0].budgetPaused, true);
   assert.equal(items[1].budgetPaused, false);
+});
+
+const ARCHIVE = {
+  document_id: "doc_zip",
+  filename: "broker-monthly-statements_2026-11.zip",
+  members: [
+    { member_path: "statement-of-holdings-exported_2026-12-06_13-01-24UTC.pdf", filename: "statement-of-holdings-exported_2026-12-06_13-01-24UTC.pdf", document_id: "doc_hold", title: "statement-of-holdings-exported_2026-12-06_13-01-24UTC", artifact_family: "holdings", source_bytes: 2048 },
+    { member_path: "transactions-export-exported_2026-12-06_13-01-24UTC.pdf", filename: "transactions-export-exported_2026-12-06_13-01-24UTC.pdf", document_id: "doc_tx", title: "transactions-export-exported_2026-12-06_13-01-24UTC", artifact_family: "estatement", source_bytes: 1024 },
+    { member_path: "<img src=x>.pdf", filename: "<img src=x>.pdf", document_id: null, title: "", artifact_family: "", source_bytes: 10 },
+  ],
+};
+
+test("archiveStripHtml tabs every file, marks the open one, and links back to the ZIP", () => {
+  const html = archiveStripHtml(ARCHIVE, "doc_tx", "/api/documents/doc_zip/raw?ledger_id=financial");
+  assert.match(html, /data-archive-doc="doc_zip"/);
+  assert.match(html, /data-archive-doc="doc_hold"[^>]*>Statement of holdings</);
+  assert.match(html, /class="archive-tab is-current"[^>]*data-archive-doc="doc_tx"[^>]*aria-current="page"/);
+  assert.match(html, /href="\/api\/documents\/doc_zip\/raw\?ledger_id=financial"/);
+  // Files without a visible document are named, not linked, and their names are escaped.
+  assert.ok(html.includes("&lt;img src=x&gt;.pdf"));
+  assert.ok(!html.includes("<img"));
+  assert.ok(!/data-archive-doc="null"/.test(html));
+});
+
+test("archiveStripHtml on the ZIP's own page shows its name without a self-link", () => {
+  const html = archiveStripHtml(ARCHIVE, "doc_zip", "/raw");
+  assert.ok(!html.includes('data-archive-doc="doc_zip"'));
+  assert.ok(!html.includes("is-current"));
+  assert.equal(archiveStripHtml(null, "doc_zip", "/raw"), "");
+});
+
+test("archiveContentsHtml lists linked and unlinked files with sizes and paths", () => {
+  const html = archiveContentsHtml(ARCHIVE);
+  assert.equal((html.match(/data-archive-doc=/g) || []).length, 2);
+  assert.match(html, /Not in library/);
+  assert.match(html, /2(\.0)? KB|2,048|2048/);
+  assert.match(html, /<td class="acct-meta mono">transactions-export-exported_2026-12-06_13-01-24UTC\.pdf<\/td>/);
+  assert.match(archiveContentsHtml({ ...ARCHIVE, members: [] }), /None of this archive's files/);
+});
+
+test("extractionErrorBannerHtml explains an unreadable file and stays silent otherwise", () => {
+  const zip = { parse_status: "parse_error", filename: "bundle.zip", provenance_json: JSON.stringify({ extraction_error: "ZIP archive exceeded maximum member budget (32)." }) };
+  assert.match(extractionErrorBannerHtml(zip), /Couldn't unpack this archive\.<\/b> ZIP archive exceeded maximum member budget \(32\)\./);
+  const pdf = { parse_status: "parse_error", filename: "s.pdf", provenance_json: "{}" };
+  assert.match(extractionErrorBannerHtml(pdf), /Couldn't read this file\.<\/b> No reason was recorded\./);
+  assert.equal(extractionErrorBannerHtml({ parse_status: "indexed", filename: "s.pdf" }), "");
+});
+
+test("fromArchiveBadgeHtml marks only files unpacked from a ZIP", () => {
+  const child = { parent_document_id: "doc_zip", provenance_json: JSON.stringify({ zip_member_path: "a/b.pdf" }) };
+  assert.match(fromArchiveBadgeHtml(child), /from ZIP/);
+  assert.match(fromArchiveBadgeHtml(child), /a\/b\.pdf/);
+  assert.equal(fromArchiveBadgeHtml({ parent_document_id: null, provenance_json: "{}" }), "");
+  assert.equal(fromArchiveBadgeHtml({ parent_document_id: "doc_x", provenance_json: "{}" }), "");
 });

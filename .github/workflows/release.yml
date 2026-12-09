@@ -1,0 +1,189 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  released:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      done: ${{ steps.check.outputs.done }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          done=false
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then done=true; fi
+          echo "done=$done" >> "$GITHUB_OUTPUT"
+  ci:
+    needs: released
+    if: needs.released.outputs.done != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require successful CI on this exact public commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 90); do
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+              --limit 1 --json status,conclusion,url)
+            status=$(jq -r '.[0].status // "missing"' <<< "$run")
+            if [ "$status" = completed ]; then
+              [ "$(jq -r '.[0].conclusion' <<< "$run")" = success ] || { echo "$run"; exit 1; }
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "CI did not complete for $GITHUB_SHA" >&2
+          exit 1
+  image:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/accounts-library-oss
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build once, smoke both architectures and promote the immutable version
+        run: |
+          set -euo pipefail
+          smoke() {
+            local image="$1" architecture="$2" revision="$3" version="$4" name="smoke-accounts-library-$$"
+            local hardened=(--platform "linux/$architecture" --user 1000:1000 --read-only --cap-drop ALL
+              --security-opt no-new-privileges
+              --tmpfs /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000
+              --tmpfs /data:rw,noexec,nosuid,size=64m,uid=1000,gid=1000)
+            docker run --rm --network none "${hardened[@]}" --entrypoint sh "$image" -c '
+              set -e
+              [ "$(id -u)" = 1000 ]
+              python -c "import accounts_library.cli, accounts_library.store, accounts_library.web_api, accounts_library.mcp_server"
+              accounts-library --help >/dev/null' || return 1
+            docker run -d --name "$name" --network none "${hardened[@]}" \
+              -e AL_ALLOWED_PERSONS=alice \
+              -e AL_MCP_BEARER_TOKEN=synthetic-smoke-mcp-token-0123456789abcdef \
+              "$image" >/dev/null || return 1
+            local ready=false
+            # arm64 runs under QEMU on hosted runners; allow a slow first start.
+            for _ in $(seq 180); do
+              if docker exec "$name" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()" >/dev/null 2>&1; then
+                ready=true; break
+              fi
+              sleep 0.5
+            done
+            "$ready" || { docker logs "$name" >&2; docker rm -f "$name" >/dev/null; return 1; }
+            local status=0
+            docker exec -i "$name" python - "$revision" "$version" <<'PY' || status=$?
+          import json, sys, urllib.error, urllib.request
+          base = "http://127.0.0.1:8000"
+          revision, version = sys.argv[1], sys.argv[2]
+          with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+              health = json.loads(resp.read().decode())
+          assert health.get("status") == "ok", health
+          assert health.get("version") == version, health
+          assert health.get("revision") == revision, health
+          def post(headers):
+              body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+              request = urllib.request.Request(f"{base}/mcp", data=json.dumps(body).encode(), method="POST",
+                  headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers})
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as resp:
+                      return resp.status, json.loads(resp.read().decode())
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read().decode()
+          token = {"Authorization": "Bearer synthetic-smoke-mcp-token-0123456789abcdef"}
+          assert post({})[0] == 401
+          assert post({**token, "X-AL-Actor": "mallory"})[0] == 401
+          code, body = post({**token, "X-AL-Actor": "alice"})
+          assert code == 200, (code, body)
+          names = {tool["name"] for tool in body["result"]["tools"]}
+          assert {"library_status", "library_search", "library_get_document"} <= names, names
+          assert all(tool.get("annotations", {}).get("readOnlyHint") for tool in body["result"]["tools"]), body
+          print("smoke ok:", sorted(names))
+          PY
+            [ "$status" = 0 ] || docker logs "$name" >&2
+            docker rm -f "$name" >/dev/null
+            return "$status"
+          }
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          candidate="$IMAGE:sha-$(git rev-parse --short=12 HEAD)"
+          failure=$(mktemp)
+          trap 'rm -f "$failure"' EXIT
+          if docker buildx imagetools inspect "$candidate" >/dev/null 2>"$failure"; then
+            echo "Reusing the candidate already built for this public commit."
+          else
+            grep -Eqi 'manifest unknown|not found' "$failure" || { cat "$failure" >&2; exit 1; }
+            docker buildx build --platform linux/amd64,linux/arm64 --push -t "$candidate" \
+              --build-arg VCS_REF="$GITHUB_SHA" \
+              --build-arg VERSION="$version" \
+              --build-arg BUILD_DATE="$(git show -s --format=%cI HEAD)" \
+              --build-arg SOURCE_URL="https://github.com/$GITHUB_REPOSITORY" .
+          fi
+          manifest_digest() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er '.digest'
+          }
+          digest=$(manifest_digest "$candidate")
+          manifest=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw)
+          for architecture in amd64 arm64; do
+            platform_digest=$(jq -er --arg architecture "$architecture" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $architecture) | .digest]
+              | if length == 1 then .[0] else error("expected exactly one platform manifest") end
+            ' <<< "$manifest")
+            platform_image="$IMAGE@$platform_digest"
+            docker pull --platform "linux/$architecture" "$platform_image"
+            [ "$(docker image inspect -f '{{.Architecture}}' "$platform_image")" = "$architecture" ]
+            [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$platform_image")" = "$GITHUB_SHA" ]
+            [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$platform_image")" = "$version" ]
+            smoke "$platform_image" "$architecture" "$GITHUB_SHA" "$version"
+          done
+          # Promote the tested digest; an existing version tag must already point at it.
+          release="$IMAGE:$version"
+          if current=$(manifest_digest "$release" 2>"$failure"); then
+            [ "$current" = "$digest" ] || { echo "immutable ref conflict: $release" >&2; exit 1; }
+          else
+            grep -Eqi 'manifest unknown|not found' "$failure" || { cat "$failure" >&2; exit 1; }
+            docker buildx imagetools create --prefer-index=false --tag "$release" "$IMAGE@$digest"
+          fi
+          [ "$(manifest_digest "$release")" = "$digest" ]
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$digest"
+          echo "published $release@$digest"
+  github-release:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/accounts-library-oss
+        run: |
+          # The notes are the annotated tag's message: the version's CHANGELOG.md entry (publish-public).
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq 'select(.object.type == "tag") | .object.sha')
+          test -n "$object" || { echo "::error::$TAG is not an annotated tag carrying release notes"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" --jq .message > "$RUNNER_TEMP/notes.md"
+          printf '\n**Container image:** `%s:%s`\n' "$IMAGE" "${TAG#v}" >> "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"

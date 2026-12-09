@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.52.0] - 2026-12-09
+
+_Also includes 4.51.0, which was not published separately._
+
+### Changed
+- Document lists, search, MCP list/search, account document counts, the account overview and the document total no longer show a ZIP while the caller can see any of its unpacked files in the same account; the files stand in for it. A ZIP that failed to unpack, or whose files were moved, trashed or are private to someone else, stays visible. Activity still groups files under their archive (`include_archives=1`).
+
+### Added
+- A ZIP archive and the files unpacked from it read like an opened folder: each file's page has tabs for the other files in the archive and a link back to it, and the archive's page lists its files with a Download .zip button. Document lists mark unpacked files with a "from ZIP" badge.
+- The MCP `library_list_documents` and `library_get_document` results include `parent_document_id` and `zip_member_path`.
+- A file the library stored but could not read (`parse_error`), including a ZIP that could not be unpacked, shows the reason on its page instead of an empty one.
+- Public CI runs `make check` on Python 3.12 and 3.13 for every push and pull request.
+- Tagged releases are built by a GitHub workflow: one multi-architecture image (`linux/amd64`, `linux/arm64`) is smoke-tested offline on each architecture, published as `ghcr.io/benjamin-di/accounts-library-oss:<version>` and `:latest`, and named in the GitHub release notes.
+
+### Fixed
+- Redline vs Previous no longer compares against a ZIP, and no longer pairs two different kinds of file from monthly archives; unpacked files are matched by name with export timestamps and periods removed.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.50.4`.
+
 ## [4.50.4] - 2026-12-09
 
 _Catch-up release syncing the public package with core changes from 4.1.2 through 4.50.4._

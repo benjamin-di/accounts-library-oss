@@ -2151,6 +2151,10 @@ def build_web_routes(
             raw_triage = (qp.get("triage") or "").strip().lower()
             if raw_triage in ("1", "true", "yes"):
                 kwargs["triage_only"] = True
+            # Browsing shows the files a ZIP held instead of the ZIP. A ZIP comes back once its files leave
+            # the account (so triage can still clear it); Activity asks for archives to group files under them.
+            include_archives = (qp.get("include_archives") or "").strip().lower() in ("1", "true", "yes")
+            kwargs["hide_archive_containers"] = not include_archives
             raw_failed_ocr = (qp.get("failed_ocr") or "").strip().lower()
             if raw_failed_ocr in ("1", "true", "yes") or (qp.get("parse_status") or "").strip().lower() == "failed_ocr":
                 kwargs["failed_ocr_only"] = True
@@ -2209,12 +2213,13 @@ def build_web_routes(
                 if doc.account_id
                 else None
             )
-            return doc, sections, prev_doc, placement, acct_name
+            archive = store.get_archive_view(person, doc)  # type: ignore[arg-type]
+            return doc, sections, prev_doc, placement, acct_name, archive
 
         loaded = await anyio.to_thread.run_sync(_load)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc, placement, acct_name = loaded
+        doc, sections, prev_doc, placement, acct_name, archive = loaded
         doc_payload = asdict(doc)
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
         if acct_name:
@@ -2226,6 +2231,7 @@ def build_web_routes(
                 "document": doc_payload,
                 "sections": [asdict(s) for s in sections],
                 "previous_document_id": prev_doc.document_id if prev_doc else None,
+                "archive": archive,
             }
         )
 
@@ -2417,6 +2423,7 @@ def build_web_routes(
                 "artifact_family": qp.get("family") or None,
                 "exclude_synci": (qp.get("exclude_synci") or "").strip().lower() in ("1", "true", "yes"),
                 "limit": limit,
+                "hide_archive_containers": True,
                 "highlight_start": "\x01",
                 "highlight_end": "\x02",
             }

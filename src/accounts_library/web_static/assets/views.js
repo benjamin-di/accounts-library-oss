@@ -10,6 +10,7 @@ import {
   dotClassForAccount,
   esc,
   fmtBytes,
+  fromArchiveBadgeHtml,
   YEAR_GROUP_THRESHOLD,
   docYear,
   fmtChannel,
@@ -1024,7 +1025,7 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
       <td class="col-period" title="${esc(fmtPeriodExact(d))}">${esc(fmtPeriod(d))}</td>
       ${subacctCol}
       <td class="col-doc">
-        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}
+        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}${fromArchiveBadgeHtml(d)}
       </td>
     </tr>`;
   }).join("");
@@ -2129,7 +2130,7 @@ export async function renderAccountActivitySubpane(container, acctId, seq = stat
     [evData, feedData, docData] = await Promise.all([
       api(`/api/events?${ledgerParam()}&account_id=${encodeURIComponent(acctId)}&limit=200`),
       api(`/api/feeds?${ledgerParam()}`),
-      api(`/api/documents?${ledgerParam()}&account_id=${encodeURIComponent(acctId)}&sort=arrived&limit=200`),
+      api(`/api/documents?${ledgerParam()}&account_id=${encodeURIComponent(acctId)}&sort=arrived&include_archives=1&limit=200`),
     ]);
   } catch (err) {
     if (seq !== state.renderSeq) return;
