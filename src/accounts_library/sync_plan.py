@@ -83,6 +83,9 @@ class SyncPlan:
     label: str
     missing_months: int | None = None
     unexhausted_artifacts: tuple[str, ...] = ()
+    #: The run lists the portal's whole history for this account (an on-demand postbox check), so
+    #: whatever it does not return for the account is not in the portal.
+    full_listing: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -97,6 +100,8 @@ class SyncPlan:
             out["missing_months"] = self.missing_months
         if self.unexhausted_artifacts:
             out["unexhausted_artifacts"] = list(self.unexhausted_artifacts)
+        if self.full_listing:
+            out["full_listing"] = True
         return out
 
 
@@ -612,6 +617,7 @@ def compute_sync_plan(
             auto_widen=False,
             artifacts=tuple(a.artifact_id for a in artifacts),
             label="Check all documents",
+            full_listing=True,
         )
     policy = get_capture_policies().get(eff_provider)
     has_range_only = clean_mode != "archive" and bool(artifacts) and all(a.period_mode in ("range", "single_period") for a in artifacts)

@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.55.0] - 2026-12-09
+
+### Added
+- A "Check all documents" run (an on-demand account whose portal lists its whole history) names the account in the sign-in window, so it is clear whose login to use when one provider holds several people's contracts.
+- When such a check signs in with another account's login, the window says "That login is for another account" and offers Try again; the job reads "Different login", names the visible accounts the login showed, and its Retry reruns the whole check. The requested account is not marked checked, and files still land on their own accounts.
+- On-demand accounts show their last whole-portal check in the header ("In sync with the portal · checked … · N of N documents collected") and read "In sync" instead of "On demand". Coverage rows carry `last_check`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.54.2`.
+
+## [4.54.2] - 2026-12-09
+
+### Fixed
+- A sync that finds nothing new no longer leaves an amber "0 new statements" card with diagnostics on the page. Its toast, the account header and the Activity tab report it; where a badge shows, it reads "✓ Nothing new" or "✓ N already on file".
+- On an account page, other accounts' finished syncs that need nothing (new documents, nothing new, cancelled) no longer appear as cards; their failures keep the one-line summary.
+- Sync cards name skip reasons the way the Activity tab does ("Skipped 15: 15 already on file"), label the date range "Checked", say "Hide details" instead of "Less", and count "1 step" correctly.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.54.1`.
+
 ## [4.54.1] - 2026-12-09
 
 _Also includes 4.54.0, which was not published separately._

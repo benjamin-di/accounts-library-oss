@@ -441,6 +441,8 @@ def compute_account_freshness(
     }
     if account.get("sync_plan") is not None:
         row["sync_plan"] = account["sync_plan"]
+    if isinstance(account.get("last_check"), dict):
+        row["last_check"] = dict(account["last_check"])
     if account.get("requirements_config"):
         rows = _compute_requirement_rows(account, row, today)
         row["requirements"] = rows

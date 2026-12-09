@@ -1903,6 +1903,7 @@ def build_web_routes(
                 inactive_by_acct = {}
 
         out: list[dict[str, Any]] = []
+        full_listing_ids: list[str] = []
         for row, acct_id, prov, has_portal_plan, art_caps, cap_spec, acct_req_arts in prepared:
             if has_portal_plan and art_caps is not None:
                 docs_for_plan = portal_docs_by_acct.get(acct_id, [])
@@ -1922,7 +1923,19 @@ def build_web_routes(
                     requested_artifacts=acct_req_arts,
                 )
                 row["sync_plan"] = plan.to_dict()
+                if plan.full_listing:
+                    full_listing_ids.append(acct_id)
             out.append(row)
+        if full_listing_ids:
+            # "In sync with the portal": the newest whole-postbox check of each on-demand account.
+            try:
+                checks = store.latest_account_checks(person, ledger_id=ledger_id, account_ids=full_listing_ids)
+            except Exception:
+                checks = {}
+            for row in out:
+                check = checks.get(str(row.get("account_id") or ""))
+                if check is not None:
+                    row["last_check"] = check
         return out
 
     async def _api_accounts(request: Request) -> Response:

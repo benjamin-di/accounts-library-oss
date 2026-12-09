@@ -14,6 +14,7 @@ import {
   failedJobImpact,
   fmtRelativeTime,
   formatJobBadge,
+  isOtherLoginJob,
   hooks,
   isPortalRow,
   isSafeSameOriginUrl,
@@ -25,6 +26,8 @@ import {
   pushModal,
   renderDiagnosticsDetailsHtml,
   showToast,
+  skipReasonLabel,
+  activitySkippedSummary,
   state,
 } from "./core.js";
 
@@ -705,7 +708,8 @@ function renderElsewhereSummaryHtml(jobs, acctNameById) {
 export function renderFetchJobTray() {
   const tray = document.getElementById("fetch-job-tray");
   if (!tray) return;
-  const undismissed = (state.fetchJobs || []).filter((j) => !state.dismissedJobIds.has(j.job_id));
+  // A run that found nothing new is announced by its toast and the account header; no card.
+  const undismissed = (state.fetchJobs || []).filter((j) => !state.dismissedJobIds.has(j.job_id) && (j.state !== "empty" || isOtherLoginJob(j)));
   const { shown: visible, elsewhere } = partitionTrayJobs(undismissed, state.selectedAccountId);
   if (!visible.length && !elsewhere.length) {
     tray.classList.add("hidden");
@@ -761,7 +765,7 @@ export function renderFetchJobTray() {
       const fmtSkip = (s) => {
         if (s && typeof s === "object") {
           const head = s.artifact || s.name || s.id || "";
-          const reason = s.reason || s.message || "";
+          const reason = s.reason ? skipReasonLabel(s.reason) : s.message || "";
           return [head, reason].filter(Boolean).join(": ") || JSON.stringify(s);
         }
         return String(s ?? "");
@@ -772,14 +776,14 @@ export function renderFetchJobTray() {
       ].join("");
       const shouldOpen = errors.length > 0 || openDetailIds.has(job.job_id);
       detailsHtml = `<details class="job-details"${shouldOpen ? " open" : ""}>
-        <summary>${errors.length ? `${errors.length} ${errors.length === 1 ? "error" : "errors"}` : ""}${errors.length && skipped.length ? " · " : ""}${skipped.length ? `${skipped.length} skipped` : ""}</summary>
+        <summary>${errors.length ? `${errors.length} ${errors.length === 1 ? "error" : "errors"}` : ""}${errors.length && skipped.length ? " · " : ""}${skipped.length ? esc(activitySkippedSummary(skipped) || `${skipped.length} skipped`) : ""}</summary>
         <ul>${lines}</ul>
       </details>`;
     }
 
     const rangeLabel = job.month
       ? `Period ${job.month}`
-      : (job.from_date && job.to_date ? `${job.from_date} – ${job.to_date}` : "");
+      : (job.from_date && job.to_date ? `Checked ${job.from_date} – ${job.to_date}` : "");
     const interaction = job.interaction && typeof job.interaction === "object" ? job.interaction : null;
     const interactionKind = interaction?.kind || (job.runner === "android" ? "device" : job.runner === "laptop" ? "focus" : "popup");
     const subtitle = active
@@ -794,6 +798,8 @@ export function renderFetchJobTray() {
             : (interactionKind === "device"
               ? (interaction?.note || "Continue on mobile device — running on device in the background.")
               : "Downloading and archiving statements in the background. You can keep browsing.")))
+      : isOtherLoginJob(job)
+        ? job.status_note
       : ((RETRYABLE_JOB_STATES.has(job.state) || errors.length) && (job.status_note || errors.length)
           ? [fmtJobWhen(job.finished_at) && `${job.state === "failed" ? "Failed" : "Stopped"} ${fmtJobWhen(job.finished_at)}`,
              humanizeJobError(errors[0] || job.status_note),
@@ -824,16 +830,16 @@ export function renderFetchJobTray() {
     if (!active && isPartialJob && job.provider && acctPlan && (acctPlan.kind === "resume_backfill" || acctPlan.kind === "backfill")) {
       const remText = Number(acctPlan.missing_months) > 0 ? ` (${acctPlan.missing_months} mo left)` : "";
       actions.push(`<button type="button" class="btn btn-primary btn-xs" data-resume-backfill-job="${esc(job.job_id)}" title="${esc(`Resume backfill${remText}`)}">Resume backfill</button>`);
-    } else if (!active && RETRYABLE_JOB_STATES.has(job.state) && job.provider) {
+    } else if (!active && (RETRYABLE_JOB_STATES.has(job.state) || isOtherLoginJob(job)) && job.provider) {
       actions.push(`<button type="button" class="btn btn-xs" data-retry-job="${esc(job.job_id)}">Retry</button>`);
     }
     if (!active) {
       const isExpanded = state.expandedJobIds.has(job.job_id);
-      actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-toggle-job="${esc(job.job_id)}" aria-expanded="${isExpanded}">${isExpanded ? "Less" : "Details"}</button>`);
+      actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-toggle-job="${esc(job.job_id)}" aria-expanded="${isExpanded}">${isExpanded ? "Hide details" : "Details"}</button>`);
       actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-dismiss-job="${esc(job.job_id)}" aria-label="Dismiss">✕</button>`);
     }
 
-    const isOkJob = ["connected", "connected_triage", "ok"].includes(job.state);
+    const isOkJob = ["connected", "connected_triage", "ok", "empty"].includes(job.state);
     const diagHtml = !active && !isOkJob
       ? renderDiagnosticsDetailsHtml(
           job.diagnostics,
@@ -931,7 +937,7 @@ export function renderFetchJobTray() {
       const expanded = card.classList.toggle("expanded");
       if (expanded) state.expandedJobIds.add(card.dataset.jobId);
       else state.expandedJobIds.delete(card.dataset.jobId);
-      btn.textContent = expanded ? "Less" : "Details";
+      btn.textContent = expanded ? "Hide details" : "Details";
       btn.setAttribute("aria-expanded", String(expanded));
     });
   });
@@ -940,7 +946,9 @@ export function renderFetchJobTray() {
       const job = (state.fetchJobs || []).find((j) => j.job_id === btn.dataset.retryJob);
       if (!job) return;
       const opts = { mode: "standard" };
-      if (job.from_date) { opts.fromDate = job.from_date; opts.toDate = job.to_date || ""; }
+      // A wrong-login check retries as the planner's whole-postbox check, not a fixed range.
+      if (isOtherLoginJob(job)) { /* planner decides */ }
+      else if (job.from_date) { opts.fromDate = job.from_date; opts.toDate = job.to_date || ""; }
       else if (job.month) opts.month = job.month;
       startVncFetch(job.provider, opts, btn, null, job.account_id || "").then((started) => {
         if (!started) return;
@@ -1034,7 +1042,9 @@ export async function pollFetchJobs(immediate = false) {
       if (prev && ACTIVE_JOB_STATES.has(prev) && TERMINAL_JOB_STATES.has(cur)) {
         needsRefresh = true;
         const label = job.display_name || PROVIDER_LABELS[job.provider] || job.provider;
-        if (cur === "connected") {
+        if (isOtherLoginJob(job)) {
+          showToast(`${label}: ${job.status_note || "signed in with another account's login."}`);
+        } else if (cur === "connected") {
           showToast(`${label}: ${job.ingested || 0} new statement(s) archived`);
         } else if (cur === "connected_triage") {
           showToast(`${label}: ${job.ingested || 0} archived — some files need triage`);

@@ -19,7 +19,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -163,6 +163,8 @@ _LIVE_TRASH_FROM_SQL = """
 """
 
 SCHEMA_VERSION = 5
+#: Capture-event detail keys holding per-account check results; event listings never return them.
+_ACCOUNT_CHECK_KEYS = ("account_checks", "other_accounts")
 DEFAULT_CONSUMER = ""
 # Viewer for internal-consumer reads: person-scoped queries then return ledger-scope rows only.
 # It is a bytes value on purpose. Every person, uploader and owner in the database is text, and
@@ -8848,6 +8850,10 @@ class LibraryStore:
             refs.extend(str(a).strip() for a in parsed["account_ids"] if isinstance(a, str) and a.strip())
         if isinstance(parsed.get("accounts"), list):
             refs.extend(str(a).strip() for a in parsed["accounts"] if isinstance(a, str) and a.strip())
+        if isinstance(parsed.get("account_checks"), dict):
+            refs.extend(str(a).strip() for a in parsed["account_checks"] if str(a).strip())
+        if isinstance(parsed.get("other_accounts"), list):
+            refs.extend(str(a).strip() for a in parsed["other_accounts"] if isinstance(a, str) and a.strip())
         for list_field in ("documents", "skipped", "errors"):
             items = parsed.get(list_field)
             if isinstance(items, list):
@@ -9052,11 +9058,16 @@ class LibraryStore:
                     parsed = json.loads(details_json or "{}")
                 except ValueError:
                     parsed = None
-
                 referenced_accounts = self._extract_event_account_ids(
                     row_acct, parsed if isinstance(parsed, dict) else None, acct_meta
                 )
                 has_forbidden_account = any(not _is_account_visible(aid) for aid in referenced_accounts)
+                if isinstance(parsed, dict) and any(k in parsed for k in _ACCOUNT_CHECK_KEYS):
+                    # Per-account check results are read only through latest_account_checks; the accounts
+                    # they name still count above, so a hidden one scrubs the rest of the event.
+                    for k in _ACCOUNT_CHECK_KEYS:
+                        parsed.pop(k, None)
+                    details_json = json.dumps(parsed, sort_keys=True)
                 out_account_id = r["account_id"]
                 if clean_acct:
                     orig_accounts = (
@@ -10948,6 +10959,101 @@ class LibraryStore:
             seen.add(low)
             out.append(base)
             total_bytes += item_bytes
+        return out
+
+    def account_ids_for_filenames(
+        self,
+        person: str,
+        *,
+        provider: str,
+        filenames: Sequence[str],
+        ledger_id: str = DEFAULT_LEDGER_ID,
+    ) -> dict[str, str]:
+        """Map held filenames (a runner's ``already_held`` skips) to the account their active binding is on.
+
+        Only documents ``person`` can see in ``ledger_id`` count; a filename bound to several accounts
+        (or to none) is left out, so callers never guess.
+        """
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        clean_provider = (provider or "").strip().lower()
+        names = sorted({str(f).strip() for f in filenames if str(f or "").strip()})[:500]
+        if not clean_provider or not names:
+            return {}
+        placeholders = ",".join("?" for _ in names)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT d.filename AS filename, b.account_id AS account_id
+                FROM document_bindings b
+                JOIN documents d ON d.document_id = b.document_id
+                WHERE b.is_active = 1
+                  AND b.ledger_id = ?
+                  AND LOWER(d.provider) = ?
+                  AND d.filename IN ({placeholders})
+                  AND (b.owner_scope = 'ledger' OR (b.owner_scope = 'private' AND b.uploaded_by = ?))
+                """,
+                [lid, clean_provider, *names, who],
+            ).fetchall()
+        found: dict[str, set[str]] = {}
+        for r in rows:
+            found.setdefault(str(r["filename"]), set()).add(str(r["account_id"]))
+        return {name: next(iter(accts)) for name, accts in found.items() if len(accts) == 1}
+
+    def latest_account_checks(
+        self,
+        person: str,
+        *,
+        account_ids: Sequence[str],
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        scan_limit: int = 200,
+    ) -> dict[str, dict[str, Any]]:
+        """The newest full-listing check of each account: when it ran and how many documents it saw.
+
+        Read from the ``account_checks`` a full-listing commit records on its capture event; only events
+        ``person`` can see count, and only the requested accounts are returned.
+        """
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        wanted = {str(a).strip() for a in account_ids if str(a or "").strip()}
+        if wanted:
+            visible = {str(a.get("account_id") or "") for a in self.list_accounts(who, ledger_id=lid)}
+            wanted &= visible
+        if not wanted:
+            return {}
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_at, details_json
+                FROM capture_events
+                WHERE ledger_id = ?
+                  AND (owner_scope = 'ledger' OR (owner_scope = 'private' AND actor = ?))
+                  AND details_json LIKE '%"account_checks"%'
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (lid, who, max(1, min(int(scan_limit), 1000))),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                details = json.loads(r["details_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            checks = details.get("account_checks") if isinstance(details, dict) else None
+            if not isinstance(checks, dict):
+                continue
+            for aid, entry in checks.items():
+                if aid in out or aid not in wanted or not isinstance(entry, dict):
+                    continue
+                try:
+                    seen = max(0, int(entry.get("seen") or 0))
+                    new = max(0, int(entry.get("new") or 0))
+                except (TypeError, ValueError):
+                    continue
+                out[aid] = {"checked_at": str(r["created_at"] or ""), "seen": seen, "new": new}
+            if len(out) == len(wanted):
+                break
         return out
 
     def supersede_period_binding(

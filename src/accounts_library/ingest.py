@@ -24,7 +24,7 @@ import hmac
 import json
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -369,6 +369,74 @@ class CommitReceipt:
     runner: str = "vnc"
     timings_s: dict[str, float] = field(default_factory=dict)
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    #: Full-listing runs only: the accounts the login showed when none of them is the requested one.
+    other_accounts: tuple[str, ...] = ()
+    #: Full-listing runs only: per account, how many documents the portal listed and how many were new.
+    account_checks: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+ALREADY_HELD_PREFIX = "already_held:"
+
+
+def held_filenames(skipped: Any) -> list[str]:
+    """Filenames a runner skipped because the library already holds them (``already_held:<name>``)."""
+    out: list[str] = []
+    for entry in skipped if isinstance(skipped, list) else ():
+        reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
+        if not reason.startswith(ALREADY_HELD_PREFIX):
+            continue
+        name = Path(reason[len(ALREADY_HELD_PREFIX):].strip().replace("\\", "/")).name.strip()
+        if name and len(name) <= 256 and name not in out:
+            out.append(name)
+    return out
+
+
+def summarize_full_listing(
+    store: LibraryStore,
+    catalog: AccountsCatalog | None = None,
+    *,
+    actor: str,
+    ledger_id: str,
+    provider: str,
+    requested_account_id: str | None,
+    committed_docs: Sequence[dict[str, Any]],
+    skipped: Any,
+) -> tuple[dict[str, dict[str, int]], tuple[str, ...]]:
+    """What a whole-history listing showed: per-account counts, and the other accounts on a wrong login.
+
+    Every document the portal listed was either committed now or skipped as already held, so the
+    two together are the portal's whole list for each account the login can see. When the account
+    the run was started for is not among them, the person signed in with another account's login.
+    """
+    seen: dict[str, int] = {}
+    new: dict[str, int] = {}
+    for doc in committed_docs:
+        aid = str(doc.get("account_id") or "")
+        if not aid or aid.startswith("unmapped:"):
+            continue
+        seen[aid] = seen.get(aid, 0) + 1
+        if doc.get("created"):
+            new[aid] = new.get(aid, 0) + 1
+    names = held_filenames(skipped)
+    if names:
+        held = store.account_ids_for_filenames(actor, provider=provider, filenames=names, ledger_id=ledger_id)
+        for name in names:
+            aid = held.get(name, "")
+            if aid and not aid.startswith("unmapped:"):
+                seen[aid] = seen.get(aid, 0) + 1
+    # Name and count only accounts the person may see (a ledger account, or their own private one),
+    # judged fail-closed across the stored account and the live catalog.
+    clean_actor = (actor or "").strip().lower()
+    clean_ledger = (ledger_id or DEFAULT_LEDGER_ID).strip().lower()
+    for aid in list(seen):
+        meta = _lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)
+        scope, owner = (meta[0], meta[1]) if meta is not None else ("", "")
+        if not (scope == "ledger" or (scope == "private" and owner == clean_actor)):
+            seen.pop(aid)
+    requested = (requested_account_id or "").strip()
+    others = tuple(sorted(seen)) if requested and seen and requested not in seen else ()
+    checks = {aid: {"seen": n, "new": new.get(aid, 0)} for aid, n in sorted(seen.items())}
+    return checks, others
 
 
 def extract_routing_facts(prov: dict[str, Any]) -> dict[str, str]:
@@ -507,8 +575,14 @@ def commit_manifest(
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     on_file_committed: Callable[[str, DocumentRecord], None] | None = None,
     raise_on_fetch_error: bool = False,
+    full_listing: bool = False,
 ) -> CommitReceipt:
-    """Verify, route through catalog, durably commit to SQLite/CAS, and record scoped capture events."""
+    """Verify, route through catalog, durably commit to SQLite/CAS, and record scoped capture events.
+
+    ``full_listing`` marks a run that listed the portal's whole history (an on-demand postbox check):
+    its event then records per-account counts, and a login that showed only other accounts is named
+    instead of marking the requested account checked.
+    """
     clean_actor = (actor or "").strip().lower()
     clean_provider = (provider or manifest.get("provider") or "unknown").strip().lower()
     clean_ledger = (ledger_id or DEFAULT_LEDGER_ID).strip().lower()
@@ -756,6 +830,20 @@ def commit_manifest(
     sanitized_errors = [*provider_errors, *sanitized_commit_errors]
     stored_diagnostics = _diagnostics_for_status(clean_diagnostics, status)
 
+    account_checks: dict[str, dict[str, int]] = {}
+    other_accounts: tuple[str, ...] = ()
+    if full_listing and status in ("ok", "empty"):
+        account_checks, other_accounts = summarize_full_listing(
+            store,
+            catalog,
+            actor=clean_actor,
+            ledger_id=clean_ledger,
+            provider=clean_provider,
+            requested_account_id=requested_account_id,
+            committed_docs=committed_docs,
+            skipped=manifest.get("skipped"),
+        )
+
     details: dict[str, Any] = {"runner": clean_runner}
     if clean_run_id:
         details["run_id"] = clean_run_id
@@ -773,6 +861,25 @@ def commit_manifest(
         details["timings_s"] = clean_timings
     if stored_diagnostics:
         details["diagnostics"] = stored_diagnostics
+    if account_checks:
+        details["account_checks"] = account_checks
+        # The event is only as shared as the most private account it counts.
+        check_scopes = {
+            (meta[0] if meta is not None else "restricted")
+            for aid in account_checks
+            for meta in [_lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)]
+        }
+        if "restricted" in check_scopes:
+            event_scope = "restricted"
+        elif "private" in check_scopes and event_scope != "restricted":
+            event_scope = "private"
+    if other_accounts:
+        details["other_accounts"] = list(other_accounts)
+        if not touched_accounts:
+            # Nothing landed and the requested account was not shown: the run belongs to what it saw.
+            event_account = (
+                next(iter(account_checks)) if len(account_checks) == 1 else f"unmapped:{clean_provider}:{clean_actor}"
+            )
 
     store.record_capture_event(
         account_id=event_account,
@@ -793,8 +900,9 @@ def commit_manifest(
         ledger_id=clean_ledger,
         actor=clean_actor,
         provider=clean_provider,
-        requested_account_id=requested_account_id,
+        requested_account_id=None if other_accounts else requested_account_id,
         touched_accounts=touched_accounts,
+        explicit_account_ids=tuple(account_checks),
     )
     validated_touched = _resolve_target_accounts(
         store,
@@ -859,6 +967,8 @@ def commit_manifest(
         runner=clean_runner,
         timings_s=clean_timings,
         diagnostics=stored_diagnostics,
+        other_accounts=other_accounts,
+        account_checks=account_checks,
     )
 
 

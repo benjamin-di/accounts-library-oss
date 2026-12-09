@@ -49,7 +49,7 @@ The compose example binds strictly to `127.0.0.1:8000`, persists state in `./dat
 - **Payroll & pensions:** `payroll`, `pension`
 - **Tax & property:** `tax`, `property`
 
-Ledgers (`financial`, `health`, `business`, etc.) isolate domains further with independent consumer grants and optional group requirements. A portal fetch runs in the ledger of its provider's catalog accounts: the person needs that ledger's group, files route and quarantine inside it, and a provider whose accounts span ledgers cannot be fetched. Outside the default ledger only the hosted sign-in window fetches.
+Ledgers (`financial`, `health`, `business`, etc.) isolate domains further with independent consumer grants and optional group requirements. A portal fetch runs in the ledger of its provider's catalog accounts: the person needs that ledger's group, files route and quarantine inside it, and a provider whose accounts span ledgers cannot be fetched. Outside the default ledger only the hosted sign-in window fetches. An on-demand account whose portal lists its whole history gets a "Check all documents" run: the sign-in window names the account whose login it needs, a login that only shows other accounts is reported instead of marking the account checked, and the account then shows when it was last checked and how many documents the portal listed.
 
 ### Statement requirements
 

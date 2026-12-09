@@ -298,9 +298,13 @@ export function accountJobAlerts(jobs, dismissedIds, coverageMap) {
   return out;
 }
 
+/** Finished runs that need nothing from the person (their toast already said how they went). */
+export const CLEAN_FINISHED_JOB_STATES = new Set(["connected", "empty", "cancelled"]);
+
 /**
  * On an account page, failures from other accounts collapse into a one-line
- * summary instead of full cards; everything else stays a card.
+ * summary instead of full cards, and their clean finishes are not shown;
+ * running jobs and anything needing action stay a card.
  */
 export function partitionTrayJobs(jobs, selectedAccountId) {
   const shown = [];
@@ -308,6 +312,7 @@ export function partitionTrayJobs(jobs, selectedAccountId) {
   for (const job of jobs || []) {
     const other = selectedAccountId && job.account_id && job.account_id !== selectedAccountId;
     if (other && FAILED_JOB_STATES.has(job.state)) elsewhere.push(job);
+    else if (other && CLEAN_FINISHED_JOB_STATES.has(job.state) && !isOtherLoginJob(job)) continue;
     else shown.push(job);
   }
   return { shown, elsewhere };
@@ -666,7 +671,7 @@ export function primaryAccountStatus(cov, docCount, coverageStatus = state.cover
     return { cls: "", label: "No coverage" };
   }
   if (st === "on_demand") {
-    return { cls: "ok", label: "On demand" };
+    return { cls: "ok", label: cov.last_check?.checked_at ? "In sync" : "On demand" };
   }
   const duePeriod = cov.expected_close_period_end ? cov.expected_close_period_end.slice(0, 7) : "";
   if (st === "missing") {
@@ -1063,8 +1068,14 @@ export function renderGfmSafe(markdown, { maxTableRows = Infinity } = {}) {
 }
 
 
+/** A finished check that signed in with another account's login (it names those accounts). */
+export function isOtherLoginJob(job) {
+  return Array.isArray(job?.other_accounts) && job.other_accounts.length > 0 && TERMINAL_JOB_STATES.has(job.state);
+}
+
 export function formatJobBadge(job) {
   const st = job.state || "ready";
+  if (isOtherLoginJob(job)) return { cls: "warn", label: "Different login" };
   if (st === "ready" || st === "starting") return { cls: "info", label: "Opening…" };
   if (st === "waiting") {
     if (job.interaction?.kind === "device" || job.runner === "android") {
@@ -1090,7 +1101,12 @@ export function formatJobBadge(job) {
     if (dup > 0) return { cls: "ok", label: `✓ ${dup} already archived` };
     return { cls: "ok", label: "✓ Complete" };
   }
-  if (st === "empty") return { cls: "warn", label: "0 new statements" };
+  if (st === "empty") {
+    // Nothing new is a clean run. Name the count only when every skip was "already on file".
+    const skipped = Array.isArray(job.skipped) ? job.skipped.filter((s) => s && typeof s === "object") : [];
+    const allHeld = skipped.length > 0 && skipped.every((s) => skipReasonLabel(s.reason) === SKIP_LABELS.already_held);
+    return { cls: "ok", label: allHeld ? `✓ ${skipped.length} already on file` : "✓ Nothing new" };
+  }
   if (st === "partial" || st === "partial_triage") return { cls: "warn", label: `⚠ Partial (${job.ingested || 0} archived)` };
   if (st === "cancelled") return { cls: "", label: "Cancelled" };
   return { cls: "err", label: st === "expired" || st === "timed_out" ? "Timed out" : "Failed" };
@@ -1103,7 +1119,7 @@ export function diagnosticsSummaryLine(diagnostics, timingsS) {
   const stage = d.last_stage || d.stage;
   if (stage) parts.push(`Last stage: ${stage}`);
   const steps = Number(d.steps_count ?? (Array.isArray(d.steps) ? d.steps.length : NaN));
-  if (Number.isFinite(steps) && steps > 0) parts.push(`${steps} steps`);
+  if (Number.isFinite(steps) && steps > 0) parts.push(`${steps} ${steps === 1 ? "step" : "steps"}`);
   const total = Number(timingsS?.total);
   if (Number.isFinite(total) && total > 0) parts.push(`${Math.round(total * 10) / 10} s`);
   return parts.join(" · ");
@@ -1770,7 +1786,7 @@ const SKIP_LABELS = {
   pypdf_missing: "could not check the PDF",
 };
 
-function skipReasonLabel(reason) {
+export function skipReasonLabel(reason) {
   const s = String(reason || "").trim();
   const sub = s.match(/^([a-z_]+(?:-[a-z_]+)*:[a-z_]+(?:-[a-z_]+)*)$/);
   if (sub && SKIP_LABELS[sub[1]]) return SKIP_LABELS[sub[1]];

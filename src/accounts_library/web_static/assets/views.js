@@ -673,6 +673,7 @@ function renderAccountHeaderCardHtml(acctId) {
   const cadenceLabel = cov.lag_months ? `${baseCadence} (+${cov.lag_months}m)` : baseCadence;
   const { coveredTo, lastStatement, basis } = formatAccountCoverageMeta(cov);
   const nextDueHtml = accountNextDueHtml(cov);
+  const lastCheckHtml = accountLastCheckHtml(cov);
   const ledgerUrl = externalLedgerUrl();
   const extraMenuItemsHtml = `
     <button type="button" class="sync-menu-item" role="menuitem" id="acct-upload-btn">Upload file…</button>
@@ -693,7 +694,7 @@ function renderAccountHeaderCardHtml(acctId) {
         <span class="badge info desktop-only-badge">${renderFeedDotHtml(cov)}${esc(fmtChannel(acct.channel, acct))}${acct.secondary_channel ? ` + ${esc(fmtChannel(acct.secondary_channel, acct))}` : ""}</span>
       </div>
       <div class="account-header-meta">
-        <span>Covered to <b>${esc(coveredTo)}</b>${basis === "checked" ? ` <span class="cov-basis" title="The portal was checked through this date and had nothing newer than the last statement.">portal checked · nothing new</span>` : ""}${lastStatement ? ` · last statement <b>${esc(lastStatement)}</b>` : ""}</span>
+        ${lastCheckHtml || `<span>Covered to <b>${esc(coveredTo)}</b>${basis === "checked" ? ` <span class="cov-basis" title="The portal was checked through this date and had nothing newer than the last statement.">portal checked · nothing new</span>` : ""}${lastStatement ? ` · last statement <b>${esc(lastStatement)}</b>` : ""}</span>`}
         ${nextDueHtml}
         <span class="desktop-only-meta">Cadence: <b>${esc(cadenceLabel)}</b></span>
         ${docCount > 0 ? (() => { const s = fmtRelativeTime(cov.last_synced_at); return `<span class="desktop-only-meta">Last sync: <b title="${esc(s.title)}">${esc(s.label)}</b></span>`; })() : `<span>Status: <b>No documents yet</b></span>`}
@@ -718,6 +719,18 @@ export function formatDuePeriodLabel(periodEnd, cadence) {
     return `Q${Math.ceil(month / 3)} ${year}`;
   }
   return monthLabel(clean.slice(0, 7));
+}
+
+// An on-demand portal account's last whole-postbox check: everything the portal listed is held.
+export function accountLastCheckHtml(cov) {
+  const st = String(cov?.coverage_status || "").toLowerCase();
+  const check = cov?.last_check;
+  if (st !== "on_demand" || !check || !check.checked_at) return "";
+  const seen = Math.max(0, Number(check.seen) || 0);
+  const fresh = Math.max(0, Number(check.new) || 0);
+  const when = fmtRelativeTime(check.checked_at);
+  const docs = `${seen} of ${seen} ${seen === 1 ? "document" : "documents"} collected`;
+  return `<span class="acct-last-check"><b>✓ In sync with the portal</b> · checked <b title="${esc(when.title)}">${esc(when.label)}</b> · ${esc(docs)}${fresh ? ` · ${esc(String(fresh))} new` : ""}</span>`;
 }
 
 // The next statement this account owes, from the same coverage row as the Sync & Coverage page.
