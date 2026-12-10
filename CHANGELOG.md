@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.60.1] - 2026-12-10
+
+### Fixed
+- The release smoke accepts the caller-scoped MCP write tools: reads must stay read-only, the writes must be exactly the five reviewed tools, and none may be destructive. Code and behaviour are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.60.0`.
+
+## [4.60.0] - 2026-12-10
+
+### Fixed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.59.1`.
+
 ## [4.59.1] - 2026-12-10
 
 ### Fixed

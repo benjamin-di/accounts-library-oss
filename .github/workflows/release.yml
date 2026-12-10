@@ -119,7 +119,12 @@ jobs:
           assert code == 200, (code, body)
           names = {tool["name"] for tool in body["result"]["tools"]}
           assert {"library_status", "library_search", "library_get_document"} <= names, names
-          assert all(tool.get("annotations", {}).get("readOnlyHint") for tool in body["result"]["tools"]), body
+          # Reads stay read-only; the caller-scoped writes are an exact, reviewed set and none is destructive.
+          writes = {"library_create_account", "library_update_account", "library_add_document",
+                    "library_trash_document", "library_restore_document"}
+          hints = {tool["name"]: tool.get("annotations", {}) for tool in body["result"]["tools"]}
+          assert {n for n, a in hints.items() if not a.get("readOnlyHint")} == writes, hints
+          assert not any(a.get("destructiveHint") for a in hints.values()), hints
           print("smoke ok:", sorted(names))
           PY
             [ "$status" = 0 ] || docker logs "$name" >&2
