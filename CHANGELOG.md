@@ -2,6 +2,45 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.64.0] - 2026-12-10
+
+### Added
+- Built-in public institution decoders (`accounts_library.decoders.institutions`) for PayPal (`paypal-activity`), Revolut (`revolut`, `revolut-savings`, `revolut-statement-pdf`), and Deutsche Bank (`deutsche-bank`), alongside the existing IBKR Flex support.
+- `poppler-utils` (`pdftotext`) in the public container image and CI workflow so PDF decoders run out of the box.
+
+### Upgrade
+- Action required: None. All existing decoder names, versions, and catalog IDs are unchanged.
+- Rollback: compatible; install `4.63.0`.
+
+## [4.63.0] - 2026-12-10
+
+### Added
+- English translation lane for foreign-language document sections (`AL_TRANSLATE=1` with `AL_MODEL_BASE_URL` and `AL_MODEL`), keeping originals verbatim and restoring masked numbers in code with strict per-line placeholder and digit checks.
+- Audience-isolated unit cache (`translation_units`), section translations (`section_translations`), and a separate English FTS5 index (`fts_english`, `porter unicode61`) so English queries find foreign-language statements while enforcing document binding visibility.
+- WebUI reader "English" toggle and MCP `language="en"` option on `library_get_document`, labelled as an untrusted machine translation; viewer-scoped translation status in `library_status` and `accounts-library translate` CLI.
+
+### Upgrade
+- Action required: set `AL_TRANSLATE=1`, `AL_MODEL_BASE_URL`, `AL_MODEL`, and the caller key file when enabling translation, then run `accounts-library translate --dry-run` followed by `accounts-library translate` for backfill.
+- Rollback: compatible; install `4.62.0`.
+
+## [4.62.0] - 2026-12-10
+
+### Changed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.61.0`.
+
+## [4.61.0] - 2026-12-10
+
+### Changed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.60.1`.
+
 ## [4.60.1] - 2026-12-10
 
 ### Fixed

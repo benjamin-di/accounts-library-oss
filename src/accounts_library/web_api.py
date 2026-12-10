@@ -90,6 +90,8 @@ from accounts_library.sync_plan import (
     resolve_account_routing_artifacts,
     resolve_artifact_capabilities,
 )
+from accounts_library.translation import LABEL as TRANSLATION_LABEL
+from accounts_library.translation import section_english
 
 try:
     from accounts_library.web_bridge import (  # noqa: F401
@@ -2164,26 +2166,33 @@ def build_web_routes(
                 else None
             )
             archive = store.get_archive_view(person, doc)  # type: ignore[arg-type]
-            return doc, sections, prev_doc, placement, acct_name, archive
+            english = section_english(store, person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+            return doc, sections, prev_doc, placement, acct_name, archive, english
 
         loaded = await anyio.to_thread.run_sync(_load)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc, placement, acct_name, archive = loaded
+        doc, sections, prev_doc, placement, acct_name, archive, english = loaded
         doc_payload = asdict(doc)
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
         if acct_name:
             doc_payload["account_display_name"] = acct_name
         doc_payload["subaccount_ids"] = list(placement.get("subaccount_ids") or ())
         doc_payload["placement_scope"] = str(placement.get("scope") or "none")
-        return _json(
-            {
-                "document": doc_payload,
-                "sections": [asdict(s) for s in sections],
-                "previous_document_id": prev_doc.document_id if prev_doc else None,
-                "archive": archive,
-            }
-        )
+        section_payload = [asdict(s) for s in sections]
+        # Translated sections carry their English (untrusted machine translation) beside the original.
+        for sec in section_payload:
+            if sec["locator"] in english:
+                sec["markdown_en"] = english[sec["locator"]]
+        payload: dict[str, Any] = {
+            "document": doc_payload,
+            "sections": section_payload,
+            "previous_document_id": prev_doc.document_id if prev_doc else None,
+            "archive": archive,
+        }
+        if english:
+            payload["translation_label"] = TRANSLATION_LABEL
+        return _json(payload)
 
     async def _api_document_raw(request: Request) -> Response:
         person, groups, err = _require_actor(request)

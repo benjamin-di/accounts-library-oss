@@ -739,6 +739,11 @@ a.sync-menu-item { text-decoration: none; box-sizing: border-box; }
 }
 .lazy-sec > summary:hover { background: var(--surface-3); }
 .lazy-sec-body { padding: 10px 12px; }
+.sec-english { border: 1px dashed var(--border); border-radius: 8px; margin: 6px 0 10px; background: var(--surface); }
+.sec-english > summary { cursor: pointer; padding: 6px 10px; font-weight: 600; }
+.sec-english-label { padding: 0 10px; font-size: 12px; color: var(--muted); font-style: italic; }
+.sec-english-text { margin: 6px 10px 10px; white-space: pre-wrap; word-break: break-word; font: inherit; }
+.hit-english { font-style: italic; }
 .gfm-trunc-note { margin-top: 6px; padding: 6px 8px; background: var(--bg); border-radius: 6px; }
 .sheet-grid tbody tr:nth-child(even) td { background: rgba(255, 255, 255, 0.015); }
 .sheet-grid tbody tr:hover td { background: rgba(91, 140, 255, 0.08); }

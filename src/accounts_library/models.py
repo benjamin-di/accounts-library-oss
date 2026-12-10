@@ -248,3 +248,5 @@ class SearchHit:
     snippet: str
     rank: float
     ledger_id: str = DEFAULT_LEDGER_ID
+    # "english" when the hit came from the machine-translation index (snippet is English).
+    matched_in: str = "original"

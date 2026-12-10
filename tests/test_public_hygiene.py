@@ -46,10 +46,17 @@ PUBLIC_SRC_FILES = [
     ROOT / "src/accounts_library/store.py",
     ROOT / "src/accounts_library/subaccounts.py",
     ROOT / "src/accounts_library/sync_plan.py",
+    ROOT / "src/accounts_library/translation.py",
     ROOT / "src/accounts_library/web_api.py",
     ROOT / "src/accounts_library/worker.py",
     ROOT / "src/accounts_library/decoders/__init__.py",
     ROOT / "src/accounts_library/decoders/demo.py",
+    ROOT / "src/accounts_library/decoders/institutions/__init__.py",
+    ROOT / "src/accounts_library/decoders/institutions/_common.py",
+    ROOT / "src/accounts_library/decoders/institutions/deutsche_bank.py",
+    ROOT / "src/accounts_library/decoders/institutions/paypal.py",
+    ROOT / "src/accounts_library/decoders/institutions/revolut.py",
+    ROOT / "src/accounts_library/decoders/institutions/revolut_statement_pdf.py",
     ROOT / "src/accounts_library/sources/__init__.py",
     ROOT / "src/accounts_library/sources/base.py",
     ROOT / "src/accounts_library/sources/portfolio_flex.py",
@@ -77,7 +84,12 @@ PUBLIC_DOCS_AND_EXAMPLES = [
 ]
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_deutsche_bank_decoder.py",
     ROOT / "tests/test_extraction_and_decoders.py",
+    ROOT / "tests/test_ibkr_flex_ux.py",
+    ROOT / "tests/test_paypal_decoder.py",
+    ROOT / "tests/test_revolut_decoders.py",
+    ROOT / "tests/test_revolut_statement_pdf_decoder.py",
     ROOT / "tests/test_slice1_oss_prep.py",
     ROOT / "tests/test_slice2_migrations_and_schema.py",
     ROOT / "tests/test_slice3_standalone_and_mcp.py",
@@ -101,6 +113,9 @@ _DENYLIST_B64 = (
     "bGFwdG9wX3J1bm5lcg==",
     "bGFwdG9wLWJyaWRnZQ==",
     "cGl4ZWw=",
+    "YWxpcGF5aGs=",
+    "b2N0b3B1cw==",
+    "c2FudGFuZGVy",
 )
 _USER_FACING_DENYLIST_B64 = ("d2h4MQ==",)
 _WORD_DENYLIST_B64 = (
@@ -246,6 +261,34 @@ def test_public_src_import_closure_and_gitattributes_sync() -> None:
             if cand_file not in public_rels and cand_pkg not in public_rels:
                 missing.append((rel, mod))
     assert not missing, f"Public modules import non-exported accounts_library modules: {missing}"
+
+
+def test_only_approved_public_decoders_are_exported() -> None:
+    """Only the demo and approved public institution decoders may be exported."""
+    from accounts_library.decoders.institutions import PUBLIC_INSTITUTION_DECODERS
+
+    exported_decoder_rels = sorted(
+        p.relative_to(ROOT).as_posix()
+        for p in PUBLIC_SRC_FILES
+        if p.relative_to(ROOT).as_posix().startswith("src/accounts_library/decoders/")
+    )
+    assert exported_decoder_rels == [
+        "src/accounts_library/decoders/__init__.py",
+        "src/accounts_library/decoders/demo.py",
+        "src/accounts_library/decoders/institutions/__init__.py",
+        "src/accounts_library/decoders/institutions/_common.py",
+        "src/accounts_library/decoders/institutions/deutsche_bank.py",
+        "src/accounts_library/decoders/institutions/paypal.py",
+        "src/accounts_library/decoders/institutions/revolut.py",
+        "src/accounts_library/decoders/institutions/revolut_statement_pdf.py",
+    ]
+    assert sorted(spec.name for spec in PUBLIC_INSTITUTION_DECODERS) == [
+        "deutsche-bank",
+        "paypal-activity",
+        "revolut",
+        "revolut-savings",
+        "revolut-statement-pdf",
+    ]
 
 
 def test_demo_cli_seeds_searchable_multidomain_library(

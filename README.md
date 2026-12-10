@@ -132,6 +132,7 @@ To trial the API next to an existing directory feed, add a second Synci source u
 Accounts Library can decode stored statements and feeds into immutable `extraction/1` canonical JSON payloads stored in CAS and indexed in SQLite (`extractions`, `decoder_promotions`).
 
 - **Contract (`extraction/1`):** Pure decoders emit only what a document states — account refs, ordered entries with decimal-string amounts and ISO dates/timestamps, stated opening/closing/interim balances, notes, and optional feed metadata. Reconciliation (`reconcile`) verifies `opening + sum(booked entries) == closing` per account ref and currency; continuity (`continuity`) verifies consecutive statement balances join.
+- **Built-in institution decoders:** Ships with public decoders for **PayPal** (`paypal-activity`, Activity CSV), **Revolut** (`revolut` current CSV, `revolut-savings` savings CSV, and `revolut-statement-pdf` official statement PDFs), and **Deutsche Bank** (`deutsche-bank`, Finanzübersicht PDF), alongside built-in **IBKR Flex** XML extraction (`portfolio_flex_export`) and the synthetic demo CSV decoder (`demo-transactions-csv`). PDF layout decoders require `poppler-utils` (`pdftotext`), included in the published container image.
 - **Append-only store & decode queue:** Ingest enqueues a `decode` job when a document's catalog id matches a registered decoder, or when it has no catalog id and at least one registered decoder defines `detect()`; content detection runs in the decode worker (never under the ingest write lock), stamping a unique match or visibly recording ambiguous/unmatched detection on provenance without decoding. Existing `(source_sha256, decoder, decoder_version)` rows are never overwritten; decoder errors are stored as `failed` rows with a short machine error code (never raw exception text).
 - **Promotion gate:** Only promoted decoder versions are served to consumers. Generate CAS-backed evidence and promote via CLI (evidence is retained in `decoder_evidence` across GC, and promotion refuses stale evidence, missing/mismatched/ungoldened fixtures, unaccepted diffs via `--accept-diff`, or unaccepted findings via `--accept-findings`):
   ```bash
@@ -147,6 +148,15 @@ Accounts Library can decode stored statements and feeds into immutable `extracti
   - Owner JSON API `GET /api/decoders` reports per-catalog-id decode coverage (`decoded`, `pending`, `not_applicable`, `missing`) with document counts, ordered statements first.
   - Internal consumer API `GET /internal/v1/extractions?ledger_id=&consumer=&sha256=` (or `&account_id=&after=<cursor>&limit=`) uses the same bearer auth and account/document scoping as `/internal/bindings`, serves only promoted versions, and resolves `subaccount_id` at read time (marking unmatched documents `unassigned`). Own-account identifiers (`accounts[].iban`, `number`, `holder`) are stripped before serving; transaction content (`description`, `counterparty`, `entries[].meta`) is served as stated because consumers need it (for example, counterparty accounts for transfer matching).
   - **Cursor semantics:** Paging uses an opaque cursor over `(extractions.seq, account_id)` where `seq` is a never-reused `AUTOINCREMENT` sequence, so an old document decoded later still reaches an incremental reader and multi-account bindings never drop across page boundaries. `next_cursor` is always positioned after the last returned item (or echoes the request cursor on an empty page) for tail polling. The cursor covers new extractions; binding moves are visible through `/internal/bindings` (`since`); when `promotion_epoch` changes, re-read from the start.
+
+## English Translation (optional)
+
+Foreign-language sections can get a stored English machine translation, shown beside the original in the reader (an "English" toggle) and indexed in a second full-text table so an English query finds foreign documents (`matched_in: "english"` on a search hit). Originals are never changed and stay the record; every surface labels the English "English (machine translation, may be wrong; the original is the record)", and MCP reads return English only with `library_get_document(english=true)`.
+
+- Only sections that look foreign are sent (any non-Latin script, or more foreign than English function words). Table cells and paragraphs are sent with every number masked as `⟨n⟩`; code restores the numbers, and a unit whose placeholders come back changed keeps its original text.
+- Units are cached by hash, so a repeated line is translated once and a rerun sends nothing already translated.
+- The model is an Anthropic Messages-compatible endpoint. With `AL_TRANSLATE=1` and `AL_MODEL_BASE_URL` set, `serve` runs the lane in the background, one request at a time, under a daily character budget; it pauses on 429/529 and marks a section failed after five failed attempts. `library_status` reports progress under `translation`.
+- `accounts-library translate [--document-id ID] [--retry-failed] [--once] [--dry-run]` runs the same lane in the foreground; `--dry-run` counts the foreign sections and the unique uncached units and characters it would send, without network.
 
 ## Configuration (`AL_*` Environment Variables)
 
@@ -164,6 +174,11 @@ Accounts Library can decode stored statements and feeds into immutable `extracti
 | `AL_OIDC_REQUIRED_GROUP` | `accounts-library` | Required OIDC group claim when OIDC is enabled |
 | `AL_EXTRACTION_URL` | *(unset)* | Optional external OCR/document extractor endpoint (falls back to in-process `pypdf` when unset) |
 | `AL_FETCH_CONFIRMATION_HANDBACK` | `1` | Ask hosted `statement-fetch` sign-in windows to hand mid-run confirmations (e.g. SMS codes) back to the person (`0`/`false`/`off` disables) |
+| `AL_TRANSLATE` | *(unset)* | `1` runs the English translation lane in `serve` (also needs `AL_MODEL_BASE_URL`) |
+| `AL_MODEL_BASE_URL` | *(unset)* | Anthropic Messages-compatible endpoint base URL for translation (`POST {base}/v1/messages`) |
+| `AL_MODEL` | `default` | Model name sent to that endpoint |
+| `AL_MODEL_API_KEY` / `AL_MODEL_KEY_FILE` | *(unset)* / `/run/model-transport/caller.key` | Endpoint key, inline or read from a file (`x-api-key`) |
+| `AL_TRANSLATE_DAILY_CHARS` | `1000000` | Source characters the lane may send per UTC day |
 | `AL_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 ## Security, Privacy & Deployment Notes

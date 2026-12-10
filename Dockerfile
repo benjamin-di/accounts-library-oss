@@ -16,6 +16,7 @@ COPY src ./src
 RUN uv sync --no-dev --no-editable
 
 FROM base AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils=25.03.0-5+deb13u4 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/.venv /app/.venv
 ARG VERSION=3.0.0
 ARG VCS_REF=0000000000000000000000000000000000000000

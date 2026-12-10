@@ -107,6 +107,7 @@ from accounts_library.subaccounts import (
     resolve_subaccounts,
     subaccount_facts,
 )
+from accounts_library.translation import audience_sql as translation_audience_sql
 
 _SQLITE_IN_CHUNK = 500
 
@@ -520,6 +521,36 @@ CREATE TABLE IF NOT EXISTS pending_fetch_windows (
     to_date TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+-- English translation lane (accounts_library.translation). Unit cache keyed by prompt version, audience
+-- (who can read the source) and masked unit, so a reply is reused only within one audience.
+CREATE TABLE IF NOT EXISTS translation_units (
+    unit_hash TEXT PRIMARY KEY,
+    english_masked TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('ok','kept')),
+    model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+-- One row per processed section; rewritten sections get new ids and lose their row by cascade.
+-- 'pending' rows carry per-unit miss counts (unit_misses) between runs; audience is the binding
+-- audience the English was made for (shown only while it still matches).
+CREATE TABLE IF NOT EXISTS section_translations (
+    section_id INTEGER PRIMARY KEY REFERENCES sections(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('translated','not_foreign','failed','pending')),
+    source_sha256 TEXT NOT NULL,
+    markdown_en TEXT NOT NULL DEFAULT '',
+    units_total INTEGER NOT NULL DEFAULT 0,
+    units_kept INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    audience TEXT NOT NULL DEFAULT '',
+    unit_misses TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_section_translations_status ON section_translations(status);
+-- English full-text index; rowid = sections.id. Rows are visible only through a 'translated' row.
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_english USING fts5(body, tokenize='porter unicode61');
 """
 
 _SCHEMA_SQL = """
@@ -5987,6 +6018,8 @@ class LibraryStore:
                                 "UPDATE sections SET title = ?, markdown = ? WHERE id = ?",
                                 ("Statement Summary", summary_md, sr["id"]),
                             )
+                            # Changed text in place: the English translation is stale; the lane redoes it.
+                            conn.execute("DELETE FROM section_translations WHERE section_id = ?", (sr["id"],))
                             doc_sec_changed = True
                     else:
                         new_stitle = humanize_flex_section_name(stitle)
@@ -8801,32 +8834,33 @@ class LibraryStore:
         fts_expr = build_fts_query(query)
         if not fts_expr:
             return []
+        # Both indexes share one filter list; __LOC__ is the matched section's locator column.
         clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
-        params: list[Any] = [highlight_start, highlight_end, fts_expr, lid, who]
+        filter_params: list[Any] = [lid, who]
         if hide_archive_containers:
             clauses.append(f"NOT {self._visible_archive_container_sql()}")
-            params.append(who)
+            filter_params.append(who)
         if account_id:
             clauses.append("b.account_id = ?")
-            params.append(account_id)
+            filter_params.append(account_id)
         if provider:
             clauses.append("d.provider = ?")
-            params.append(provider)
+            filter_params.append(provider)
         if artifact_family:
             clauses.append("d.artifact_family = ?")
-            params.append(artifact_family)
+            filter_params.append(artifact_family)
         if covers is not None:
             if not is_month_key(covers):
                 return []
             clauses.append(_COVERS_MONTH_SQL)
-            params.extend([covers, covers, covers])
+            filter_params.extend([covers, covers, covers])
         if exclude_synci:
             clauses.append("d.artifact_family != 'synci_capture'")
         else:
             clauses.append(
                 f"""(
                     d.artifact_family != 'synci_capture'
-                    OR fts_chunks.locator != 'accounts'
+                    OR __LOC__ != 'accounts'
                     OR d.document_id = (
                         SELECT d2.document_id
                         FROM documents d2
@@ -8841,11 +8875,27 @@ class LibraryStore:
                     )
                 )"""
             )
-            params.append(who)
+            filter_params.append(who)
+        where = " AND ".join(clauses)
+        original_where = where.replace("__LOC__", "fts_chunks.locator")
+        english_where = where.replace("__LOC__", "s.locator")
         # 101 lets a 100-hit caller detect that more matches exist.
         safe_limit = max(1, min(int(limit), 101))
-        params.append(safe_limit)
+        params: list[Any] = [
+            highlight_start,
+            highlight_end,
+            fts_expr,
+            *filter_params,
+            highlight_start,
+            highlight_end,
+            fts_expr,
+            *filter_params,
+            safe_limit,
+        ]
         with self._read_conn() as conn:
+            # The English index (machine translations of foreign sections) is searched with the same
+            # query and filters; a section matching in both counts once with its best bm25. English
+            # made for a different audience (the binding changed since) is not shown.
             rows = conn.execute(
                 f"""
                 WITH matched AS (
@@ -8853,20 +8903,43 @@ class LibraryStore:
                            d.title, d.filename, d.period_label, fts_chunks.locator,
                            snippet(fts_chunks, 1, ?, ?, '...', 24) AS snippet,
                            bm25(fts_chunks) AS rank,
-                           fts_chunks.rowid AS chunk_rowid
+                           fts_chunks.rowid AS chunk_rowid,
+                           0 AS src
                     FROM fts_chunks
                     JOIN documents d ON d.document_id = fts_chunks.document_id
                     JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-                    WHERE fts_chunks MATCH ? AND {' AND '.join(clauses)}
+                    WHERE fts_chunks MATCH ? AND {original_where}
+                    UNION ALL
+                    SELECT d.document_id, d.ledger_id, b.account_id, b.owner_scope, d.provider, d.artifact_family,
+                           d.title, d.filename, d.period_label, s.locator,
+                           snippet(fts_english, 0, ?, ?, '...', 24) AS snippet,
+                           bm25(fts_english) AS rank,
+                           fts_english.rowid AS chunk_rowid,
+                           1 AS src
+                    FROM fts_english
+                    JOIN section_translations st ON st.section_id = fts_english.rowid AND st.status = 'translated'
+                    JOIN sections s ON s.id = fts_english.rowid
+                    JOIN documents d ON d.document_id = s.document_id
+                    JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+                    WHERE fts_english MATCH ? AND st.audience = {translation_audience_sql('b')}
+                      AND {english_where}
+                ),
+                per_section AS (
+                    SELECT *,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY document_id, locator ORDER BY rank, src, chunk_rowid
+                           ) AS loc_rn
+                    FROM matched
                 ),
                 ranked AS (
                     SELECT document_id, ledger_id, account_id, owner_scope, provider, artifact_family,
-                           title, filename, period_label, locator, snippet, rank,
-                           ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY rank, chunk_rowid) AS doc_rn
-                    FROM matched
+                           title, filename, period_label, locator, snippet, rank, src,
+                           ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY rank, src, chunk_rowid) AS doc_rn
+                    FROM per_section
+                    WHERE loc_rn = 1
                 )
                 SELECT document_id, ledger_id, account_id, owner_scope, provider, artifact_family,
-                       title, filename, period_label, locator, snippet, rank
+                       title, filename, period_label, locator, snippet, rank, src
                 FROM ranked
                 WHERE doc_rn = 1
                 ORDER BY rank, document_id
@@ -8888,6 +8961,7 @@ class LibraryStore:
                     locator=r["locator"],
                     snippet=r["snippet"] or "",
                     rank=float(r["rank"]),
+                    matched_in="english" if int(r["src"]) else "original",
                 )
                 for r in rows
             ]

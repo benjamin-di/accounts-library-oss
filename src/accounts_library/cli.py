@@ -37,6 +37,7 @@ from accounts_library.mcp_server import (
 from accounts_library.models import DEFAULT_LEDGER_ID
 from accounts_library.pins import PinnedDocumentError
 from accounts_library.store import LibraryStore, default_oidc_required_group
+from accounts_library.translation import TranslateConfig, TranslationLane, run_translation_loop
 from accounts_library.web_api import build_web_routes
 
 try:
@@ -205,8 +206,11 @@ def create_app(
     laptop_bridge: Any = None,
     android_bridge: Any = None,
     job_poll_seconds: float = 3.0,
+    translate_config: TranslateConfig | None = None,
+    translate_transport: Any = None,
 ) -> Any:
     resolved_auth_mode = resolve_auth_mode(auth_mode)
+    resolved_translate = translate_config if translate_config is not None else TranslateConfig.from_env()
     resolved_dir = Path(data_dir or os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
     resolved_extraction_url = (
         extraction_url if extraction_url is not None else os.environ.get("AL_EXTRACTION_URL", "")
@@ -324,6 +328,7 @@ def create_app(
         sync_task: asyncio.Task[None] | None = None
         poller_task: asyncio.Task[None] | None = None
         trash_task: asyncio.Task[None] | None = None
+        translate_task: asyncio.Task[None] | None = None
         async with AsyncExitStack() as stack:
             # Before the feed loop starts: any collector run still "running" was cut off by a restart.
             try:
@@ -367,6 +372,15 @@ def create_app(
                     )
                 )
             trash_task = asyncio.create_task(run_trash_retention_loop(store, stop_event=stop_event))
+            if resolved_translate.enabled:
+                translate_task = asyncio.create_task(
+                    run_translation_loop(
+                        store,
+                        resolved_translate,
+                        stop_event=stop_event,
+                        transport=translate_transport,
+                    )
+                )
             if job_poller is not None:
                 poller_task = asyncio.create_task(
                     job_poller.run_loop(stop_event, poll_seconds=job_poll_seconds)
@@ -377,7 +391,7 @@ def create_app(
                 stop_event.set()
                 if job_poller is not None:
                     job_poller.notify()
-                for task in (worker_task, decode_task, sync_task, poller_task, trash_task):
+                for task in (worker_task, decode_task, sync_task, poller_task, trash_task, translate_task):
                     if task is not None:
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
@@ -563,6 +577,59 @@ def _cmd_requirements(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_translate(args: argparse.Namespace) -> int:
+    """Run the translation lane in the foreground (``serve`` runs the same lane when AL_TRANSLATE=1)."""
+    import time
+
+    from accounts_library.translation import lane_status
+
+    store = LibraryStore(args.data_dir)
+    config = TranslateConfig.from_env()
+    if args.status:
+        print(json.dumps(lane_status(store, config), indent=2))
+        return 0
+    if args.dry_run:
+        report = TranslationLane(store, config).dry_run(args.document_id)
+        if args.retry_failed:
+            with store._read_conn() as conn:
+                report["failed_sections"] = int(
+                    conn.execute("SELECT COUNT(*) FROM section_translations WHERE status = 'failed'").fetchone()[0]
+                )
+        print(json.dumps(report, indent=2))
+        return 0
+    if not config.enabled:
+        # Same switch as the background lane: nothing is sent unless both are set.
+        print(
+            "Translation is off: set AL_TRANSLATE=1 and AL_MODEL_BASE_URL to send (--dry-run counts without sending).",
+            file=sys.stderr,
+        )
+        return 2
+    lane = TranslationLane(store, config)
+    try:
+        if args.retry_failed:
+            print(json.dumps({"reset_failed_sections": lane.retry_failed(args.document_id)}))
+        totals: dict[str, int] = {}
+        while True:
+            result = lane.run(document_id=args.document_id)
+            for key, val in result.counts.items():
+                totals[key] = totals.get(key, 0) + val
+            print(json.dumps({"state": result.state, "wait_seconds": round(result.wait_seconds), **result.counts}))
+            if result.state == "busy":
+                print(
+                    "another translation lane (the server's background lane or another run) is sending; "
+                    f"try again in {round(result.wait_seconds)}s",
+                    file=sys.stderr,
+                )
+                return 3
+            if result.state == "idle" or args.once:
+                break
+            time.sleep(max(1.0, result.wait_seconds))
+        print(json.dumps({"totals": totals}))
+    finally:
+        lane.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="accounts-library")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -737,6 +804,29 @@ def main(argv: list[str] | None = None) -> int:
     p_reindex.add_argument("--account-id", default=None, help="Optional account_id filter")
     p_reindex.add_argument("--document-id", action="append", default=[], help="Optional document_id filter (repeatable)")
     p_reindex.add_argument("--dry-run", action="store_true", help="Report matched documents without modifying SQLite")
+
+    p_translate = sub.add_parser(
+        "translate",
+        help="Translate foreign-language sections to English in the foreground (machine translation lane)",
+    )
+    p_translate.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+    p_translate.add_argument("--document-id", default=None, help="Only this document's sections")
+    p_translate.add_argument("--retry-failed", action="store_true", help="Reset failed sections to pending first")
+    p_translate.add_argument(
+        "--once",
+        action="store_true",
+        help="Stop at the first pause, backoff or budget stop instead of waiting it out",
+    )
+    p_translate.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Count foreign sections and the unique uncached units/characters that would be sent (no network)",
+    )
+    p_translate.add_argument(
+        "--status",
+        action="store_true",
+        help="Print lane figures: section counts, units cached, characters sent today and the daily budget",
+    )
 
     p_demo = sub.add_parser(
         "demo",
@@ -1032,6 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(summary, indent=2))
         return 0
+    if args.cmd == "translate":
+        return _cmd_translate(args)
     if args.cmd == "demo":
         actor = validate_actor_slug(args.user)
         summary = seed_demo_library(args.data_dir, actor=actor)

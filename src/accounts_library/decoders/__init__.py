@@ -276,11 +276,13 @@ def is_statement_catalog_id(
 
 
 def build_default_registry() -> DecoderRegistry:
-    """Build a registry populated with public demo decoders and any installed private decoders."""
+    """Build a registry populated with public decoders and any installed private decoders."""
     from accounts_library.decoders.demo import DEMO_DECODER
+    from accounts_library.decoders.institutions import register_institution_decoders
 
     reg = DecoderRegistry()
     reg.register(DEMO_DECODER)
+    register_institution_decoders(reg)
     priv_mod = _load_private_module()
     if priv_mod is not None:
         register_fn = getattr(priv_mod, "register_private_decoders", None)

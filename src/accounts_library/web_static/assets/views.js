@@ -2980,6 +2980,7 @@ export async function runSearch(query) {
         <div>
           <div><b>${esc(humanizeDocTitle(h))}</b> <span class="acct-meta">${esc(acctNameById.get(h.account_id) || h.account_id)}</span></div>
           <div class="acct-meta">${esc(h.snippet).replace(/\x01/g, '<mark class="hit-mark">').replace(/\x02/g, "</mark>")}</div>
+          ${h.matched_in === "english" ? `<div class="acct-meta hit-english">Matched in English (machine translation, may be wrong; the original is the record)</div>` : ""}
         </div>
         ${h.period_label ? `<span class="badge">${esc(h.period_label)}</span>` : ""}
       </a>`

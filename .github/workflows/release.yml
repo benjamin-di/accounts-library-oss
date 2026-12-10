@@ -79,6 +79,7 @@ jobs:
               set -e
               [ "$(id -u)" = 1000 ]
               python -c "import accounts_library.cli, accounts_library.store, accounts_library.web_api, accounts_library.mcp_server"
+              command -v pdftotext >/dev/null
               accounts-library --help >/dev/null' || return 1
             docker run -d --name "$name" --network none "${hardened[@]}" \
               -e AL_ALLOWED_PERSONS=alice \

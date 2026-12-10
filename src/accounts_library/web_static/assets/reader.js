@@ -816,10 +816,16 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   const totalSectionChars = sections.reduce((sum, s) => sum + String(s.markdown || "").length, 0);
   const lazySections = sections.length > 3 && totalSectionChars > 60000;
   const needleLower = highlightTerm.trim().toLowerCase();
+  const translationLabel = String(data.translation_label || "English (machine translation, may be wrong; the original is the record)");
+  // English is untrusted machine output: shown as escaped plain text beside the original, never as HTML.
+  const englishToggleHtml = (sec) =>
+    typeof sec.markdown_en === "string" && sec.markdown_en
+      ? `<details class="sec-english"><summary>English</summary><div class="sec-english-label">${esc(translationLabel)}</div><pre class="sec-english-text">${esc(sec.markdown_en)}</pre></details>`
+      : "";
   const renderSectionHtml = (sec, { capRows = lazySections ? 250 : Infinity } = {}) => {
     let html = renderGfmSafe(sec.markdown, { maxTableRows: capRows });
     if (needleLower.length >= 2) html = highlightTermsInHtml(html, highlightTerm);
-    return html;
+    return englishToggleHtml(sec) + html;
   };
 
   let bodyHtml = "";
