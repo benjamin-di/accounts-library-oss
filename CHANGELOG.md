@@ -2,6 +2,80 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.59.1] - 2026-12-10
+
+### Fixed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.59.0`.
+
+## [4.59.0] - 2026-12-10
+
+### Added
+- `accounts-library decoders compare <account_id> [--month YYYY-MM]` reports where an official statement's extraction and the export or feed extractions of the same account disagree (`only_official`, `only_export`, `closing_differs`, `no_export`).
+- Coverage marks a period `proven` (`proven: true`, `summary.proven_count`) when its decoded statements reconcile and open at the previous statement's closing.
+- `accounts-library subaccounts <account_id> --suggest [--out FILE]` proposes sub-accounts for the accounts promoted extractions state that no declaration takes; nothing is applied.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.58.1`.
+
+## [4.58.1] - 2026-12-10
+
+### Fixed
+- Maintenance release for private web modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.58.0`.
+
+## [4.58.0] - 2026-12-09
+
+### Fixed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.57.3`.
+
+## [4.57.3] - 2026-12-09
+
+### Fixed
+- Maintenance release for private web modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.57.2`.
+
+## [4.57.2] - 2026-12-09
+
+### Fixed
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `4.56.1`.
+
+## [4.56.1] - 2026-12-09
+
+### Fixed
+- Maintenance release for private web modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.56.0`.
+
+## [4.56.0] - 2026-12-09
+
+### Added
+- Maintenance release for private decoder modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v4.55.0`.
+
 ## [4.55.0] - 2026-12-09
 
 ### Added

@@ -65,6 +65,24 @@ from accounts_library.worker import (
 
 DEFAULT_OIDC_REQUIRED_GROUP = "accounts-library"
 VALID_AUTH_MODES = frozenset({"oidc", "single-user"})
+# The MCP SDK caps Streamable HTTP bodies at 4 MiB, i.e. ~3 MB of base64 file. Allow the
+# full 32 MiB upload (4/3 base64 growth, JSON escaping and envelope), matching the gateway ceiling.
+MCP_REQUEST_BODY_BYTES = 72 * 1024 * 1024
+
+
+def _raise_mcp_request_body_limit(mcp_app: Any) -> None:
+    """Lift the SDK request-body cap once the MCP lifespan has created its session manager.
+
+    FastMCP does not forward ``max_request_body_size``; set the SDK's own fields so its
+    bounded reader, authentication and dispatch stay intact.
+    """
+    endpoint = next(route.endpoint for route in mcp_app.routes if getattr(route, "path", None) == "/mcp")
+    manager = getattr(endpoint, "session_manager", None)
+    reader = getattr(manager, "asgi_app", None)
+    if manager is None or not hasattr(manager, "max_request_body_size") or not hasattr(reader, "max_body_size"):
+        raise RuntimeError("The MCP HTTP transport changed; requalify its request-size configuration.")
+    manager.max_request_body_size = MCP_REQUEST_BODY_BYTES
+    reader.max_body_size = MCP_REQUEST_BODY_BYTES
 log = logging.getLogger("accounts_library.cli")
 
 
@@ -314,6 +332,7 @@ def create_app(
                 log.warning("could not close interrupted collector runs", exc_info=True)
             if hasattr(mcp_app, "lifespan"):
                 await stack.enter_async_context(mcp_app.lifespan(app))
+                _raise_mcp_request_body_limit(mcp_app)
             if relay is not None and hasattr(relay, "lifespan"):
                 await stack.enter_async_context(relay.lifespan())
             for warmable in (relay_caps, resolved_laptop_bridge, resolved_android_bridge):
@@ -438,6 +457,22 @@ def _cmd_subaccounts(args: argparse.Namespace) -> int:
 
     store = LibraryStore(args.data_dir)
     account_id, ledger_id = args.account_id, args.ledger_id
+    if args.suggest:
+        from accounts_library.decode_service import account_promoted_extractions
+        from accounts_library.subaccounts import suggest_subaccounts
+
+        current = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
+        result = suggest_subaccounts(current, account_promoted_extractions(store, account_id, ledger_id=ledger_id))
+        if args.out:
+            # The full declaration (declared + proposed, unmasked) for review and `--set`; private to the operator.
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)  # an existing file keeps its mode under O_CREAT: tighten it first
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps({"subaccounts": result["subaccounts"]}, indent=2) + "\n")
+        printed = {"account_id": account_id, "placed": result["placed"], "ambiguous": len(result["ambiguous"]),
+                   "proposals": [mask_subaccount_refs(s) | {"statements": s["statements"]} for s in result["proposals"]]}
+        print(json.dumps(printed, indent=2))
+        return 0
     try:
         if args.set:
             text = sys.stdin.read() if args.set == "-" else Path(args.set).read_text(encoding="utf-8")
@@ -635,7 +670,10 @@ def main(argv: list[str] | None = None) -> int:
     subs_mode.add_argument("--clear", action="store_true", help="Remove all sub-accounts and assignments from the account")
     subs_mode.add_argument("--assign", nargs="+", metavar="DOC_ID", help="Assign documents to sub-accounts (requires --to)")
     subs_mode.add_argument("--unassign", nargs="+", metavar="DOC_ID", help="Remove explicit sub-account assignments")
+    subs_mode.add_argument("--suggest", action="store_true",
+                           help="Propose sub-accounts from the accounts the promoted extractions state (changes nothing)")
     p_subs.add_argument("--to", nargs="+", metavar="SUB_ID", help="Target sub-account IDs for --assign")
+    p_subs.add_argument("--out", metavar="FILE", help="With --suggest: write declared + proposed sub-accounts (for --set)")
     p_subs.add_argument("--ledger-id", default="financial")
     p_subs.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
@@ -752,6 +790,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_dec_prom.add_argument("--by", dest="promoted_by", default="cli", help="Actor recorded on the promotion")
     p_dec_prom.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_dec_cmp = decoders_sub.add_parser(
+        "compare",
+        help="Compare an account's official statement extractions with its export and feed extractions (findings only)",
+    )
+    p_dec_cmp.add_argument("account_id", help="Account to compare")
+    p_dec_cmp.add_argument("--month", default=None, help="Only statements whose period touches YYYY-MM")
+    p_dec_cmp.add_argument("--ledger-id", default="financial")
+    p_dec_cmp.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
     p_dec_stamp = decoders_sub.add_parser(
         "stamp",
@@ -1007,6 +1054,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "decoders":
         store = LibraryStore(args.data_dir)
+        if args.decoders_cmd == "compare":
+            from accounts_library.decode_service import account_promoted_extractions
+            from accounts_library.official_vs_export import compare
+
+            own = account_promoted_extractions(store, args.account_id, ledger_id=args.ledger_id, month=args.month)
+            officials = sorted((p for p in own if p.get("source_kind") == "official"),
+                               key=lambda p: str((p.get("period") or {}).get("end") or ""))
+            others = [p for p in account_promoted_extractions(store, args.account_id, ledger_id=args.ledger_id,
+                                                              same_provider=True)
+                      if p.get("source_kind") != "official"]
+            report = [{"official": p["source_sha256"], "decoder": p["decoder"], "period": p["period"],
+                       "findings": compare(p, others)} for p in officials]
+            print(json.dumps({"account_id": args.account_id, "statements": report,
+                              "findings": sum(len(r["findings"]) for r in report)}, indent=2))
+            return 0
         if args.decoders_cmd == "list":
             summary = list_decoder_registry_status(store, ledger_id=args.ledger_id)
             print(json.dumps(summary, indent=2))

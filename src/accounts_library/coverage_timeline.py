@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import Any, Literal
@@ -628,6 +628,7 @@ class PeriodCell:
     other_count: int = 0
     families: tuple[str, ...] = ()
     missing_artifacts: tuple[str, ...] = ()
+    proven: bool = False  # on file, and its decoded statements reconcile and join the previous period
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -641,6 +642,8 @@ class PeriodCell:
             out["families"] = list(self.families)
         if self.missing_artifacts:
             out["missing_artifacts"] = list(self.missing_artifacts)
+        if self.proven:
+            out["proven"] = True
         return out
 
 
@@ -1243,6 +1246,19 @@ def compute_period_coverage(
     )
 
 
+def mark_proven(timeline: AccountCoverageTimeline, proven_periods: Iterable[str]) -> AccountCoverageTimeline:
+    """Flag the on-file periods whose decoded statements reconcile and join the previous period's
+    closing: balances prove no movement is missing, beyond the collector's word."""
+    proven = set(proven_periods or ())
+    if not proven:
+        return timeline
+    cells = tuple(replace(c, proven=True) if c.period in proven and c.state in (PeriodState.ON_FILE, PeriodState.SYNCI_ONLY)
+                  else c for c in timeline.periods)
+    summary = dict(timeline.summary)
+    summary["proven_count"] = sum(1 for c in cells if c.proven)
+    return replace(timeline, periods=cells, summary=summary)
+
+
 SUBACCOUNT_GROUP_THRESHOLD = 4
 _KIND_LABELS: dict[str, str] = {
     "cash": "Cash",
@@ -1322,8 +1338,12 @@ def compute_account_coverage_grid(
     today: date | None = None,
     rolling_backfill_days: int = STANDARD_BACKFILL_DAYS,
     expected_due_period: str | None = None,
+    proven_periods: Mapping[str, Iterable[str]] | None = None,
 ) -> dict[str, Any]:
     """Build the canonical server-computed coverage timeline + thin UI grid payload for one account.
+
+    `proven_periods` maps a sub-account id (``""`` for the whole account) to the periods its decoded
+    statements prove (see `mark_proven`).
 
     - Accounts with ``account_subaccounts`` emit ``mode="subaccounts"`` with one row per sub-account
       (grouped by ``kind`` when >4 buckets, preserving dual-filter IDs) plus an optional
@@ -1348,6 +1368,8 @@ def compute_account_coverage_grid(
         rolling_backfill_days=rolling_backfill_days,
         expected_due_period=expected_due_period,
     )
+    proven_map = {str(k): set(v) for k, v in (proven_periods or {}).items()}
+    base_tl = mark_proven(base_tl, proven_map.get("", ()))
     out = base_tl.to_dict()
     cadence = base_tl.cadence
     on_demand = cadence in NON_PERIODIC_CADENCES or cadence not in PERIODIC_CADENCES
@@ -1423,6 +1445,7 @@ def compute_account_coverage_grid(
             expected_due_period=expected_due_period,
             evidence_mode=sub_ev,
         )
+        stl = mark_proven(stl, proven_map.get(sid, ()))
         sub_tl_by_id[sid] = stl
         for c in stl.periods:
             if c.doc_count > 0 or c.synci_count > 0:

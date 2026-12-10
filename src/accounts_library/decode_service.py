@@ -10,7 +10,8 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from accounts_library.cas import validate_sha256
@@ -1653,3 +1654,154 @@ def list_extractions_internal(
         "has_more": has_more,
         "promotion_epoch": promotion_epoch,
     }
+
+
+def account_promoted_extractions(store: LibraryStore, account_id: str, *, ledger_id: str = DEFAULT_LEDGER_ID,
+                                 month: str | None = None, same_provider: bool = False,
+                                 source_kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """The promoted extraction of every active document bound to an account (operator view), optionally
+    only documents whose stated period touches `month` (YYYY-MM). With `same_provider`, also every other
+    account of the same provider in the ledger (an official statement can state several of them)."""
+    promoted = get_promoted_versions(store)
+    if not promoted:
+        return []
+    lid = ledger_id.strip().lower()
+    with store._read_conn() as conn:
+        accounts = [account_id.strip()]
+        if same_provider:
+            row = conn.execute("SELECT provider FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                               (account_id.strip(), lid)).fetchone()
+            if row is not None and row["provider"]:
+                accounts = [r["account_id"] for r in conn.execute(
+                    "SELECT account_id FROM accounts WHERE ledger_id = ? AND provider = ?", (lid, row["provider"]))]
+        marks = ",".join("?" for _ in accounts)
+        rows = conn.execute(
+            f"""
+            SELECT DISTINCT d.source_sha256, e.decoder, e.decoder_version, e.payload_sha256
+            FROM document_bindings b
+            JOIN documents d ON d.document_id = b.document_id
+            JOIN extractions e ON e.source_sha256 = d.source_sha256
+            WHERE b.is_active = 1 AND b.ledger_id = ? AND b.account_id IN ({marks}) AND e.status = 'decoded'
+            """,
+            (lid, *accounts),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    kinds_by_decoder: dict[str, str] = {}
+    if source_kinds is not None:
+        kinds_by_decoder = {spec.name: spec.source_kind for spec in get_default_registry().latest_specs()}
+    for r in rows:
+        pinfo = promoted.get(str(r["decoder"]))
+        if pinfo is None or int(pinfo["decoder_version"]) != int(r["decoder_version"]):
+            continue
+        if source_kinds is not None and kinds_by_decoder.get(str(r["decoder"])) not in source_kinds:
+            continue  # decided from the registry, before any payload is read
+        payload = load_extraction_payload(store, str(r["payload_sha256"]))
+        period = payload.get("period") or {}
+        if month and not (str(period.get("start") or "")[:7] <= month <= str(period.get("end") or "")[:7]):
+            continue
+        out.append(payload)
+    return out
+
+
+def proven_periods(store: LibraryStore, account_id: str, *, ledger_id: str = DEFAULT_LEDGER_ID,
+                   subaccounts: Sequence[Mapping[str, Any]] = ()) -> dict[str, set[str]]:
+    """Months the account's decoded official statements prove, per sub-account (``""``: the whole account).
+
+    Statements are grouped by the account they state (IBAN or number, else the statement's own ref;
+    product, section, currency). A statement is joined when its booked entries take its stated opening
+    to its stated closing and that opening equals the closing stated for the day before (or, as some
+    providers date it, the same day). A statement that states only a closing (an account without
+    movements) is a statement whose opening is its closing. An account's first statement joins only
+    when it opens at zero (a new account); otherwise it proves nothing and blocks nothing. A month is
+    proven for an account when joined statements cover every day of it, and for the whole account when
+    every account expected in it proves it: an account is expected in the months from its first
+    statement to its last, except a gap between a zero closing and a zero opening (an emptied account
+    with no statement).
+    """
+    from accounts_library.extraction import reconcile
+
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    for payload in account_promoted_extractions(store, account_id, ledger_id=ledger_id, source_kinds=("official",)):
+        recon = {(r["account_ref"], r["currency"]): r["ok"] for r in reconcile(payload)}
+        period_start = str((payload.get("period") or {}).get("start") or "")
+        for acc in payload.get("accounts") or ():
+            bal = {b["kind"]: b for b in payload.get("balances") or ()
+                   if b.get("account_ref") == acc["ref"] and b.get("kind") in ("opening", "closing")}
+            if "closing" not in bal:
+                continue
+            closing = Decimal(str(bal["closing"]["amount"]))
+            c_day = str(bal["closing"]["date"])
+            if "opening" in bal:
+                o_day, opening = str(bal["opening"]["date"]), Decimal(str(bal["opening"]["amount"]))
+                ok = bool(recon.get((acc["ref"], acc["currency"]), False))
+            else:
+                moved = any(e.get("account_ref") == acc["ref"] and e.get("status") == "booked"
+                            for e in payload.get("entries") or ())
+                o_day, opening, ok = (period_start or c_day), closing, not moved
+            name = str(acc.get("iban") or acc.get("number") or "") or f"ref:{acc.get('ref')}"
+            ident = (name, str(acc.get("product") or ""), str(acc.get("section") or ""), str(acc.get("currency") or ""))
+            group = groups.setdefault(ident, {"acc": acc, "closings": {}, "statements": []})
+            group["closings"].setdefault(c_day, set()).add(closing)
+            group["statements"].append((o_day, c_day, opening, closing, ok))
+
+    proven_by_group: dict[tuple[str, ...], set[str]] = {}
+    expected_by_group: dict[tuple[str, ...], set[str]] = {}
+    for ident, group in groups.items():
+        rows = sorted(group["statements"])
+        days_ok: set[str] = set()
+        for idx, (o_day, c_day, opening, _closing, ok) in enumerate(rows):
+            day_before = (date.fromisoformat(o_day) - timedelta(days=1)).isoformat()
+            stated = group["closings"].get(day_before, set()) | group["closings"].get(o_day, set())
+            earlier = [r for r in rows[:idx] if r[1] < o_day]
+            if stated:
+                joins = opening in stated
+            else:  # nothing closes the day before: a new account, or one back after an empty spell
+                joins = opening == 0 and (not earlier or earlier[-1][3] == 0)
+            if ok and joins:
+                day = date.fromisoformat(o_day)
+                while day.isoformat() <= c_day:
+                    days_ok.add(day.isoformat())
+                    day += timedelta(days=1)
+        proven_by_group[ident] = {ym for ym in {d[:7] for d in days_ok} if _whole_month(ym, days_ok)}
+        covered = set().union(*(_months_between(o, c) for o, c, *_ in rows))
+        lo, hi = min(covered), max(covered)
+        expected = _months_between(lo + "-01", hi + "-01")
+        for prev, nxt in zip(rows, rows[1:], strict=False):  # an emptied account with no statement
+            if prev[3] == 0 and nxt[2] == 0:
+                expected -= _months_between(prev[1], nxt[0]) - _months_between(prev[0], prev[1]) \
+                    - _months_between(nxt[0], nxt[1])
+        first_o, _c, first_open, *_ = rows[0]
+        if first_open != 0 and first_o[:7] not in proven_by_group[ident]:
+            expected.discard(first_o[:7])  # nothing before it to join: unknown, not a break
+        expected_by_group[ident] = expected
+
+    def every_account_proves(idents: list[tuple[str, ...]]) -> set[str]:
+        candidates = set().union(*(proven_by_group[i] for i in idents)) if idents else set()
+        return {ym for ym in candidates if all(ym in proven_by_group[i] for i in idents if ym in expected_by_group[i])}
+
+    out: dict[str, set[str]] = {}
+    if subaccounts:
+        by_sub: dict[str, list[tuple[str, ...]]] = {}
+        for ident in groups:
+            sub = resolve_extraction_account_subaccount(subaccounts, groups[ident]["acc"])
+            if sub:
+                by_sub.setdefault(sub, []).append(ident)
+        out = {sub: every_account_proves(idents) for sub, idents in by_sub.items()}
+    out[""] = every_account_proves(list(groups))
+    return out
+
+
+def _whole_month(ym: str, days: set[str]) -> bool:
+    y, m = int(ym[:4]), int(ym[5:7])
+    first = date(y, m, 1)
+    nxt = date(y + (m == 12), m % 12 + 1, 1)
+    return all((first + timedelta(days=i)).isoformat() in days for i in range((nxt - first).days))
+
+
+def _months_between(start: str, end: str) -> set[str]:
+    y, m = int(start[:4]), int(start[5:7])
+    out = set()
+    while f"{y:04d}-{m:02d}" <= end[:7]:
+        out.add(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out

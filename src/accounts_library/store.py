@@ -51,6 +51,7 @@ from accounts_library.models import (
     ACCOUNT_OWNER_SCOPES,
     CONSUMER_READABLE_SCOPES,
     DEFAULT_LEDGER_ID,
+    VALID_ACCOUNT_STATUSES,
     VALID_ACCOUNTING_ROLES,
     VALID_COVERAGE_MARK_STATES,
     VALID_OWNER_SCOPES,
@@ -6724,6 +6725,64 @@ class LibraryStore:
                 (clean_id, lid),
             ).fetchone()
         return dict(updated) if updated is not None else {}
+
+    def update_account_metadata(
+        self,
+        account_id: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        display_name: str | None = None,
+        institution: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        """Update selected account metadata fields (`display_name`, `institution`, `status`) without clobbering others."""
+        clean_id = (account_id or "").strip()
+        lid = ledger_id.strip().lower()
+        updates: list[str] = []
+        params: list[Any] = []
+        if display_name is not None:
+            clean_name = display_name.strip()
+            if not clean_name:
+                raise ValueError("display_name must not be empty.")
+            updates.append("display_name = ?")
+            params.append(clean_name)
+        if institution is not None:
+            clean_inst = institution.strip()
+            if not clean_inst:
+                raise ValueError("institution must not be empty.")
+            updates.append("institution = ?")
+            params.append(clean_inst)
+        if status is not None:
+            clean_status = status.strip().lower()
+            if clean_status not in VALID_ACCOUNT_STATUSES:
+                raise ValueError(
+                    f"Invalid account status: {status!r}; expected one of {sorted(VALID_ACCOUNT_STATUSES)}."
+                )
+            updates.append("status = ?")
+            params.append(clean_status)
+            if clean_status == "active":
+                updates.append("closed_on = NULL")
+        now = utc_now_iso()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                (clean_id, lid),
+            ).fetchone()
+            if row is None:
+                raise KeyError(clean_id)
+            if updates:
+                updates.append("updated_at = ?")
+                params.extend([now, clean_id, lid])
+                conn.execute(
+                    f"UPDATE accounts SET {', '.join(updates)} WHERE account_id = ? AND ledger_id = ?",
+                    params,
+                )
+                updated = conn.execute(
+                    "SELECT * FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                    (clean_id, lid),
+                ).fetchone()
+                return dict(updated) if updated is not None else {}
+            return dict(row)
 
     def list_accounts(
         self,

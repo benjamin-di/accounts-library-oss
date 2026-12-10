@@ -28,8 +28,6 @@ from accounts_library.catalog import AccountsCatalog, RoutingRule
 from accounts_library.channels import (
     BRIDGE_CHANNELS,
     MANUAL_CHANNELS,
-    NON_PRIMARY_CHANNELS,
-    RUNNER_DELIVERY_CHANNELS,
 )
 from accounts_library.decode_service import (
     InvalidExtractionCursorError,
@@ -46,12 +44,18 @@ from accounts_library.fetch_jobs import FetchJobManager, RelayHandle
 from accounts_library.freshness import build_consumer_coverage, build_ledger_coverage
 from accounts_library.image_variants import VALID_IMAGE_VARIANTS, render_image_variant
 from accounts_library.ingest import (
-    clean_doc_title,
     extract_routing_facts,
     record_ingest_completion,
-    route_capture_file,
     sanitize_diagnostics,
     sanitize_timings,
+)
+from accounts_library.library_service import (
+    MAX_UPLOAD_BYTES,
+    ServiceError,
+    can_view_account,
+    can_write_account,
+    create_account,
+    ingest_document_bytes,
 )
 from accounts_library.mcp_server import (
     DEFAULT_ALLOWED_PERSONS,
@@ -62,8 +66,6 @@ from accounts_library.models import (
     DEFAULT_CHANNELS,
     DEFAULT_LEDGER_ID,
     scope_is_subset,
-    validate_account_class,
-    validate_channel,
 )
 from accounts_library.observed_inventory import build_observed_provider_panel
 from accounts_library.pins import (
@@ -71,13 +73,7 @@ from accounts_library.pins import (
     normalize_pin_ref,
     normalize_sha256_list,
 )
-from accounts_library.policy import (
-    classify_artifact_family,
-    get_capture_policies,
-    parse_period_range,
-    resolve_account_id,
-    resolve_owner_scope,
-)
+from accounts_library.policy import get_capture_policies
 from accounts_library.search import compute_section_diff
 from accounts_library.store import (
     DEFAULT_CONSUMER,
@@ -151,7 +147,6 @@ except ImportError:
 log = logging.getLogger("accounts_library.web")
 
 WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
-MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 MAX_MULTIPART_BODY_BYTES = MAX_UPLOAD_BYTES + 262_144
 MAX_JSON_BODY_BYTES = 512 * 1024
 _ISO_DATE_STRICT_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
@@ -908,30 +903,11 @@ def build_web_routes(
             return catalog
         return store.build_live_catalog()
 
-    def _slugify_account_id(provider: str, institution: str, display_name: str) -> str:
-        base = f"{provider or institution}-{display_name}".strip().lower()
-        slug = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
-        return slug[:120]
-
     def _can_view_account(acct: dict[str, Any], person: str) -> bool:
-        scope = str(acct.get("owner_scope") or "")
-        if scope == "ledger":
-            return True
-        if scope == "private":
-            owner = str(acct.get("owner_person") or acct.get("created_by") or "").strip().lower()
-            return owner == person
-        return False
+        return can_view_account(acct, person)
 
     def _can_write_account(acct: dict[str, Any], person: str) -> bool:
-        scope = str(acct.get("owner_scope") or "")
-        if scope == "restricted":
-            return False
-        if scope == "ledger":
-            return True
-        if scope == "private":
-            owner = str(acct.get("owner_person") or acct.get("created_by") or "").strip().lower()
-            return owner == person
-        return False
+        return can_write_account(acct, person)
 
     async def _api_accounts_create(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -947,98 +923,35 @@ def build_web_routes(
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
 
-        raw_scope = str(body.get("owner_scope") or "private").strip().lower()
-        if raw_scope == "restricted":
-            return _json({"error": "forbidden_scope"}, 403)
-        if raw_scope not in ("ledger", "private"):
-            return _json({"error": "invalid_scope"}, 400)
-
-        institution = str(body.get("institution") or "").strip()
-        display_name = str(body.get("display_name") or "").strip()
-        if not institution or not display_name:
-            return _json({"error": "missing_required_fields"}, 400)
-
-        provider = str(body.get("provider") or "").strip().lower()
-        raw_acct_id = str(body.get("account_id") or "").strip()
-        account_id = raw_acct_id or _slugify_account_id(provider, institution, display_name)
-        if not account_id or account_id.lower().startswith("unmapped:") or not re.fullmatch(r"[a-z0-9][a-z0-9._:-]{0,127}", account_id.lower()):
-            return _json({"error": "invalid_account_id"}, 400)
-
-        raw_account_class = str(body.get("account_class") or "other").strip().lower()
-        try:
-            account_class = validate_account_class(raw_account_class)
-        except ValueError:
-            return _json({"error": "invalid_account_class"}, 400)
-
-        raw_primary_channel = str(body.get("primary_channel") or "vnc").strip()
-        try:
-            primary_channel = validate_channel(raw_primary_channel)
-        except ValueError:
-            return _json({"error": "invalid_channel"}, 400)
         raw_secondary = body.get("secondary_channel")
-        secondary_channel: str | None = None
-        if isinstance(raw_secondary, str) and raw_secondary.strip():
-            try:
-                secondary_channel = validate_channel(raw_secondary)
-            except ValueError:
-                return _json({"error": "invalid_secondary_channel"}, 400)
+        secondary_channel = raw_secondary if isinstance(raw_secondary, str) else None
 
-        currency = str(body.get("currency") or "").strip().upper()
-        raw_cadence = str(body.get("cadence") or body.get("close_cadence") or "monthly").strip().lower()
-        if raw_cadence in ("ad_hoc", "none"):
-            close_cadence = "on_demand"
-        elif raw_cadence in ("monthly", "quarterly", "annual", "on_demand"):
-            close_cadence = raw_cadence
-        else:
-            return _json({"error": "invalid_cadence"}, 400)
-        acquisition_cadence = str(body.get("acquisition_cadence") or close_cadence).strip().lower() or close_cadence
-        raw_lag = body.get("lag_months", 0)
-        if raw_lag is None or raw_lag == "":
-            lag_months = 0
-        elif isinstance(raw_lag, (bool, float)):
-            return _json({"error": "invalid_lag_months"}, 400)
-        else:
-            try:
-                lag_months = int(raw_lag)
-            except (TypeError, ValueError):
-                return _json({"error": "invalid_lag_months"}, 400)
-            if not (0 <= lag_months <= 36):
-                return _json({"error": "invalid_lag_months"}, 400)
-        if close_cadence == "on_demand":
-            lag_months = 0
-
-        existing = await anyio.to_thread.run_sync(lambda: store.get_account_row(account_id))  # type: ignore[union-attr]
-        if existing is not None:
-            return _json({"error": "account_exists", "account_id": account_id}, 409)
-
-        def _create():
-            rec = store.upsert_account(  # type: ignore[union-attr]
-                account_id=account_id,
+        def _create() -> dict[str, Any]:
+            acct, _ = create_account(
+                store,  # type: ignore[arg-type]
+                person=person,  # type: ignore[arg-type]
                 ledger_id=ledger_id,
-                institution=institution,
-                display_name=display_name,
-                account_class=account_class,
-                owner_scope=raw_scope,
-                owner_person=person if raw_scope == "private" else "",
-                created_by=person,  # type: ignore[arg-type]
-                channel=primary_channel,
+                institution=str(body.get("institution") or ""),
+                display_name=str(body.get("display_name") or ""),
+                owner_scope=str(body.get("owner_scope") or "private"),
+                account_class=str(body.get("account_class") or "other"),
+                primary_channel=str(body.get("primary_channel") or "vnc"),
                 secondary_channel=secondary_channel,
-                acquisition_cadence=acquisition_cadence,
-                close_cadence=close_cadence,
-                lag_months=lag_months,
-                currency=currency,
-                provider=provider,
+                currency=str(body.get("currency") or ""),
+                provider=str(body.get("provider") or ""),
+                account_id=str(body.get("account_id") or "") or None,
+                cadence=str(body.get("cadence") or body.get("close_cadence") or "monthly"),
+                acquisition_cadence=str(body.get("acquisition_cadence") or "") or None,
+                lag_months=body.get("lag_months", 0),
+                idempotent=False,
             )
-            store.export_catalog_yaml()  # type: ignore[union-attr]
-            return rec
+            return acct
 
         try:
-            rec = await anyio.to_thread.run_sync(_create)
-        except PermissionError:
-            return _json({"error": "forbidden_scope"}, 403)
-        except ValueError as exc:
-            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
-        return _json({"account": asdict(rec)}, 201)
+            rec_dict = await anyio.to_thread.run_sync(_create)
+        except ServiceError as exc:
+            return _json(exc.to_http_payload(), exc.status_code)
+        return _json({"account": rec_dict}, 201)
 
     async def _api_account_patch(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -2071,7 +1984,15 @@ def build_web_routes(
             inactive_p, trashed_p = store.list_inactive_document_periods(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
             routing_arts = store.list_account_routing_artifacts(person, ledger_id=ledger_id).get(account_id, ())  # type: ignore[arg-type]
             req_arts = resolve_account_routing_artifacts(prov, routing_arts, capabilities=caps) if prov else None
+            try:
+                from accounts_library.decode_service import proven_periods
+
+                proven = proven_periods(store, account_id, ledger_id=ledger_id, subaccounts=subs)
+            except Exception:  # extractions are additive evidence: coverage stands without them
+                logging.getLogger(__name__).exception("proven periods unavailable for %s", account_id)
+                proven = {}
             return compute_account_coverage_grid(
+                proven_periods=proven,
                 account=acct_row,
                 subaccounts=subs,
                 capabilities=caps,
@@ -2547,137 +2468,84 @@ def build_web_routes(
                 except ValueError:
                     return _json({"error": "invalid_provenance"}, 400)
             raw_run_id = form.get("run_id")
-            if isinstance(raw_run_id, str) and raw_run_id.strip() and not prov.get("run_id"):
-                prov = {**prov, "run_id": raw_run_id.strip()}
-            prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
-            provider = str(form.get("provider") or prov.get("provider") or prov_meta.get("provider") or "upload").strip().lower()
-            raw_scope = form.get("owner_scope")
-            explicit_scope = str(raw_scope).strip().lower() if isinstance(raw_scope, str) and raw_scope.strip() else None
-            prov_owner = str(prov.get("owner") or prov_meta.get("owner") or "").strip().lower()
-            if explicit_scope == "restricted" or prov_owner == "restricted":
-                return _json({"error": "forbidden_scope"}, 403)
-            raw_acct = form.get("account_id")
-            explicit_acct = str(raw_acct).strip() if isinstance(raw_acct, str) and raw_acct.strip() else None
+            run_id_str = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
+            if run_id_str and not prov.get("run_id"):
+                prov = {**prov, "run_id": run_id_str}
             effective_run_id = str(prov.get("run_id") or "").strip()
+            resolved_channel: str | None = None
             if force_catalog_routing:
                 inferred_runner = _resolve_bridge_runner(person, effective_run_id)
                 if inferred_runner in BRIDGE_CHANNELS:
-                    channel = inferred_runner
+                    resolved_channel = inferred_runner
                     if not prov.get("runner"):
                         prov = {**prov, "runner": inferred_runner}
                 else:
-                    channel = default_channel
+                    resolved_channel = default_channel
             else:
-                channel = str(form.get("channel") or ("statement-fetch" if prov.get("provider") else default_channel)).strip()
-            ledger_id = str(form.get("ledger_id") or prov.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+                raw_ch = form.get("channel")
+                if isinstance(raw_ch, str) and raw_ch.strip():
+                    resolved_channel = raw_ch.strip()
 
-            accounting_role = "unmapped"
-            allowed_consumers: list[str] | None = None
-            routed_family: str | None = None
-            routed_info: dict[str, Any] | None = None
-            live_catalog = await anyio.to_thread.run_sync(_resolve_live_catalog)
-            if force_catalog_routing or (live_catalog is not None and (channel in RUNNER_DELIVERY_CHANNELS or not explicit_acct)):
-                facts = extract_routing_facts(prov)
-                routed = route_capture_file(
-                    live_catalog,
-                    filename=filename,
-                    provider=provider,
-                    rel=facts["rel"],
-                    artifact=facts["artifact"],
-                    kind=facts["kind"],
-                    doc_type=facts["doc_type"],
-                    owner=facts["owner"],
-                    channel=channel,
-                    ledger_id=ledger_id,
-                    actor=person,  # type: ignore[arg-type]
-                    requested_account_id=explicit_acct,
-                )
-                routed_info = routed
-                account_id = str(routed["account_id"])
-                scope = str(routed["owner_scope"])
-                accounting_role = str(routed["accounting_role"])
-                allowed_consumers = list(routed.get("consumers") or [])
-                routed_family = routed.get("artifact_family")
-                if routed.get("quarantine_reason"):
-                    prov = {**prov, "quarantine_reason": routed["quarantine_reason"]}
-                    if routed.get("candidates"):
-                        prov["quarantine_candidates"] = list(routed["candidates"])
-            else:
-                try:
-                    scope = resolve_owner_scope(
-                        prov,
-                        actor=person,  # type: ignore[arg-type]
-                        explicit_scope=explicit_scope,
-                        default_personal=(raw_scope == "personal"),
-                    )
-                except PermissionError:
-                    return _json({"error": "forbidden_scope"}, 403)
-                except ValueError:
-                    return _json({"error": "invalid_scope"}, 400)
-                account_id = resolve_account_id(
-                    provider,
-                    owner_scope=scope,
-                    actor=person,
-                    provenance=prov,
-                    explicit_account_id=explicit_acct,
-                )
-                raw_role = str(form.get("accounting_role") or "").strip().lower()
-                if raw_role in ("bind", "archive", "skip"):
-                    accounting_role = raw_role
-                elif not account_id.lower().startswith("unmapped:"):
-                    accounting_role = "bind"
+            raw_scope = form.get("owner_scope")
+            owner_scope_str = raw_scope if isinstance(raw_scope, str) else None
+            raw_acct = form.get("account_id")
+            explicit_acct = raw_acct if isinstance(raw_acct, str) else None
+            raw_prov_field = form.get("provider")
+            provider_str = raw_prov_field if isinstance(raw_prov_field, str) else None
+            raw_ledger_field = form.get("ledger_id")
+            ledger_field = raw_ledger_field if isinstance(raw_ledger_field, str) and raw_ledger_field.strip() else None
+            raw_role = form.get("accounting_role")
+            role_str = raw_role if isinstance(raw_role, str) else None
+            raw_period = form.get("period")
+            period_str = raw_period if isinstance(raw_period, str) else None
+            raw_title = form.get("title")
+            title_str = raw_title if isinstance(raw_title, str) else None
 
-            family = routed_family or classify_artifact_family(prov, filename)
-            if (
-                routed_info is not None
-                and routed_info.get("status") == "matched"
-                and not routed_info.get("explicit_accounting_role")
-                and channel.strip().lower() in RUNNER_DELIVERY_CHANNELS
-                and family == "credit_card_statement"
-            ):
-                primary_ch = str(routed_info.get("primary_channel") or "").strip().lower()
-                if primary_ch and primary_ch not in NON_PRIMARY_CHANNELS:
-                    accounting_role = "archive"
-            period = str(form.get("period") or prov.get("period") or prov_meta.get("period") or "").strip()
-            doc_title = clean_doc_title(form.get("title")) or clean_doc_title(prov_meta.get("title"))
-            period_start, period_end = parse_period_range(period)
-            if period_end is None:
-                fn_start, fn_end = parse_period_range(filename)
-                period_start = period_start or fn_start
-                period_end = fn_end
-            if enforce_groups:
-                if lerr := _authorize_local_ledger(person, ledger_id, groups):
-                    return lerr
-            else:
-                try:
-                    store.authorize_ledger_access(person, ledger_id, groups, require_groups=False)
-                except (KeyError, ValueError):
-                    return _json({"error": "not_found"}, 404)
-                except PermissionError:
-                    return _json({"error": "forbidden_ledger"}, 403)
+            ledger_auth_err: list[Response] = []
+
+            def _check_ledger(eff_lid: str) -> None:
+                if enforce_groups:
+                    if lerr := _authorize_local_ledger(person, eff_lid, groups):
+                        ledger_auth_err.append(lerr)
+                        raise ServiceError("ledger_auth_failed", lerr.status_code)
+                else:
+                    try:
+                        store.authorize_ledger_access(person, eff_lid, groups, require_groups=False)
+                    except (KeyError, ValueError) as exc:
+                        raise ServiceError("not_found", 404) from exc
+                    except PermissionError as exc:
+                        raise ServiceError("forbidden_ledger", 403) from exc
+
             try:
                 doc, created = await anyio.to_thread.run_sync(
-                    lambda: store.ingest_bytes(
-                        raw,
+                    lambda: ingest_document_bytes(
+                        store,  # type: ignore[arg-type]
+                        person=person,
+                        raw=raw,
                         filename=filename,
-                        title=doc_title,
-                        account_id=account_id,
-                        owner_scope=scope,
-                        uploaded_by=person,
-                        provider=provider,
-                        channel=channel,
-                        ledger_id=ledger_id,
-                        artifact_family=family,
-                        period_start=period_start,
-                        period_end=period_end,
-                        period_label=period,
-                        accounting_role=accounting_role,
-                        allowed_consumers=allowed_consumers,
+                        ledger_id=ledger_field,
+                        default_channel=default_channel,
+                        channel=resolved_channel,
+                        provider=provider_str,
+                        owner_scope=owner_scope_str,
+                        account_id=explicit_acct,
+                        title=title_str,
+                        period=period_str,
+                        accounting_role=role_str,
                         provenance=prov,
-                        ingest_run_id=effective_run_id or None,
-                        ensure_ingest_run=bool(effective_run_id),
+                        run_id=run_id_str,
+                        catalog=_resolve_live_catalog(),
+                        force_catalog_routing=force_catalog_routing,
+                        require_existing_writable_account=False,
+                        allow_provenance_channel_override=not force_catalog_routing,
+                        allow_provenance_ledger_override=True,
+                        authorize_ledger=_check_ledger,
                     )
                 )
+            except ServiceError as exc:
+                if ledger_auth_err:
+                    return ledger_auth_err[0]
+                return _json(exc.to_http_payload(), exc.status_code)
             except PinnedDocumentError as exc:
                 return _json(
                     {

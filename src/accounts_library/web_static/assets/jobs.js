@@ -47,6 +47,11 @@ export function runnerLabel(runnerId) {
 export function getEligibleRunners(providerSlug) {
   const policy = state.me?.policies?.[providerSlug];
   if (policy && Array.isArray(policy.available_runners)) {
+    if (policy.available_runners.length === 0 && String(policy.target_kind || "").toLowerCase() === "android") {
+      // Phone status can be stale (e.g. just after a run); the server re-checks the phone on start,
+      // so never fall back to the sign-in window runner for a phone-only provider.
+      return ["android"];
+    }
     return policy.available_runners;
   }
   const out = [];

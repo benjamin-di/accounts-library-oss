@@ -286,7 +286,11 @@ def subaccount_facts(
     account_ref = pick("account_ref")
 
     kind_raw = pick("kind").lower()
-    if not product:
+    if product:
+        # Collectors may slug the portal hub into ``product`` ("general-investment"); resolve it
+        # through the same aliases as ``hub`` so it matches the sub-account kind.
+        product = _HUB_TO_PRODUCT.get(re.sub(r"[\s_]+", " ", product).strip(), product)
+    else:
         hub_raw = re.sub(r"[\s_]+", " ", pick("hub").lower()).strip()
         if hub_raw in _HUB_TO_PRODUCT:
             product = _HUB_TO_PRODUCT[hub_raw]
@@ -584,3 +588,65 @@ def mask_subaccount_refs(subaccount: Mapping[str, Any]) -> dict[str, Any]:
             val = subaccount[opt_key]
             out[opt_key] = list(val) if isinstance(val, list) else val
     return out
+
+
+def suggest_subaccounts(
+    subaccounts: Iterable[Mapping[str, Any]],
+    extractions: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Propose sub-accounts for the accounts extractions state that no declared sub-account takes.
+
+    Each account an extraction states (currency, IBAN, number, feed account, product) is placed with
+    the same resolver the library reads with. One that lands on exactly one sub-account needs nothing;
+    one that lands on several is reported as ambiguous (never resolved by a guess); one that lands on
+    none becomes a proposal carrying its typed refs. Proposals with the same facts are merged. Nothing
+    is applied: the result is the input of ``subaccounts --set`` (declared + proposed).
+    """
+    declared = normalize_subaccounts([{k: v for k, v in s.items() if k in _SUBACCOUNT_KEYS}
+                                      for s in subaccounts or ()])
+    taken = {s["subaccount_id"] for s in declared}
+    proposals: dict[tuple[str, ...], dict[str, Any]] = {}
+    ambiguous: dict[tuple[str, ...], dict[str, Any]] = {}
+    placed = 0
+    for payload in extractions or ():
+        for acc in payload.get("accounts") or ():
+            facts = {
+                "iban": _clean_str(acc.get("iban")),
+                "account_number": _clean_str(acc.get("number")),
+                "feed_account": _clean_str(acc.get("feed_account")),
+                "product": _clean_str(acc.get("product")).lower(),
+                "currency": _clean_str(acc.get("currency")).upper(),
+            }
+            key = tuple(facts[k] for k in ("iban", "account_number", "feed_account", "product", "currency"))
+            result = place_document(declared, facts)
+            ids = result["subaccount_ids"]
+            if len(ids) == 1:
+                placed += 1
+                continue
+            if len(ids) > 1:
+                ambiguous.setdefault(key, {"facts": facts, "matches": sorted(ids), "statements": 0})["statements"] += 1
+                continue
+            if key in proposals:
+                proposals[key]["statements"] += 1
+                continue
+            kind = facts["product"].replace("_", "-") if _KIND_RE.fullmatch(facts["product"].replace("_", "-")) else ""
+            tail = (facts["account_number"] or facts["iban"] or facts["feed_account"])[-4:].lower()
+            base = "-".join(p for p in (kind or "account", facts["currency"].lower()) if p)
+            sub_id = base if base not in taken else f"{base}-{tail}" if tail else base
+            n = 2
+            while sub_id in taken:
+                sub_id, n = f"{base}-{n}", n + 1
+            taken.add(sub_id)
+            refs = [{"type": t, "value": facts[f]} for t, f in (("iban", "iban"), ("account_number", "account_number"),
+                                                                ("feed_account", "feed_account")) if facts[f]]
+            proposals[key] = {
+                "subaccount": normalize_subaccounts([{"subaccount_id": sub_id, "label": "",
+                                                      "kind": kind, "currency": facts["currency"], "refs": refs}])[0],
+                "statements": 1,
+            }
+    return {
+        "placed": placed,
+        "ambiguous": list(ambiguous.values()),
+        "proposals": [{"statements": p["statements"], **p["subaccount"]} for p in proposals.values()],
+        "subaccounts": declared + [p["subaccount"] for p in proposals.values()],
+    }
