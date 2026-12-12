@@ -1971,8 +1971,9 @@ def test_registry_lists_catalogless_uploads_and_uses_provider_catalog_categories
     by_cat_bob = {i["catalog_id"]: i for i in status_bob["catalog_ids"]}
     assert by_cat_bob["upload/unstamped"]["document_count"] == 1
 
-    # Mixed screenshot + statement unstamped uploads on the same channel must stay `missing`,
-    # never flipping to `not_applicable` regardless of SQLite row order.
+    # Mixed screenshot + statement unstamped uploads on the same channel split into
+    # `<channel>/unstamped` (`missing`) for statement-like docs and `<channel>/not_applicable`
+    # (`not_applicable`) for non-statement docs.
     store.ingest_bytes(
         b"\x89PNG\r\n\x1a\nfake-shot",
         filename="000-screen.png",
@@ -1987,10 +1988,13 @@ def test_registry_lists_catalogless_uploads_and_uses_provider_catalog_categories
     mixed = list_decoder_registry_status(store, ledger_id="financial")
     by_cat_mixed = {i["catalog_id"]: i for i in mixed["catalog_ids"]}
     assert by_cat_mixed["upload/unstamped"]["status"] == "missing"
-    assert by_cat_mixed["upload/unstamped"]["document_count"] == 3
+    assert by_cat_mixed["upload/unstamped"]["document_count"] == 2
     assert by_cat_mixed["upload/unstamped"]["is_statement"] is True
+    assert by_cat_mixed["upload/not_applicable"]["status"] == "not_applicable"
+    assert by_cat_mixed["upload/not_applicable"]["document_count"] == 1
+    assert by_cat_mixed["upload/not_applicable"]["is_statement"] is False
 
-    # A channel containing ONLY non-applicable unstamped uploads is `not_applicable`.
+    # A channel containing ONLY non-applicable unstamped uploads reports `<channel>/not_applicable`.
     store.ingest_bytes(
         b"just a note",
         filename="note.txt",
@@ -2004,7 +2008,231 @@ def test_registry_lists_catalogless_uploads_and_uses_provider_catalog_categories
     )
     mixed2 = list_decoder_registry_status(store, ledger_id="financial")
     by_cat_mixed2 = {i["catalog_id"]: i for i in mixed2["catalog_ids"]}
-    assert by_cat_mixed2["manual_note/unstamped"]["status"] == "not_applicable"
+    assert "manual_note/unstamped" not in by_cat_mixed2
+    assert by_cat_mixed2["manual_note/not_applicable"]["status"] == "not_applicable"
+    assert by_cat_mixed2["manual_note/not_applicable"]["document_count"] == 1
+
+
+def test_decoder_registry_hygiene_zip_inheritance_and_not_applicable_categories(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    store = LibraryStore(tmp_path / "hygiene-lib", external_extractor_configured=False)
+    store.upsert_account(
+        account_id="acct-alpha",
+        institution="Synth Bank",
+        display_name="Alpha Account",
+        account_class="cash",
+        owner_scope="ledger",
+        channel="statement_fetch",
+        provider="synth-bank",
+    )
+    store.upsert_provider_catalog(
+        {
+            "synth-bank": {
+                "id": "synth-bank",
+                "artifacts": [
+                    {"id": "tax-cert", "category": "tax"},
+                    {"id": "transfer-advice", "category": "advice"},
+                    {"id": "decoded-advice", "category": "advice"},
+                    {"id": "fund-audit", "category": "statement"},
+                    {"id": "monthly-bundle", "category": "statement"},
+                ],
+            }
+        },
+        source="collector",
+    )
+
+    # 1. ZIP bundle with artifact_id="monthly-bundle" containing 2 child PDFs:
+    #    children must inherit `synth-bank/monthly-bundle`, never appear in `laptop/unstamped`,
+    #    and be skipped by stamp_unstamped_documents.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("transactions-2026-01.pdf", b"%PDF-1.4\nchild-1\n")
+        zf.writestr("holdings-2026-01.pdf", b"%PDF-1.4\nchild-2\n")
+    store.ingest_bytes(
+        buf.getvalue(),
+        filename="synth-bank-monthly_2026-01.zip",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="synth-bank",
+        channel="laptop",
+        artifact_family="estatement",
+        provenance={"provider": "synth-bank", "artifact_id": "monthly-bundle"},
+    )
+
+    # 2. Tax, advice, and fund-audit catalog families -> not_applicable
+    store.ingest_bytes(
+        b"%PDF-1.4\ntax cert\n",
+        filename="tax-2025.pdf",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="synth-bank",
+        channel="statement_fetch",
+        artifact_family="tax",
+        provenance={"provider": "synth-bank", "artifact_id": "tax-cert"},
+    )
+    store.ingest_bytes(
+        b"%PDF-1.4\ntransfer advice\n",
+        filename="advice-2026.pdf",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="synth-bank",
+        channel="statement_fetch",
+        artifact_family="advice",
+        provenance={"provider": "synth-bank", "artifact_id": "transfer-advice"},
+    )
+    store.ingest_bytes(
+        b"%PDF-1.4\nfund audit\n",
+        filename="audit-2025.pdf",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="synth-bank",
+        channel="statement_fetch",
+        artifact_family="audit",
+        provenance={"provider": "synth-bank", "artifact_id": "fund-audit"},
+    )
+    # 3. Advice catalog family WITH a registered decoder -> must remain `pending`, not `not_applicable`
+    store.ingest_bytes(
+        b"%PDF-1.4\ndecoded advice\n",
+        filename="decoded-advice-2026.pdf",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="synth-bank",
+        channel="statement_fetch",
+        artifact_family="advice",
+        provenance={"provider": "synth-bank", "artifact_id": "decoded-advice"},
+    )
+    # 4. Explicit non-statement manual upload -> skipped by stamp_unstamped_documents
+    store.ingest_bytes(
+        b"%PDF-1.4\nsigned contract\n",
+        filename="contract.pdf",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="upload",
+        channel="upload",
+        artifact_family="legal",
+        provenance={},
+    )
+    # 5. Unclassified `other` manual upload matching DEMO_DECODER -> still scanned and stamped!
+    store.ingest_bytes(
+        DEMO_SAMPLE_CSV,
+        filename="raw-drop.bin",
+        account_id="acct-alpha",
+        owner_scope="ledger",
+        uploaded_by="alice",
+        provider="upload",
+        channel="upload",
+        artifact_family="other",
+        provenance={},
+    )
+
+    reg = DecoderRegistry()
+    reg.register(DEMO_DECODER)
+    reg.register(
+        DecoderSpec(
+            name="synth-advice-dec",
+            version=1,
+            catalog_ids=("synth-bank/decoded-advice",),
+            source_kind="official",
+            decode=lambda raw, facts, hints: _valid_payload(source_sha256=facts["source_sha256"]),
+        )
+    )
+
+    status = list_decoder_registry_status(store, ledger_id="financial", registry=reg)
+    by_cat = {i["catalog_id"]: i for i in status["catalog_ids"]}
+    assert "laptop/unstamped" not in by_cat
+    assert by_cat["synth-bank/monthly-bundle"]["status"] == "missing"
+    # Unpacked parent ZIP container is not double-counted; only its 2 active child PDFs count.
+    assert by_cat["synth-bank/monthly-bundle"]["document_count"] == 2
+    # Untriaged `tax` fails closed as `missing`; `advice` and `audit` families are `not_applicable`.
+    assert by_cat["synth-bank/tax-cert"]["status"] == "missing"
+    assert by_cat["synth-bank/transfer-advice"]["status"] == "not_applicable"
+    assert by_cat["synth-bank/fund-audit"]["status"] == "not_applicable"
+    assert by_cat["synth-bank/decoded-advice"]["status"] == "pending"
+    assert by_cat["upload/not_applicable"]["status"] == "not_applicable"
+    assert by_cat["upload/not_applicable"]["document_count"] == 2  # legal + unstamped `other`
+
+    # stamp_unstamped_documents skips ZIP children + explicit `legal`, but scans `other` and stamps it.
+    dry = stamp_unstamped_documents(store, registry=reg, dry_run=True)
+    assert dry["scanned"] == 1
+    assert dry["stamped"] == 1
+    assert dry["skipped_not_applicable"] == 1
+    assert dry["by_catalog_id"] == {"demo/transactions_csv": 1}
+
+    # decode_documents(decode_all=True) must agree with registry counts: decode the 2 child PDFs
+    # of `synth-bank/monthly-bundle`, never the parent ZIP container.
+    seen_mimes: list[str] = []
+
+    def _decode_bundle_child(raw: bytes, facts: dict[str, Any], hints: dict[str, Any]) -> dict[str, Any]:
+        _ = raw, hints
+        seen_mimes.append(str(facts.get("mime") or ""))
+        return _valid_payload(source_sha256=facts["source_sha256"])
+
+    reg.register(
+        DecoderSpec(
+            name="synth-bundle-dec",
+            version=1,
+            catalog_ids=("synth-bank/monthly-bundle",),
+            source_kind="official",
+            decode=_decode_bundle_child,
+        )
+    )
+    decoded_summary = decode_documents(store, "synth-bundle-dec", decode_all=True, registry=reg)
+    assert decoded_summary["decoded"] == 2
+    assert seen_mimes == ["application/pdf", "application/pdf"]
+
+
+def test_other_family_never_masks_statement_or_export_category_and_detect_memoizes_pdftotext(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from accounts_library.decoders import pdf_layout_text
+
+    # 1. `artifact_family="other"` must not mask explicit financial catalog categories.
+    for fin_cat in ("statement", "statements", "feed", "export", "data_export", "holdings"):
+        assert is_not_applicable_catalog_id("synth-bank/raw-item", category=fin_cat, artifact_family="other") is False
+    assert is_not_applicable_catalog_id("upload/raw-item", category="", artifact_family="other") is True
+    assert is_not_applicable_catalog_id("synth-bank/misc", category="other", artifact_family="other") is True
+
+    # 2. DecoderRegistry.detect() memoizes pdf_layout_text() so N PDF decoders spawn pdftotext once.
+    calls = 0
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"SYNTHETIC PDF BODY\n", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    reg = DecoderRegistry()
+    for idx in range(3):
+        reg.register(
+            DecoderSpec(
+                name=f"pdf-det-{idx}",
+                version=1,
+                catalog_ids=(f"synth/pdf_{idx}",),
+                source_kind="official",
+                decode=lambda raw, facts, hints: _valid_payload(source_sha256=facts["source_sha256"]),
+                detect=lambda raw, _facts, target=f"MATCH_{idx}": target in pdf_layout_text(raw),
+            )
+        )
+
+    status, matched = reg.detect(b"%PDF-1.4\nfake-bytes\n", {})
+    assert status == "none"
+    assert matched == []
+    assert calls == 1
+
+    # Outside reg.detect(), pdf_layout_text() does not retain stale cached state.
+    _ = pdf_layout_text(b"%PDF-1.4\nfake-bytes\n")
+    assert calls == 2
 
 
 def _read_doc_provenance(store: LibraryStore, document_id: str) -> dict[str, Any]:

@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.74.2] - 2026-12-12
+
+_Changes since public version 4.64.0._
+
+### Added
+- Optionally read photos, screenshots and image-only PDFs with a configured document reader. View clean copies or process older uploads with `reread-photos`. Existing document access rules still apply.
+- Decode PayPal monthly statement PDFs and Deutsche Bank account PDFs and CSV exports.
+- Inspect masked subaccounts and use `library_update_document` to change a filing or period. Moving a private document into a shared ledger requires `confirm_share=true`.
+- Rebuild search indexes with `reindex --fts-only` without extracting documents again.
+
+### Fixed
+- Keep failed transfers eligible for retry, including partial deliveries and catalog-routed coverage marks. Track evidence separately when accounts have different coverage. Offline provider descriptions no longer imply that a fetch is available.
+- Preserve existing document text during reindexing. Improve ZIP member classification, subaccount matching and Revolut statement parsing for foreign exchange amounts and Portuguese layouts.
+- Link to the selected account in the external ledger and reduce spacing above the first filing on phones.
+
+### Upgrade
+- Action required: None for existing data. The library adds `documents.reading_json` automatically. Set `AL_READER_URL` and `AL_READER_TOKEN_FILE` only to enable the optional reader. To refresh existing decoder results, generate evidence and promote the new decoder versions.
+- Rollback: Revert updated collectors first, then reinstall `4.64.0`. The older version ignores the extra column. Earlier versions can overstate coverage after failed transfers.
+
 ## [4.64.0] - 2026-12-10
 
 ### Added

@@ -9,7 +9,7 @@ Primary-source document library for personal and household accounts: an immutabl
   - `accounts-index.yaml` declares ledgers, accounts, coverage cadences, and routing rules (see [examples/accounts-index.example.yaml](examples/accounts-index.example.yaml)).
   - `sources.yaml` (read-only, isolated from WebUI catalog writes) configures automated pull sources such as IBKR Flex archives, Synci API/directory captures, and generic folder drops (see [examples/sources.example.yaml](examples/sources.example.yaml)).
 - **Zero-build strict-CSP WebUI:** Plain HTML/CSS/ESM served directly by Starlette with strict Content-Security-Policy (no inline scripts, no build toolchain) for browsing accounts, coverage matrices, full-text search, document previews, and manual uploads.
-- **Scoped MCP server:** Exposes reads (`library_status`, `library_list_ledgers`, `library_list_accounts`, `library_list_documents`, `library_search`, `library_get_document`, `library_coverage`) and reversible, caller-scoped writes (`library_create_account`, `library_update_account`, `library_add_document` with base64 content up to 32 MiB, `library_trash_document`, `library_restore_document`) over stdio (`accounts-library mcp --stdio`) or stateless HTTP (`/mcp`). Search matches every word literally and finds amounts in any written format (`12500.5` finds `12,500.50`, `12'500.50`, `12.500,50`); `covers=YYYY-MM` filters by period overlap; `library_get_document` pages with `offset`/`next_offset` or reads one `locator`; documents whose extraction hit a size cap report `extraction_truncated`. Writes share the web app's validation: ledger groups and owner scope are enforced, `restricted` is never writable, `library_add_document` without `account_id` follows the routing rules or lands in the caller's triage, and its `provenance` keeps only descriptive fields (`source`, `via`, `message_id`, `sender`, `subject`, `received_at`, `note`).
+- **Scoped MCP server:** Exposes reads (`library_status`, `library_list_ledgers`, `library_list_accounts`, `library_list_documents`, `library_search`, `library_get_document`, `library_coverage`) and reversible, caller-scoped writes (`library_create_account`, `library_update_account`, `library_add_document` with base64 content up to 32 MiB, `library_update_document` for filing and period changes (optional `subaccount_ids`, with `confirm_share=true` required for private-to-ledger moves), `library_trash_document`, `library_restore_document`) over stdio (`accounts-library mcp --stdio`) or stateless HTTP (`/mcp`). Search matches every word literally and finds amounts in any written format (`12500.5` finds `12,500.50`, `12'500.50`, `12.500,50`); `covers=YYYY-MM` filters by period overlap; `library_get_document` pages with `offset`/`next_offset` or reads one `locator`; documents whose extraction hit a size cap report `extraction_truncated`. Writes share the web app's validation: ledger groups and owner scope are enforced, `restricted` is never writable, `library_add_document` without `account_id` follows the routing rules or lands in the caller's triage, and its `provenance` keeps only descriptive fields (`source`, `via`, `message_id`, `sender`, `subject`, `received_at`, `note`).
 
 ## 60-Second Quickstart
 
@@ -158,6 +158,17 @@ Foreign-language sections can get a stored English machine translation, shown be
 - The model is an Anthropic Messages-compatible endpoint. With `AL_TRANSLATE=1` and `AL_MODEL_BASE_URL` set, `serve` runs the lane in the background, one request at a time, under a daily character budget; it pauses on 429/529 and marks a section failed after five failed attempts. `library_status` reports progress under `translation`.
 - `accounts-library translate [--document-id ID] [--retry-failed] [--once] [--dry-run]` runs the same lane in the foreground; `--dry-run` counts the foreign sections and the unique uncached units and characters it would send, without network.
 
+## Photographed Documents
+
+With `AL_READER_URL` and a caller token in `AL_READER_TOKEN_FILE` set (and the extraction worker running with `AL_EXTRACTION_URL`), queued images and PDFs are first offered to a document reader service (`POST /v1/read`, `Authorization: Bearer <token>`). Only files up to 32 MiB are offered, and a PDF only when its raw bytes name no font (a byte scan; the app never parses a PDF to decide). The reader decides what it reads: photos, screenshots and PDFs whose pages are each one embedded photo go to a vision model, which transcribes them verbatim in their original language as Markdown; anything else is answered `none` and never reaches the model.
+
+- **Stored reading:** a model reading becomes the document's sections, one per page (locator `page-N`, `ocr_used: false`), searchable like any other text, and its reading (document kind, title, date and each page's corners) is stored in `documents.reading_json`. The transcription is a copy; the original file stays the document of record.
+- **Search and reading only:** a model transcription never drives filing. Provider, account, role, period and sub-account inference keep using the normal extraction, so a model-read document keeps the filing it had at ingest.
+- **Fallback:** when the reader answers `none`, is busy (429), refuses the token (401), fails, gives an incomplete answer (a page without its `## Page N` section, or without a positive width and height), when its reading cannot be stored, or when `AL_READER_URL` or a readable token file is missing, the document is extracted exactly as before in the same attempt. The reader never fails, delays a retry of, or loses an ingest. Stored model text has unpaired surrogates and NUL characters replaced.
+- **Clean copy:** `GET /api/documents/{document_id}/clean` returns a PDF of the pages upright, cropped and straightened, rebuilt by the reader from the original and its reading on every request (never stored), named `<date> <title>.pdf`. It has exactly the access rules of the original file (`/raw`): another person's or another ledger's document is not found. It answers 404 without a reading and 503 while the reader is busy, refuses the token, or is not configured. The WebUI opens a read document on its clean copy, with the original one click away.
+- **MCP:** `library_get_document` returns the reading summary (`document.reading`: `doc_kind`, `title`, `doc_date`, `pages`) and the page sections.
+- **Existing documents:** `accounts-library reread-photos [--document-id ID] [--force] [--dry-run]` offers stored images and PDFs to the reader. Documents already read are skipped unless `--force`, documents still queued are left to the worker, a busy reader stops the run (rerun to continue), an incomplete answer never replaces existing text, and account assignment, periods and other document fields never change.
+
 ## Configuration (`AL_*` Environment Variables)
 
 | Variable | Default | Purpose |
@@ -173,6 +184,8 @@ Foreign-language sections can get a stored English machine translation, shown be
 | `AL_OIDC_ISSUER` / `AL_OIDC_CLIENT_ID` | *(unset)* | OIDC provider settings (requires `accounts-library[oidc]`) |
 | `AL_OIDC_REQUIRED_GROUP` | `accounts-library` | Required OIDC group claim when OIDC is enabled |
 | `AL_EXTRACTION_URL` | *(unset)* | Optional external OCR/document extractor endpoint (falls back to in-process `pypdf` when unset) |
+| `AL_READER_URL` | *(unset)* | Optional document reader endpoint for photographed documents (see [Photographed Documents](#photographed-documents)); unset keeps the existing extraction only |
+| `AL_READER_TOKEN_FILE` | *(unset)* | File holding this app's caller token for the document reader (first line); unset, unreadable or empty means the reader is not used |
 | `AL_FETCH_CONFIRMATION_HANDBACK` | `1` | Ask hosted `statement-fetch` sign-in windows to hand mid-run confirmations (e.g. SMS codes) back to the person (`0`/`false`/`off` disables) |
 | `AL_TRANSLATE` | *(unset)* | `1` runs the English translation lane in `serve` (also needs `AL_MODEL_BASE_URL`) |
 | `AL_MODEL_BASE_URL` | *(unset)* | Anthropic Messages-compatible endpoint base URL for translation (`POST {base}/v1/messages`) |
@@ -186,6 +199,18 @@ Foreign-language sections can get a stored English machine translation, shown be
 - **SQL-enforced `owner_scope` isolation:** Every document carries an `owner_scope` (`ledger`, `private`, or `restricted`). Authorization is enforced in SQL before metadata, FTS snippets, or raw bytes leave the store; `private` and `restricted` documents are visible only to their uploader (`uploaded_by`) and never exported to downstream ledger consumers.
 - **Trusted-gateway identity headers:** HTTP `/mcp` authenticates requests with `AL_MCP_BEARER_TOKEN` and reads the caller's identity from `X-AL-Actor` and `X-AL-Groups` (set by your authenticated API gateway). Keep MCP, ingest, and internal-consumer tokens distinct.
 - **Single-process deployment:** Run `accounts-library serve` with a single worker process (`uvicorn` default `workers=1`). In-memory job state and SQLite WAL write serialization are designed for a single-process instance.
+
+## Synchronization evidence
+
+Portal scans and document filing are separate operations. The library owns the
+durable decision about which intervals are complete. A rejected transfer must
+not expand verified history, even if the portal scan succeeded. Keep earlier
+valid evidence and independently completed chunks when a run is interrupted.
+An unmapped document remains in triage until its account can be established.
+
+Deploy the library before enabling new producer fields. Revert producers first
+if a rollback is necessary. Existing synchronization rows are preserved. A
+change to historical evidence requires a separate review of the affected runs.
 
 ## License
 

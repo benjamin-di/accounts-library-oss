@@ -26,6 +26,15 @@ from accounts_library.extractors import (
 from accounts_library.ingest import sanitize_error_text
 from accounts_library.models import DEFAULT_LEDGER_ID
 from accounts_library.policy import classify_artifact_family, parse_period_range
+from accounts_library.reading import (
+    ReaderBusyError,
+    ReaderError,
+    is_reader_candidate,
+    page_sections,
+    read_via_reader,
+    reader_token,
+    reader_url,
+)
 from accounts_library.sources.base import AccountSource, SourceRunner
 from accounts_library.sources.portfolio_flex import PortfolioFlexExportSource
 from accounts_library.sources.synci import (
@@ -74,6 +83,28 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+async def _read_through_reader(
+    raw: bytes,
+    filename: str,
+    mime: str,
+    endpoint: str,
+    token: str,
+    transport: httpx.AsyncBaseTransport | None,
+    doc_id: str,
+) -> Any:
+    """The reader's model reading of one file, or None. Never raises: `none`, busy and any failure
+    mean the normal extraction reads the file, so the reader can never fail or lose an ingest."""
+    try:
+        return await read_via_reader(raw, filename, mime, endpoint, token=token, transport=transport)
+    except ReaderBusyError:
+        log.info("Document reader busy; extracting %s the usual way", doc_id)
+    except ReaderError as exc:
+        log.warning("Document reader failed for %s; extracting it the usual way: %s", doc_id, exc)
+    except Exception as exc:  # never lose an ingest to the reader
+        log.warning("Document reader error for %s; extracting it the usual way: %s", doc_id, exc, exc_info=True)
+    return None
+
+
 async def process_pending_whx1_once(
     store: LibraryStore,
     endpoint: str,
@@ -84,12 +115,25 @@ async def process_pending_whx1_once(
     stale_minutes: int = 15,
     transport: httpx.AsyncBaseTransport | None = None,
     raise_on_busy: bool = False,
+    reader_endpoint: str | None = None,
+    reader_transport: httpx.AsyncBaseTransport | None = None,
+    reader_caller_token: str | None = None,
 ) -> int:
     """Claim and process up to `batch_size` queued WHX1 jobs one at a time (newest-first).
+
+    With a document reader configured (`reader_endpoint`, default `AL_READER_URL`), images and PDFs
+    are first offered to it; a model reading is stored as the document's page sections and READING.
+    Otherwise, and whenever the reader answers `none`, is busy, fails, answers incompletely or its
+    reading cannot be stored, the file is extracted as before in the same attempt. A model reading is
+    stored for search and reading only: it never runs filing refinement (provider, account, role or
+    period inference), so a model-read document keeps its ingest filing. Without a caller token
+    (`AL_READER_TOKEN_FILE`) the reader counts as not configured.
 
     `ExtractorBusyError` (HTTP 429) is non-terminal: the job returns to `pending`
     without incrementing `attempts` and the batch stops early to yield to Wiki Hub.
     """
+    resolved_token = reader_token(reader_caller_token)
+    resolved_reader = reader_url(reader_endpoint) if resolved_token else ""
     processed = 0
     seen_ids: set[int] = set()
     for _ in range(max(1, min(int(batch_size), 100))):
@@ -104,9 +148,37 @@ async def process_pending_whx1_once(
         doc_id = str(job["document_id"])
         sha256 = str(job["source_sha256"])
         filename = str(job["filename"])
+        mime = str(job.get("source_mime") or "")
         raw: bytes | None = None
         try:
             raw = await asyncio.to_thread(store.cas.get_bytes, sha256)
+            model = (
+                await _read_through_reader(
+                    raw, filename, mime, resolved_reader, resolved_token, reader_transport, doc_id
+                )
+                if resolved_reader and is_reader_candidate(filename, mime, raw)
+                else None
+            )
+            if model is not None:
+                try:
+                    stored = await asyncio.to_thread(
+                        store.store_extracted_sections,
+                        doc_id,
+                        page_sections(model.markdown),
+                        job_id=job_id,
+                        claim_token=claim_token,
+                        reading=model.reading,
+                    )
+                except Exception as exc:  # the write rolled back; extract the usual way in this attempt
+                    log.warning("Storing the model reading of %s failed; extracting it the usual way: %s", doc_id, exc)
+                    stored = None
+                if stored is not None:
+                    # No post-extraction refinement: a model reading never drives filing.
+                    if stored:
+                        processed += 1
+                    if yield_seconds > 0:
+                        await asyncio.sleep(yield_seconds)
+                    continue
             parts = await extract_via_whx1(
                 raw,
                 filename,
@@ -217,6 +289,9 @@ async def run_whx1_worker_loop(
     busy_backoff_seconds: float = 30.0,
     max_backoff_seconds: float = 300.0,
     transport: httpx.AsyncBaseTransport | None = None,
+    reader_endpoint: str | None = None,
+    reader_transport: httpx.AsyncBaseTransport | None = None,
+    reader_caller_token: str | None = None,
 ) -> None:
     """Continuous in-process background WHX1 worker loop with 429 Busy exponential backoff."""
     current_backoff = max(0.1, busy_backoff_seconds)
@@ -233,6 +308,9 @@ async def run_whx1_worker_loop(
                 busy_wait_seconds=busy_wait_seconds,
                 transport=transport,
                 raise_on_busy=True,
+                reader_endpoint=reader_endpoint,
+                reader_transport=reader_transport,
+                reader_caller_token=reader_caller_token,
             )
             if processed > 0:
                 current_backoff = max(0.1, busy_backoff_seconds)

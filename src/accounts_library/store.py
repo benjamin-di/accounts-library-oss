@@ -165,6 +165,15 @@ _LIVE_TRASH_FROM_SQL = """
 """
 
 SCHEMA_VERSION = 5
+
+
+def _row_reading_json(row: sqlite3.Row) -> str:
+    """``documents.reading_json`` of a row, or '' for rows selected without it."""
+    try:
+        return str(row["reading_json"] or "")
+    except (IndexError, KeyError):
+        return ""
+
 #: Capture-event detail keys holding per-account check results; event listings never return them.
 _ACCOUNT_CHECK_KEYS = ("account_checks", "other_accounts")
 DEFAULT_CONSUMER = ""
@@ -1319,6 +1328,7 @@ class LibraryStore:
 
             conn.executescript(_ADDITIVE_SCHEMA_SQL)
             self._ensure_subaccount_coverage_columns(conn)
+            self._ensure_document_reading_column(conn)
             self._seed_subaccounts_from_legs_once(conn)
             self._scrub_event_account_counts(conn)
             self._backfill_capture_event_accounts(conn)
@@ -2327,6 +2337,71 @@ class LibraryStore:
             if aid:
                 out.append((aid, b_scope, bool(r["is_active"])))
         return out
+
+    def list_run_binding_details(
+        self,
+        run_id: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        actor: str,
+        provider: str = "",
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Return ``(run_exists, bindings)`` for a verified ``ingest_run_id``.
+
+        Each binding dict contains ``document_id``, ``account_id``, ``owner_scope``,
+        ``is_active``, ``artifact_family``, and parsed ``provenance``.
+        """
+        clean_rid = (run_id or "").strip()
+        clean_lid = (ledger_id or DEFAULT_LEDGER_ID).strip().lower()
+        clean_actor = (actor or "").strip().lower()
+        clean_prov = (provider or "").strip().lower()
+        if not clean_rid or not clean_actor:
+            return False, []
+        with self._read_conn() as conn:
+            ir = conn.execute(
+                "SELECT ledger_id, actor, provider FROM ingest_runs WHERE run_id = ?",
+                (clean_rid,),
+            ).fetchone()
+            if ir is None:
+                return False, []
+            ir_lid = str(ir["ledger_id"] or DEFAULT_LEDGER_ID).strip().lower()
+            ir_actor = str(ir["actor"] or "").strip().lower()
+            ir_prov = str(ir["provider"] or "").strip().lower()
+            if ir_lid != clean_lid or ir_actor != clean_actor:
+                return False, []
+            if clean_prov and ir_prov and ir_prov != clean_prov:
+                return False, []
+            rows = conn.execute(
+                """
+                SELECT b.document_id, b.account_id, b.owner_scope, b.is_active,
+                       d.artifact_family, d.provenance_json
+                FROM document_bindings b
+                JOIN documents d ON d.document_id = b.document_id
+                WHERE b.ingest_run_id = ?
+                  AND b.ledger_id = ?
+                  AND LOWER(TRIM(b.uploaded_by)) = ?
+                  AND (? = '' OR LOWER(TRIM(d.provider)) = ?)
+                ORDER BY b.binding_id
+                """,
+                (clean_rid, clean_lid, clean_actor, clean_prov, clean_prov),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                prov = json.loads(r["provenance_json"] or "{}")
+            except ValueError:
+                prov = {}
+            out.append(
+                {
+                    "document_id": str(r["document_id"] or "").strip(),
+                    "account_id": str(r["account_id"] or "").strip(),
+                    "owner_scope": str(r["owner_scope"] or "").strip().lower(),
+                    "is_active": bool(r["is_active"]),
+                    "artifact_family": str(r["artifact_family"] or "").strip(),
+                    "provenance": prov if isinstance(prov, dict) else {},
+                }
+            )
+        return True, out
 
     def backfill_capture_event_accounts(self) -> int:
         """Backfill missing details.accounts on existing capture_events strictly from document_bindings.ingest_run_id."""
@@ -5078,6 +5153,64 @@ class LibraryStore:
             (ledger_id, legacy_vault_path, source_sha256, document_id, now),
         )
 
+    def _insert_fts_chunk_conn(
+        self,
+        conn: sqlite3.Connection,
+        doc_id: str,
+        account_id: str,
+        doc_title: str,
+        filename: str,
+        locator: str,
+        section_title: str,
+        markdown: str,
+    ) -> None:
+        full_title = f"{doc_title} {section_title} {filename}".strip()
+        body = strip_truncation_marker(markdown)
+        nums = extract_normalized_numbers(f"{full_title}\n{body}")
+        conn.execute(
+            """
+            INSERT INTO fts_chunks(title, body, normalized_numbers, document_id, account_id, locator)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (full_title, body, nums, doc_id, account_id, locator),
+        )
+
+    def _rebuild_fts_for_doc_conn(
+        self,
+        conn: sqlite3.Connection,
+        doc_id: str,
+        account_id: str,
+        doc_title: str,
+        filename: str,
+        *,
+        clear_existing: bool = True,
+    ) -> None:
+        if clear_existing:
+            conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (doc_id,))
+        sec_rows = conn.execute(
+            """
+            SELECT locator, title, markdown
+            FROM sections
+            WHERE document_id = ?
+            ORDER BY ordinal ASC, id ASC
+            """,
+            (doc_id,),
+        ).fetchall()
+        if not sec_rows:
+            self._write_metadata_fts_conn(conn, doc_id, account_id, doc_title, filename)
+            return
+        for sec in sec_rows:
+            self._insert_fts_chunk_conn(
+                conn,
+                doc_id,
+                account_id,
+                doc_title,
+                filename,
+                str(sec["locator"]),
+                str(sec["title"] or ""),
+                str(sec["markdown"] or ""),
+            )
+
     def _write_sections_conn(
         self,
         conn: sqlite3.Connection,
@@ -5100,15 +5233,15 @@ class LibraryStore:
                 """,
                 (doc_id, part.locator, part.title, idx, part.markdown, int(part.ocr_used)),
             )
-            full_title = f"{doc_title} {part.title} {filename}".strip()
-            body = strip_truncation_marker(part.markdown)
-            nums = extract_normalized_numbers(f"{full_title}\n{body}")
-            conn.execute(
-                """
-                INSERT INTO fts_chunks(title, body, normalized_numbers, document_id, account_id, locator)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (full_title, body, nums, doc_id, account_id, part.locator),
+            self._insert_fts_chunk_conn(
+                conn,
+                doc_id,
+                account_id,
+                doc_title,
+                filename,
+                part.locator,
+                part.title,
+                part.markdown,
             )
 
     def store_extracted_sections(
@@ -5118,8 +5251,13 @@ class LibraryStore:
         *,
         job_id: int | None = None,
         claim_token: str | None = None,
+        reading: dict[str, Any] | None = None,
     ) -> bool:
+        """Replace a document's sections. ``reading`` is the shared reader's READING when ``parts`` are its
+        page transcription; any other extraction clears a stored reading, since it no longer describes
+        the text held. Only sections, search rows, the parse status and the reading change."""
         now = utc_now_iso()
+        reading_json = json.dumps(reading, ensure_ascii=False, sort_keys=True) if reading else ""
         with self._tx() as conn:
             if job_id is not None and claim_token is not None:
                 cur = conn.execute(
@@ -5133,8 +5271,8 @@ class LibraryStore:
                 return False
             self._write_sections_conn(conn, document_id, row["account_id"], row["title"], row["filename"], parts)
             conn.execute(
-                "UPDATE documents SET parse_status = ? WHERE document_id = ?",
-                ("indexed" if parts else "stored", document_id),
+                "UPDATE documents SET parse_status = ?, reading_json = ? WHERE document_id = ?",
+                ("indexed" if parts else "stored", reading_json, document_id),
             )
             if job_id is None:
                 conn.execute(
@@ -5189,7 +5327,7 @@ class LibraryStore:
                 params.extend(int(i) for i in sorted(exclude_ids))
             row = conn.execute(
                 f"""
-                SELECT j.id, j.document_id, j.attempts, d.source_sha256, d.filename, d.period_end
+                SELECT j.id, j.document_id, j.attempts, d.source_sha256, d.filename, d.source_mime, d.period_end
                 FROM jobs j
                 JOIN documents d ON d.document_id = j.document_id
                 WHERE j.kind = 'extract' AND j.status = 'pending' AND j.attempts < j.max_attempts
@@ -5209,6 +5347,30 @@ class LibraryStore:
             out = dict(row)
             out["claim_token"] = token
             return out
+
+    def list_reader_candidates(self) -> list[dict[str, Any]]:
+        """Documents with an active binding that ``reread-photos`` may offer to the reader, oldest first:
+        their file facts, whether the model already read them, and whether extraction is still queued."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.document_id, d.filename, d.source_mime, d.source_sha256, d.source_bytes,
+                       (d.reading_json != '') AS model_read,
+                       EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE j.document_id = d.document_id AND j.kind = 'extract'
+                             AND j.status IN ('pending', 'running')
+                       ) AS queued
+                FROM documents d
+                WHERE EXISTS (
+                    SELECT 1 FROM document_bindings b WHERE b.document_id = d.document_id AND b.is_active = 1
+                )
+                  AND (lower(d.source_mime) LIKE 'image/%' OR lower(d.source_mime) = 'application/pdf'
+                       OR lower(d.filename) LIKE '%.pdf')
+                ORDER BY d.captured_at ASC, d.document_id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def requeue_busy_whx1_job(self, job_id: int, claim_token: str) -> None:
         """Return a busy job to `pending` without incrementing attempts (only if token matches)."""
@@ -6197,7 +6359,7 @@ class LibraryStore:
             )
         return flagged
 
-    def reindex_documents(
+    def rebuild_fts_from_sections(
         self,
         *,
         artifact_family: str | None = None,
@@ -6205,7 +6367,29 @@ class LibraryStore:
         document_ids: Iterable[str] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Re-extract sections, FTS5 chunks, and Synci provenance from immutable CAS blobs."""
+        """Rebuild fts_chunks from stored sections without re-extracting any CAS blobs."""
+        return self.reindex_documents(
+            artifact_family=artifact_family,
+            account_id=account_id,
+            document_ids=document_ids,
+            dry_run=dry_run,
+            fts_only=True,
+        )
+
+    def reindex_documents(
+        self,
+        *,
+        artifact_family: str | None = None,
+        account_id: str | None = None,
+        document_ids: Iterable[str] | None = None,
+        dry_run: bool = False,
+        fts_only: bool = False,
+    ) -> dict[str, Any]:
+        """Re-extract in-process sections/FTS5 chunks/Synci provenance, or rebuild FTS5 from stored sections.
+
+        Documents whose text comes from the WHX1 extractor (PDFs, images, etc.) are skipped
+        during re-extraction so their stored sections and search hits are never emptied.
+        """
         from accounts_library.extractors import extract_structured, extract_synci_provenance
 
         clauses = ["1=1"]
@@ -6219,7 +6403,14 @@ class LibraryStore:
         if document_ids:
             ids = [str(d).strip() for d in document_ids if str(d).strip()]
             if not ids:
-                return {"dry_run": dry_run, "matched": 0, "reindexed": 0, "skipped": 0}
+                return {
+                    "dry_run": dry_run,
+                    "fts_only": fts_only,
+                    "matched": 0,
+                    "reindexed": 0,
+                    "skipped": 0,
+                    "skipped_whx1": 0,
+                }
             clauses.append(f"document_id IN ({','.join('?' for _ in ids)})")
             params.extend(ids)
 
@@ -6227,7 +6418,8 @@ class LibraryStore:
             rows = conn.execute(
                 f"""
                 SELECT document_id, account_id, filename, title, source_sha256, source_mime,
-                       artifact_family, provenance_json
+                       artifact_family, provenance_json,
+                       EXISTS(SELECT 1 FROM sections s WHERE s.document_id = documents.document_id) AS has_sections
                 FROM documents
                 WHERE {' AND '.join(clauses)}
                 ORDER BY captured_at ASC, document_id ASC
@@ -6235,15 +6427,55 @@ class LibraryStore:
                 params,
             ).fetchall()
 
+        if fts_only:
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "fts_only": True,
+                    "matched": len(rows),
+                    "reindexed": len(rows),
+                    "skipped": 0,
+                    "skipped_whx1": 0,
+                }
+            full_rebuild = not artifact_family and not account_id and not document_ids
+            with self._tx() as conn:
+                if full_rebuild:
+                    conn.execute("DELETE FROM fts_chunks")
+                for r in rows:
+                    self._rebuild_fts_for_doc_conn(
+                        conn,
+                        r["document_id"],
+                        r["account_id"],
+                        r["title"] or r["filename"],
+                        r["filename"],
+                        clear_existing=not full_rebuild,
+                    )
+            return {
+                "dry_run": False,
+                "fts_only": True,
+                "matched": len(rows),
+                "reindexed": len(rows),
+                "skipped": 0,
+                "skipped_whx1": 0,
+            }
+
         prepared: list[tuple[sqlite3.Row, list[Any], dict[str, Any] | None]] = []
         skipped = 0
+        skipped_whx1 = 0
         for r in rows:
+            if needs_whx1(r["filename"], r["source_mime"] or ""):
+                skipped += 1
+                skipped_whx1 += 1
+                continue
             try:
                 raw = self.cas.get_bytes(r["source_sha256"])
             except Exception:
                 skipped += 1
                 continue
             parts = extract_structured(raw, r["filename"], r["source_mime"] or "")
+            if not parts and bool(r["has_sections"]):
+                skipped += 1
+                continue
             new_prov: dict[str, Any] | None = None
             if r["artifact_family"] == "synci_capture" or str(r["source_mime"] or "").lower() == "application/json":
                 extra = extract_synci_provenance(raw)
@@ -6262,9 +6494,11 @@ class LibraryStore:
         if dry_run:
             return {
                 "dry_run": True,
+                "fts_only": False,
                 "matched": len(rows),
                 "reindexed": len(prepared),
                 "skipped": skipped,
+                "skipped_whx1": skipped_whx1,
             }
 
         reindexed = 0
@@ -6286,9 +6520,11 @@ class LibraryStore:
                 reindexed += 1
         return {
             "dry_run": False,
+            "fts_only": False,
             "matched": len(rows),
             "reindexed": reindexed,
             "skipped": skipped,
+            "skipped_whx1": skipped_whx1,
         }
 
     def list_ingest_runs(
@@ -6700,7 +6936,7 @@ class LibraryStore:
                 for (f, c, leg, p_scope, p_subs), n in facets.items()
             ],
             "legs": legs,
-            "subaccounts": [mask_subaccount_refs(s) for s in subs],
+            "subaccounts": [mask_subaccount_refs(s, peers=subs) for s in subs],
             "placement_counts": {
                 "subaccounts": placement_by_subaccount,
                 "kinds": placement_by_kind,
@@ -6977,6 +7213,14 @@ class LibraryStore:
         for col_name, col_ddl in additions:
             if col_name not in cols:
                 conn.execute(f"ALTER TABLE account_subaccounts ADD COLUMN {col_name} {col_ddl}")
+
+    @staticmethod
+    def _ensure_document_reading_column(conn: sqlite3.Connection) -> None:
+        """Idempotently add ``documents.reading_json``: the shared reader's READING of a photographed
+        document (``''`` when it was not read by the model). Additive; older builds ignore it."""
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        if "reading_json" not in cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN reading_json TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _scrub_event_account_counts(conn: sqlite3.Connection) -> None:
@@ -8224,7 +8468,8 @@ class LibraryStore:
                 doc_rows = conn.execute(
                     """
                     SELECT DISTINCT d.document_id, d.channel, d.artifact_family,
-                           d.provenance_json, p.provenance_json AS parent_provenance_json
+                           d.provenance_json, p.provenance_json AS parent_provenance_json,
+                           (d.reading_json != '') AS model_read
                     FROM documents d
                     JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                     LEFT JOIN documents p ON p.document_id = d.parent_document_id
@@ -8288,8 +8533,9 @@ class LibraryStore:
                     patch: dict[str, Any] | None = None
                     signal = ""
 
-                    # Signal (a): unique declared sub-account IBAN in indexed text.
-                    if declared_ibans:
+                    # Signal (a): unique declared sub-account IBAN in indexed text. A model transcription
+                    # never drives filing, so a model-read document's text is not a signal.
+                    if declared_ibans and not r["model_read"]:
                         sec_rows = conn.execute(
                             "SELECT markdown FROM sections WHERE document_id = ? ORDER BY ordinal",
                             (doc_id,),
@@ -12676,4 +12922,5 @@ class LibraryStore:
             parent_document_id=row["parent_document_id"],
             parent_sha256=row["parent_sha256"],
             ingest_run_id=row["ingest_run_id"],
+            reading_json=_row_reading_json(row),
         )

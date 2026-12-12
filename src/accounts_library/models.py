@@ -188,6 +188,8 @@ class DocumentRecord:
     parent_document_id: str | None = None
     parent_sha256: str | None = None
     ingest_run_id: str | None = None
+    #: The shared reader's READING of a photographed document as JSON; '' when not model-read.
+    reading_json: str = ""
 
 
 @dataclass(frozen=True)

@@ -457,7 +457,7 @@ def _filter_sync_states_for_account(
     Legacy ``account_id == ''`` rows are ignored when ``account_id`` is non-empty.
     When ``portal_wide`` is True (``capabilities.supports_accounts is False``), non-empty
     sibling account rows for the same ``(provider, artifact_id)`` are still merged because
-    every portal login fetches all accounts together.
+    every portal login fetches all accounts together. Explicit account evidence stays local.
     """
     target = (account_id or "").strip()
     if not target and not portal_wide:
@@ -470,7 +470,9 @@ def _filter_sync_states_for_account(
         row_acct = str(row.get("account_id") or "").strip()
         if not row_acct:
             continue
-        if not portal_wide and row_acct != target:
+        details = row.get("details")
+        scoped = isinstance(details, dict) and details.get("account_scoped") is True
+        if row_acct != target and (not portal_wide or scoped):
             continue
         aid = str(row.get("artifact_id") or "").strip()
         if not aid:
@@ -489,6 +491,9 @@ def _filter_sync_states_for_account(
     for key in ordered_keys:
         a_row = acct_rows.get(key)
         s_row = shared_rows.get(key)
+        own_details = a_row.get("details") if a_row else None
+        if isinstance(own_details, dict) and own_details.get("account_scoped") is True:
+            s_row = None
         if a_row is not None and s_row is not None:
             out.append(_merge_sync_state_rows(s_row, a_row))
         elif a_row is not None:

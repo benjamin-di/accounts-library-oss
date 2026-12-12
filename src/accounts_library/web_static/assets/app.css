@@ -470,6 +470,16 @@ a.sync-menu-item { text-decoration: none; box-sizing: border-box; }
   .form-row-2 { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
+  /* Keep the first filing in reach without shrinking month or tab targets. */
+  .account-header-card { padding-block: 8px; gap: 4px; margin-bottom: 4px; }
+  .account-header-title { row-gap: 4px; }
+  .account-header-meta { margin-top: 4px; }
+  .subtabs { margin-bottom: 6px; }
+  .month-grid { margin-bottom: 8px; }
+  .month-grid-head { row-gap: 2px; margin-bottom: 4px; }
+  .doc-filter-bar { margin-bottom: 4px; }
+  .filings-table tbody tr.year-row { padding: 0; border: 0; }
+  .filings-table tr.year-row th { padding: 4px; width: 100%; }
   .month-row { grid-template-columns: 30px repeat(12, minmax(0, 1fr)); gap: 2px; }
   .month-row.month-row-subacct { grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; }
   .month-row.month-row-subacct .month-subacct-label { grid-column: 1 / -1; margin-top: 4px; }

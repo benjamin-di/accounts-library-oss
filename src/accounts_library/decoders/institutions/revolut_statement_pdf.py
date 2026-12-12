@@ -22,42 +22,135 @@ from accounts_library.extraction import EXTRACTION_SCHEMA, validate_extraction
 REVOLUT_CURRENT_PDF_CATALOG_ID = "revolut/current-pdf"
 REVOLUT_SAVINGS_PDF_CATALOG_ID = "revolut/savings-pdf"
 REVOLUT_STATEMENT_PDF_DECODER_NAME = "revolut-statement-pdf"
-REVOLUT_STATEMENT_PDF_DECODER_VERSION = 2
+REVOLUT_STATEMENT_PDF_DECODER_VERSION = 4
 
 _SYMBOLS = {"€": "EUR", "£": "GBP", "$": "USD", "US$": "USD", "HK$": "HKD", "NZ$": "NZD", "A$": "AUD",
-            "AU$": "AUD", "C$": "CAD", "CA$": "CAD", "S$": "SGD", "SG$": "SGD", "¥": "JPY", "CHF": "CHF"}
-_NUM = r"\d{1,3}(?:,\d{3})*\.\d{2}"
-_SYM = r"(?:[A-Z]{1,2}\$|[€£$¥₹₩₪₺฿₱₫]|CHF|R)"
-# Older statements put the symbol after the amount (`20.89£`).
-_MONEY = rf"-?{_SYM}?{_NUM}(?:[€£$¥]| [A-Z]{{3}})?"
-_MONEY_RE = re.compile(rf"^(?P<neg>-)?(?P<sym>{_SYM})?(?P<num>{_NUM})(?:(?P<post>[€£$¥])| (?P<code>[A-Z]{{3}}))?$")
-_DATE = r"(?:[A-Z][a-z]{2} \d{1,2}, \d{4}|\d{1,2} [A-Z][a-z]{2} \d{4})"
+            "AU$": "AUD", "C$": "CAD", "CA$": "CAD", "S$": "SGD", "SG$": "SGD", "¥": "JPY", "CHF": "CHF",
+            "₩": "KRW", "₹": "INR", "₪": "ILS", "₺": "TRY", "฿": "THB", "₱": "PHP", "₫": "VND"}
+_PT_MONTHS = {
+    "janeiro": 1, "jan": 1, "fevereiro": 2, "fev": 2, "março": 3, "marco": 3, "mar": 3,
+    "abril": 4, "abr": 4, "maio": 5, "mai": 5, "junho": 6, "jun": 6, "julho": 7, "jul": 7,
+    "agosto": 8, "ago": 8, "setembro": 9, "set": 9, "outubro": 10, "out": 10,
+    "novembro": 11, "nov": 11, "dezembro": 12, "dez": 12,
+}
+_NUM = r"(?:\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2}|\d{1,3}(?:[ \u00a0.]\d{3})+,\d{2}|\d+,\d{2})"
+_INT_NUM = r"(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,2}(?:[ \u00a0.]\d{3})+|\d+)"
+_FX_NUM = rf"(?:{_NUM}|{_INT_NUM})"
+_SYM = r"(?:[A-Z]{1,2}\$|[€£$¥₹₩₪₺฿₱₫]|CHF[ \u00a0]?|R)"
+_POST_SYM = r"[A-Z]{1,2}\$|[€£$¥₹₩₪₺฿₱₫]"
+_POST = rf"(?:[ \u00a0]?(?:{_POST_SYM})|[ \u00a0][A-Z]{{3}})"
+# Older statements and Portuguese statements put the symbol or currency code after the amount.
+_MONEY = rf"-?(?:{_SYM})?{_NUM}(?:{_POST})?"
+_MONEY_RE = re.compile(
+    rf"^(?P<neg>-)?(?P<sym>{_SYM})?(?P<num>{_NUM})(?:[ \u00a0]?(?P<post>{_POST_SYM})|[ \u00a0](?P<code>[A-Z]{{3}}))?$"
+)
+# Foreign amounts on rate/fee lines may be zero-decimal (JPY, KRW, HUF, …) and always carry a currency.
+_FX_MONEY = rf"-?(?:{_SYM}{_FX_NUM}(?:{_POST})?|{_FX_NUM}{_POST})"
+_FX_MONEY_RE = re.compile(
+    rf"^(?P<neg>-)?(?P<sym>{_SYM})?(?P<num>{_FX_NUM})(?:[ \u00a0]?(?P<post>{_POST_SYM})|[ \u00a0](?P<code>[A-Z]{{3}}))?$"
+)
+_DATE = r"(?:[A-Z][a-z]{2} \d{1,2}, \d{4}|\d{1,2} [A-Z][a-z]{2} \d{4}|\d{2}/\d{2}/\d{4})"
+_DMY_DATE = r"\d{2}/\d{2}/\d{4}"
 # A booked row states its amount and the balance (its description may be empty); a pending or
-# reverted row only its amount.
+# reverted row only its amount. PT Sucursal rows carry two DD/MM/YYYY dates (posting, value).
+_ROW2_2DATE_RE = re.compile(
+    rf"^\s*(?P<date1>{_DMY_DATE})\s+(?P<date2>{_DMY_DATE})\s+(?:(?P<desc>\S.*?)\s{{2,}})?(?P<a1>{_MONEY})\s{{2,}}(?P<a2>{_MONEY})\s*$"
+)
+_ROW2_2DATE_LOOSE_RE = re.compile(
+    rf"^\s*(?P<date1>{_DMY_DATE})\s+(?P<date2>{_DMY_DATE})\s+(?:(?P<desc>\S.*?)\s+)?(?P<a1>{_MONEY})\s+(?P<a2>{_MONEY})\s*$"
+)
+_ROW1_2DATE_RE = re.compile(
+    rf"^\s*(?P<date1>{_DMY_DATE})\s+(?P<date2>{_DMY_DATE})\s+(?P<desc>\S.*?)\s{{2,}}(?P<a1>{_MONEY})\s*$"
+)
+_ROW1_2DATE_LOOSE_RE = re.compile(
+    rf"^\s*(?P<date1>{_DMY_DATE})\s+(?P<date2>{_DMY_DATE})\s+(?P<desc>\S.*?)\s+(?P<a1>{_MONEY})\s*$"
+)
 _ROW2_RE = re.compile(rf"^\s*(?P<date>{_DATE})\s{{2,}}(?:(?P<desc>\S.*?)\s{{2,}})?(?P<a1>{_MONEY})\s{{2,}}(?P<a2>{_MONEY})\s*$")
+_ROW2_LOOSE_RE = re.compile(rf"^\s*(?P<date>{_DATE})\s+(?:(?P<desc>\S.*?)\s+)?(?P<a1>{_MONEY})\s+(?P<a2>{_MONEY})\s*$")
 _ROW1_RE = re.compile(rf"^\s*(?P<date>{_DATE})\s{{2,}}(?P<desc>\S.*?)\s{{2,}}(?P<a1>{_MONEY})\s*$")
-_CURRENCY_BLOCK_RE = re.compile(r"\b([A-Z]{3}) Statement\b")
+_ROW1_LOOSE_RE = re.compile(rf"^\s*(?P<date>{_DATE})\s+(?P<desc>\S.*?)\s+(?P<a1>{_MONEY})\s*$")
+_CURRENCY_BLOCK_RE = re.compile(r"\b(?:(?P<en>[A-Z]{3}) Statement|Extrato de (?P<pt>[A-Z]{3}))\b")
 _CURRENT_SUMMARY_RE = re.compile(
-    rf"^\s*Account \((?P<product>Current Account|E-Money)\)\s+(?P<open>{_MONEY})\s+(?P<out>{_MONEY})\s+(?P<inn>{_MONEY})\s+(?P<close>{_MONEY})\s*$")
+    rf"^\s*(?:Account|Conta) \((?P<product>Current Account|E-Money|Conta Corrente)\)\s+(?P<open>{_MONEY})\s+(?P<out>{_MONEY})\s+(?P<inn>{_MONEY})\s+(?P<close>{_MONEY})\s*$"
+)
 _SAVINGS_LINE_RE = re.compile(rf"^\s*(?P<label>Opening Balance|Total Deposit|Total Withdrawal|Total Interest Paid|Closing Balance)\s+(?P<amt>{_MONEY})\s*$")
-_LONG_DATE = r"(?:[A-Z][a-z]+ \d{1,2}, \d{4}|\d{1,2} [A-Z][a-z]+ \d{4})"
-_PERIOD_RE = re.compile(rf"(?:Period: |from )(?P<start>{_LONG_DATE}) (?:–|to) (?P<end>{_LONG_DATE})")
+_EN_MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_PT_MONTH = r"(?:janeiro|jan|fevereiro|fev|mar[cç]o|mar|abril|abr|maio|mai|junho|jun|julho|jul|agosto|ago|setembro|set|outubro|out|novembro|nov|dezembro|dez)"
+_LONG_DATE = rf"(?:{_EN_MONTH} \d{{1,2}}, \d{{4}}|\d{{1,2}} {_EN_MONTH} \d{{4}}|\d{{1,2}} de {_PT_MONTH} de \d{{4}}|\d{{2}}/\d{{2}}/\d{{4}})"
+_PERIOD_RE = re.compile(
+    rf"\b(?:Period:\s*|Per[ií]odo:\s*|from\s+|de\s+)(?P<start>{_LONG_DATE})\s+(?:–|-|to|a|para)\s+(?P<end>{_LONG_DATE})"
+)
+_PT_LONG_DATE_RE = re.compile(r"^(\d{1,2})\s+de\s+([A-Za-zçÇ]+)\s+de\s+(\d{4})$", re.IGNORECASE)
 _IBAN_RE = re.compile(r"\bIBAN ([A-Z]{2}\d{2}[A-Z0-9]{10,30})\b")
+_RATE_LINE_RE = re.compile(
+    rf"^(?P<label>Revolut Rate|Taxa Revolut)\s+[^=]*=\s*(?:{_SYM})?\s*"
+    rf"(?P<rate>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d{{1,3}}(?:[ \u00a0.]\d{{3}})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
+    rf"(?![\d.,])"
+)
+_TRAILING_MONEY_RE = re.compile(
+    rf"(?:\)\s+|\s{{2,}}|(?:\(taxa ECB|\(ECB rate)[^)=]*?\s+)(?P<money>{_FX_MONEY})\s*$"
+)
+_FEE_LINE_RE = re.compile(rf"^(?:Fee|Comiss[aã]o|IS):\s*(?P<fee>{_MONEY})(?:\s+(?P<tail>{_FX_MONEY}))?\s*$")
+_CARD_LINE_RE = re.compile(r"^(?:Card|Cart[aã]o):\s*\S*(\d{4})(?:\s|$)")
+_TEXT_DETAIL_RE = re.compile(r"^(?:To|From|Reference|Para|De|Refer[eê]ncia):\s*")
+
+
+def _currency_heading(text: str) -> str | None:
+    m = _CURRENCY_BLOCK_RE.search(text)
+    if not m:
+        return None
+    return m.group("en") or m.group("pt")
+
+
+def _parse_rate(raw: str, *, is_pt: bool = False) -> str:
+    s = raw.strip().replace("\u00a0", "").replace(" ", "")
+    s = s.replace(".", "").replace(",", ".") if is_pt else s.replace(",", "")
+    return fmt_decimal(Decimal(s))
 
 
 def _money(raw: str) -> tuple[Decimal, str]:
     m = _MONEY_RE.match(raw.strip())
     if not m:
         raise ValueError(f"Revolut statement: unreadable amount {raw!r}")
-    value = Decimal(m.group("num").replace(",", ""))
-    currency = m.group("code") or _SYMBOLS.get(m.group("sym") or m.group("post") or "", "")
+    s = m.group("num").replace("\u00a0", "").replace(" ", "")
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    value = Decimal(s)
+    sym = (m.group("sym") or "").strip()
+    post = (m.group("post") or "").strip()
+    currency = m.group("code") or _SYMBOLS.get(sym or post, "")
+    return (-value if m.group("neg") else value), currency
+
+
+def _fx_money(raw: str) -> tuple[Decimal, str]:
+    m = _FX_MONEY_RE.match(raw.strip())
+    if not m:
+        raise ValueError(f"Revolut statement: unreadable foreign amount {raw!r}")
+    s = m.group("num").replace("\u00a0", "").replace(" ", "")
+    if re.search(r"[.,]\d{2}$", s):
+        head, tail = s[:-3], s[-2:]
+        s = head.replace(",", "").replace(".", "") + "." + tail
+    else:
+        s = s.replace(",", "").replace(".", "")
+    value = Decimal(s)
+    sym = (m.group("sym") or "").strip()
+    post = (m.group("post") or "").strip()
+    currency = m.group("code") or _SYMBOLS.get(sym or post, "")
     return (-value if m.group("neg") else value), currency
 
 
 def _date(raw: str) -> str:
-    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y"):
+    s = raw.strip()
+    pt_m = _PT_LONG_DATE_RE.match(s)
+    if pt_m:
+        month = _PT_MONTHS.get(pt_m.group(2).lower())
+        if month is not None:
+            return datetime(int(pt_m.group(3)), month, int(pt_m.group(1))).date().isoformat()
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%d/%m/%Y"):
         try:
-            return datetime.strptime(raw, fmt).date().isoformat()
+            return datetime.strptime(s, fmt).date().isoformat()
         except ValueError:
             continue
     raise ValueError(f"Revolut statement: unreadable date {raw!r}")
@@ -69,8 +162,34 @@ def _kind(text: str) -> str | None:
         return None
     if "Savings Statement" in head:
         return "savings"
-    if _CURRENCY_BLOCK_RE.search(text) and ("Account (Current Account)" in text or "Account (E-Money)" in text):
+    if _CURRENCY_BLOCK_RE.search(text) and any(
+        marker in text
+        for marker in ("Account (Current Account)", "Account (E-Money)", "Conta (Conta Corrente)", "Conta (E-Money)")
+    ):
         return "current"
+    return None
+
+
+def _match_row(line: str, mode: str) -> tuple[re.Match[str], bool] | None:
+    if mode == "booked":
+        for pat, two_dates in (
+            (_ROW2_2DATE_RE, True),
+            (_ROW2_2DATE_LOOSE_RE, True),
+            (_ROW2_RE, False),
+            (_ROW2_LOOSE_RE, False),
+        ):
+            m = pat.match(line)
+            if m:
+                return m, two_dates
+    for pat, two_dates in (
+        (_ROW1_2DATE_RE, True),
+        (_ROW1_2DATE_LOOSE_RE, True),
+        (_ROW1_RE, False),
+        (_ROW1_LOOSE_RE, False),
+    ):
+        m = pat.match(line)
+        if m:
+            return m, two_dates
     return None
 
 
@@ -109,9 +228,9 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
     mode = "booked"
     out_col = in_col = None
     for page_no, page in enumerate(text.split("\f"), start=1):
-        cm = _CURRENCY_BLOCK_RE.search("\n".join(page.splitlines()[:4]))
-        if cm and kind == "current" and cm.group(1) != block_currency:
-            block_currency, block, mode = cm.group(1), None, "booked"
+        heading_ccy = _currency_heading("\n".join(page.splitlines()[:6]))
+        if heading_ccy and kind == "current" and heading_ccy != block_currency:
+            block_currency, block, mode = heading_ccy, None, "booked"
         page_iban = _IBAN_RE.search(page)  # the labelled "IBAN" of the page's own account
         for line_no, line in enumerate(page.splitlines(), start=1):
             locator = f"PDF page {page_no}, line {line_no}"
@@ -127,7 +246,7 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
                         raise ValueError(f"Revolut statement block at {locator} states {stated_ccy} under a "
                                          f"{block_currency} heading")
                     block = _new_block(currency=block_currency or stated_ccy, opening=opening, closing=closing,
-                                       opening_loc=locator, product="current", ledger=sm.group("product"),
+                                       opening_loc=locator, product="current",
                                        iban=page_iban.group(1) if page_iban else "")
                     blocks.append(block)
                     mode = "booked"
@@ -138,39 +257,70 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
                     amount, ccy = _money(lm.group("amt"))
                     if lm.group("label") == "Opening Balance":
                         block = _new_block(currency=ccy, opening=amount, opening_loc=locator, product="savings",
-                                           ledger="savings", iban="")
+                                           iban="")
                         blocks.append(block)
                         mode = "booked"
                     elif block is not None and lm.group("label") == "Closing Balance":
                         block["closing"] = amount
                     continue
-            if stripped.startswith("Reverted from"):
+            if stripped.startswith(("Reverted from", "Revertidas de", "Revertido de")):
                 mode = "reversed"
                 continue
-            if stripped.startswith("Pending from"):
+            if stripped.startswith(("Pending from", "Pendentes de", "Pendente de")):
                 mode = "pending"
                 continue
-            if stripped.startswith("Account transactions from"):
+            if stripped.startswith(("Account transactions from", "Operações da conta de")):
                 mode = "booked"
                 continue
             if stripped.startswith(("Start date", "Date ")) and "Money out" in line and "Money in" in line:
                 out_col, in_col = line.index("Money out"), line.index("Money in")
                 continue
+            if (
+                "Dinheiro retirado" in line
+                and "Dinheiro recebido" in line
+                and not stripped.startswith("Produto")
+                and "Saldo inicial" not in line
+                and "Saldo disponível" not in line
+            ):
+                out_col, in_col = line.index("Dinheiro retirado"), line.index("Dinheiro recebido")
+                continue
             if block is None:
                 continue
-            rm = (_ROW2_RE.match(line) if mode == "booked" else None) or _ROW1_RE.match(line)
-            if rm:
-                row = {"date": _date(rm.group("date")), "description": (rm.group("desc") or "").strip(),
+            matched = _match_row(line, mode)
+            if matched:
+                rm, two_dates = matched
+                if two_dates:
+                    row_date = _date(rm.group("date2"))
+                    txn_date = _date(rm.group("date1"))
+                else:
+                    row_date = _date(rm.group("date"))
+                    txn_date = ""
+                row = {"date": row_date, "transaction_date": txn_date, "description": (rm.group("desc") or "").strip(),
                        "locator": locator, "first": rm.group("a1"), "second": rm.groupdict().get("a2"),
-                       "first_at": line.rfind(rm.group("a1")), "detail": [], "mode": mode}
+                       "first_at": line.rfind(rm.group("a1")), "out_col": out_col, "in_col": in_col,
+                       "detail": [], "mode": mode}
                 (block["rows"] if mode == "booked" else block["unbooked"]).append(row)
                 continue
             target = block["rows"] if mode == "booked" else block["unbooked"]
-            if target and stripped and not stripped.startswith(("©", "Page ", "Generated on")):
+            if target and stripped and not stripped.startswith(("©", "Page ", "Generated on", "Página ", "Gerado a")):
                 if _MONEY_RE.match(stripped):
                     target[-1]["detail"].append(("fx", stripped))
-                elif re.match(r"^(To|From|Card|Reference): ", stripped):
+                elif (rate_m := _RATE_LINE_RE.match(stripped)):
+                    target[-1]["detail"].append(
+                        ("fx_rate", _parse_rate(rate_m.group("rate"), is_pt=rate_m.group("label") == "Taxa Revolut"))
+                    )
+                    if (tail_m := _TRAILING_MONEY_RE.search(stripped)):
+                        target[-1]["detail"].append(("fx", tail_m.group("money")))
+                elif (fee_m := _FEE_LINE_RE.match(stripped)):
+                    target[-1]["detail"].append(("fee", fee_m.group("fee")))
+                    if fee_m.group("tail"):
+                        target[-1]["detail"].append(("fx", fee_m.group("tail")))
+                elif (card_m := _CARD_LINE_RE.match(stripped)):
+                    target[-1]["detail"].append(("card_last4", card_m.group(1)))
+                elif _TEXT_DETAIL_RE.match(stripped):
                     target[-1]["detail"].append(("text", stripped))
+                elif ")" in stripped and any(k == "fx_rate" for k, _ in target[-1]["detail"]) and (tail_m := _TRAILING_MONEY_RE.search(stripped)):
+                    target[-1]["detail"].append(("fx", tail_m.group("money")))
 
     if not blocks:
         raise ValueError("Revolut statement states no balance summary")
@@ -193,10 +343,8 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
             ref = f"savings-{section}"
         earlier = next((b for b in merged if b["ref"] == ref), None)
         if earlier is not None:
-            # The migration month states the e-money account and the bank account it moved to: one
-            # currency's ledger continues when the bank account opens at the e-money closing.
-            if not (earlier.get("ledger") == "E-Money" and block.get("ledger") == "Current Account"):
-                raise ValueError(f"Revolut statement states {ref} twice")
+            # Consecutive blocks of the same currency join on migration (e-money -> bank or
+            # branch migration) when the next block opens at the previous block's closing.
             if earlier["closing"] != block["opening"]:
                 raise ValueError(f"Revolut statement states {ref} twice and they do not join")
             earlier["rows"] += block["rows"]
@@ -231,7 +379,8 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
             raise ValueError(f"Revolut statement {ref} closes at {block['closing']}, rows reach {running}")
         for row in block["unbooked"]:
             amount, _ = _money(row["first"])
-            out = out_col is not None and in_col is not None and abs(row["first_at"] - out_col) < abs(row["first_at"] - in_col)
+            r_out, r_in = row["out_col"], row["in_col"]
+            out = r_out is not None and r_in is not None and abs(row["first_at"] - r_out) < abs(row["first_at"] - r_in)
             entries.append(_entry(ref, ccy, row, -amount if out else amount, None, row["mode"]))
         balances.append({"account_ref": ref, "kind": "opening", "date": start, "amount": fmt_decimal(block["opening"]),
                          "currency": ccy, "locator": block["opening_loc"]})
@@ -259,18 +408,41 @@ def decode_revolut_statement_pdf(data: bytes, facts: dict[str, Any], hints: dict
 
 
 def _entry(ref: str, ccy: str, row: dict[str, Any], amount: Decimal, balance: Decimal | None, status: str) -> dict[str, Any]:
-    fx = next((value for kind, value in row["detail"] if kind == "fx"), None)
-    original = _money(fx) if fx else None
-    counterparty = next((value.split(": ", 1)[1] for kind, value in row["detail"]
-                         if kind == "text" and value.startswith(("To: ", "From: "))), "")
+    original: tuple[Decimal, str] | None = None
+    for kind, value in row["detail"]:
+        if kind == "fx":
+            parsed = _fx_money(value)
+            if parsed[1] and parsed[1] != ccy:
+                original = parsed
+                break
+    orig_amt: str | None = None
+    orig_ccy = ""
+    if original is not None:
+        signed_orig = -abs(original[0]) if amount < 0 else abs(original[0])
+        orig_amt = fmt_decimal(signed_orig)
+        orig_ccy = original[1]
+    fx_rate = next((value for kind, value in row["detail"] if kind == "fx_rate"), None)
+    fees = [abs(_money(value)[0]) for kind, value in row["detail"] if kind == "fee"]
+    total_fee = sum(fees, Decimal("0"))
+    fee_str = fmt_decimal(total_fee) if total_fee else "0"
+    card_last4 = next((value for kind, value in row["detail"] if kind == "card_last4"), "")
+    counterparty = next(
+        (value.split(":", 1)[1].strip() for kind, value in row["detail"]
+         if kind == "text" and value.startswith(("To:", "From:", "Para:", "De:"))),
+        "",
+    )
+    meta: dict[str, Any] = {}
+    if card_last4:
+        meta["card_last4"] = card_last4
     return {
         "account_ref": ref, "locator": row["locator"], "date": row["date"], "booking_date": row["date"],
-        "transaction_date": "", "value_date": "", "timestamp": "", "amount": fmt_decimal(amount), "currency": ccy,
+        "transaction_date": row.get("transaction_date", ""), "value_date": "", "timestamp": "",
+        "amount": fmt_decimal(amount), "currency": ccy,
         "description": row["description"], "issuer_id": "", "type_raw": "",
-        "running_balance": fmt_decimal(balance) if balance is not None else None, "status": status, "fee": "0",
-        "original_amount": fmt_decimal(original[0]) if original and original[1] and original[1] != ccy else None,
-        "original_currency": original[1] if original and original[1] and original[1] != ccy else "",
-        "fx_rate": None, "counterparty": counterparty, "flags": [], "meta": {},
+        "running_balance": fmt_decimal(balance) if balance is not None else None, "status": status, "fee": fee_str,
+        "original_amount": orig_amt,
+        "original_currency": orig_ccy,
+        "fx_rate": fx_rate, "counterparty": counterparty, "flags": [], "meta": meta,
     }
 
 
@@ -346,7 +518,7 @@ _CURRENT_EXPECTED: dict[str, Any] = {'accounts': [{'currency': 'EUR',
                'locator': 'PDF page 1, line 6'}],
  'catalog_id': 'revolut/current-pdf',
  'decoder': 'revolut-statement-pdf',
- 'decoder_version': 2,
+ 'decoder_version': 4,
  'entries': [{'account_ref': 'current-eur',
               'amount': '-12.00',
               'booking_date': '2026-11-03',
@@ -402,7 +574,7 @@ _CURRENT_EXPECTED: dict[str, Any] = {'accounts': [{'currency': 'EUR',
               'issuer_id': '',
               'locator': 'PDF page 1, line 12',
               'meta': {},
-              'original_amount': '54.95',
+              'original_amount': '-54.95',
               'original_currency': 'USD',
               'running_balance': '538.00',
               'status': 'booked',
@@ -459,7 +631,7 @@ _SAVINGS_EXPECTED: dict[str, Any] = {'accounts': [{'currency': 'GBP',
                'locator': 'PDF page 1, line 6'}],
  'catalog_id': 'revolut/savings-pdf',
  'decoder': 'revolut-statement-pdf',
- 'decoder_version': 2,
+ 'decoder_version': 4,
  'entries': [{'account_ref': 'savings-gbp-1',
               'amount': '0.20',
               'booking_date': '2026-11-01',

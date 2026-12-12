@@ -36,6 +36,9 @@ from accounts_library.mcp_server import (
 )
 from accounts_library.models import DEFAULT_LEDGER_ID
 from accounts_library.pins import PinnedDocumentError
+from accounts_library.reading import reader_token as resolve_reader_token
+from accounts_library.reading import reader_url as resolve_reader_url
+from accounts_library.reading import reread_photos
 from accounts_library.store import LibraryStore, default_oidc_required_group
 from accounts_library.translation import TranslateConfig, TranslationLane, run_translation_loop
 from accounts_library.web_api import build_web_routes
@@ -202,6 +205,8 @@ def create_app(
     worker_enabled: bool | None = None,
     worker_poll_seconds: float = 15.0,
     worker_transport: Any = None,
+    reader_url: str | None = None,
+    reader_transport: Any = None,
     require_ledger_groups: bool | None = None,
     laptop_bridge: Any = None,
     android_bridge: Any = None,
@@ -215,6 +220,7 @@ def create_app(
     resolved_extraction_url = (
         extraction_url if extraction_url is not None else os.environ.get("AL_EXTRACTION_URL", "")
     ).strip()
+    resolved_reader_url = resolve_reader_url(reader_url)
     cat_env = os.environ.get("AL_CATALOG_PATH", "").strip()
     cat_path = Path(cat_env) if cat_env else (resolved_dir / "accounts-index.yaml")
     store = LibraryStore(
@@ -352,6 +358,8 @@ def create_app(
                         stop_event=stop_event,
                         poll_seconds=worker_poll_seconds,
                         transport=worker_transport,
+                        reader_endpoint=resolved_reader_url,
+                        reader_transport=reader_transport,
                     )
                 )
             if configured_sources:
@@ -413,6 +421,8 @@ def create_app(
         laptop_bridge=resolved_laptop_bridge,
         android_bridge=resolved_android_bridge,
         job_poller=job_poller,
+        reader_url=resolved_reader_url,
+        reader_transport=reader_transport,
     )
     if relay is not None:
         routes.append(Mount("/connect", app=relay.app()))
@@ -431,7 +441,12 @@ def create_app(
                 await self._inner(scope, receive, send)
                 return
             path = str(scope.get("path") or "")
-            if path.endswith("/raw") or path.endswith("/download") or path.startswith("/connect"):
+            if (
+                path.endswith("/raw")
+                or path.endswith("/clean")
+                or path.endswith("/download")
+                or path.startswith("/connect")
+            ):
                 await self._inner(scope, receive, send)
                 return
             await self._gzip(scope, receive, send)
@@ -484,7 +499,7 @@ def _cmd_subaccounts(args: argparse.Namespace) -> int:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps({"subaccounts": result["subaccounts"]}, indent=2) + "\n")
         printed = {"account_id": account_id, "placed": result["placed"], "ambiguous": len(result["ambiguous"]),
-                   "proposals": [mask_subaccount_refs(s) | {"statements": s["statements"]} for s in result["proposals"]]}
+                   "proposals": [mask_subaccount_refs(s, peers=result["subaccounts"]) | {"statements": s["statements"]} for s in result["proposals"]]}
         print(json.dumps(printed, indent=2))
         return 0
     try:
@@ -508,7 +523,7 @@ def _cmd_subaccounts(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "account_id": account_id,
-                "subaccounts": [mask_subaccount_refs(s) for s in subs],
+                "subaccounts": [mask_subaccount_refs(s, peers=subs) for s in subs],
             },
             indent=2,
         )
@@ -670,6 +685,16 @@ def main(argv: list[str] | None = None) -> int:
     p_worker.add_argument("--extractor-url", default=os.environ.get("AL_EXTRACTION_URL", ""))
     p_worker.add_argument("--batch-size", type=int, default=10)
 
+    p_reread = sub.add_parser(
+        "reread-photos",
+        help="Read stored photos, screenshots and photo-only PDFs through the document reader (AL_READER_URL)",
+    )
+    p_reread.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+    p_reread.add_argument("--reader-url", default=None, help="Document reader endpoint (default: AL_READER_URL)")
+    p_reread.add_argument("--document-id", action="append", default=[], help="Only this document (repeatable)")
+    p_reread.add_argument("--force", action="store_true", help="Read documents the model already read again")
+    p_reread.add_argument("--dry-run", action="store_true", help="Count the documents that would be offered; read none")
+
     p_staged = sub.add_parser("build-staged", help="Build a fresh staged v2 DB from a catalog and source roots")
     p_staged.add_argument("--catalog", type=Path, required=True)
     p_staged.add_argument("--output-dir", type=Path, default=None)
@@ -804,6 +829,11 @@ def main(argv: list[str] | None = None) -> int:
     p_reindex.add_argument("--account-id", default=None, help="Optional account_id filter")
     p_reindex.add_argument("--document-id", action="append", default=[], help="Optional document_id filter (repeatable)")
     p_reindex.add_argument("--dry-run", action="store_true", help="Report matched documents without modifying SQLite")
+    p_reindex.add_argument(
+        "--fts-only",
+        action="store_true",
+        help="Rebuild fts_chunks from stored sections without re-extracting CAS blobs",
+    )
 
     p_translate = sub.add_parser(
         "translate",
@@ -940,6 +970,19 @@ def main(argv: list[str] | None = None) -> int:
         store = LibraryStore(args.data_dir)
         count = asyncio.run(process_pending_whx1_once(store, args.extractor_url, batch_size=args.batch_size))
         print(json.dumps({"processed": count}))
+        return 0
+    if args.cmd == "reread-photos":
+        endpoint = resolve_reader_url(args.reader_url)
+        if not endpoint and not args.dry_run:
+            raise SystemExit("AL_READER_URL (or --reader-url) is required for reread-photos.")
+        if not resolve_reader_token() and not args.dry_run:
+            raise SystemExit("AL_READER_TOKEN_FILE must name a readable caller token for reread-photos.")
+        store = LibraryStore(args.data_dir)
+        wanted = {d.strip() for d in args.document_id if d.strip()} or None
+        report = asyncio.run(
+            reread_photos(store, endpoint, document_ids=wanted, force=args.force, dry_run=args.dry_run)
+        )
+        print(json.dumps(report, indent=2))
         return 0
     if args.cmd == "build-staged":
         if not args.dry_run and args.output_dir is None:
@@ -1119,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
             account_id=args.account_id,
             document_ids=args.document_id or None,
             dry_run=args.dry_run,
+            fts_only=args.fts_only,
         )
         print(json.dumps(summary, indent=2))
         return 0

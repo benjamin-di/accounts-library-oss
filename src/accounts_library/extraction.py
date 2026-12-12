@@ -76,6 +76,10 @@ _ENTRY_KEYS: frozenset[str] = frozenset(
 _BALANCE_KEYS: frozenset[str] = frozenset(
     {"account_ref", "kind", "date", "amount", "currency", "locator"}
 )
+_PROJECTION_KEYS: frozenset[str] = frozenset(
+    {"account_ref", "date", "period_label", "kind", "amount", "currency", "locator", "meta"}
+)
+_OPTIONAL_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"projections"})
 _FEED_KEYS: frozenset[str] = frozenset({"since", "newest", "delivered", "window"})
 
 
@@ -195,7 +199,13 @@ def validate_extraction(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate `payload` against the locked `extraction/1` contract and return a clean dict."""
     if not isinstance(payload, Mapping):
         raise ExtractionValidationError("Extraction payload must be a mapping")
-    _require_keys(payload, _TOP_LEVEL_KEYS, "extraction")
+    payload_keys = set(payload.keys())
+    missing_top = sorted(_TOP_LEVEL_KEYS - payload_keys)
+    if missing_top:
+        raise ExtractionValidationError(f"extraction missing required field(s): {', '.join(missing_top)}")
+    extra_top = sorted(payload_keys - (_TOP_LEVEL_KEYS | _OPTIONAL_TOP_LEVEL_KEYS))
+    if extra_top:
+        raise ExtractionValidationError(f"extraction has unknown field(s): {', '.join(extra_top)}")
 
     if payload["schema"] != EXTRACTION_SCHEMA:
         raise ExtractionValidationError(
@@ -402,7 +412,42 @@ def validate_extraction(payload: Mapping[str, Any]) -> dict[str, Any]:
             "window": dict(raw_feed["window"]),
         }
 
-    return {
+    projections: list[dict[str, Any]] | None = None
+    if "projections" in payload:
+        raw_projections = payload["projections"]
+        if not isinstance(raw_projections, list):
+            raise ExtractionValidationError("extraction.projections must be a list")
+        projections = []
+        for idx, proj in enumerate(raw_projections):
+            ctx = f"extraction.projections[{idx}]"
+            if not isinstance(proj, Mapping):
+                raise ExtractionValidationError(f"{ctx} must be an object")
+            _require_keys(proj, _PROJECTION_KEYS, ctx)
+            acc_ref = _require_str(proj["account_ref"], f"{ctx}.account_ref", non_empty=True)
+            if not _ACCOUNT_REF_RE.fullmatch(acc_ref):
+                raise ExtractionValidationError(
+                    f"{ctx}.account_ref must be a payload-local key matching ^[a-z0-9_-]{{1,16}}$, got {acc_ref!r}"
+                )
+            if acc_ref not in account_refs:
+                raise ExtractionValidationError(f"{ctx}.account_ref {acc_ref!r} not declared in extraction.accounts")
+            raw_meta = proj["meta"]
+            if not isinstance(raw_meta, dict):
+                raise ExtractionValidationError(f"{ctx}.meta must be an object")
+            _assert_no_floats(raw_meta, f"{ctx}.meta")
+            projections.append(
+                {
+                    "account_ref": acc_ref,
+                    "date": str(_validate_iso_date(proj["date"], f"{ctx}.date", allow_empty=True)),
+                    "period_label": _require_str(proj["period_label"], f"{ctx}.period_label"),
+                    "kind": _require_str(proj["kind"], f"{ctx}.kind", non_empty=True),
+                    "amount": str(_validate_decimal_str(proj["amount"], f"{ctx}.amount")),
+                    "currency": _validate_currency(proj["currency"], f"{ctx}.currency"),
+                    "locator": _require_str(proj["locator"], f"{ctx}.locator"),
+                    "meta": dict(raw_meta),
+                }
+            )
+
+    out: dict[str, Any] = {
         "schema": EXTRACTION_SCHEMA,
         "decoder": decoder,
         "decoder_version": decoder_version,
@@ -418,6 +463,9 @@ def validate_extraction(payload: Mapping[str, Any]) -> dict[str, Any]:
         "notes": list(raw_notes),
         "feed": feed,
     }
+    if projections is not None:
+        out["projections"] = projections
+    return out
 
 
 def make_failed_extraction(

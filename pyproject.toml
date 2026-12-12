@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "accounts-library"
-version = "4.64.0"
-description = "Primary-source accounts document library, SHA-256 CAS, SQLite FTS5 search, strict-CSP WebUI, and read-only MCP"
+version = "4.74.2"
+description = "Primary-source accounts document library, SHA-256 CAS, SQLite FTS5 search, strict-CSP WebUI, and scoped MCP"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "benjamin-di" }]

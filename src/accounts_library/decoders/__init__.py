@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import importlib
 import logging
 import subprocess
@@ -14,14 +16,81 @@ from accounts_library.extraction import VALID_SOURCE_KINDS
 log = logging.getLogger("accounts_library.decoders")
 
 # Single place for not_applicable catalog categories and library-own non-financial artifact kinds.
+# Structured financial categories (`tax`, `advice`, `capital_call`, `distribution`) are intentionally
+# excluded here so new providers' tax/advice/PE documents fail closed as `missing` until explicitly
+# decoded or given a typed `CatalogDisposition`.
 NOT_APPLICABLE_CATEGORIES: frozenset[str] = frozenset({"legal", "other"})
 NOT_APPLICABLE_FAMILIES: frozenset[str] = frozenset(
-    {"note", "notes", "screenshot", "screenshots", "legal", "terms", "privacy", "disclosure"}
+    {
+        "note",
+        "notes",
+        "screenshot",
+        "screenshots",
+        "legal",
+        "terms",
+        "privacy",
+        "disclosure",
+        "other",
+        "advice",
+        "correspondence",
+        "audit",
+        "trade_confirmation",
+    }
 )
 NOT_APPLICABLE_ARTIFACT_NAMES: frozenset[str] = frozenset(
-    {"note", "notes", "screenshot", "screenshots", "legal", "terms", "privacy", "disclosure"}
+    {
+        "note",
+        "notes",
+        "screenshot",
+        "screenshots",
+        "legal",
+        "terms",
+        "privacy",
+        "disclosure",
+        "audit",
+        "correspondence",
+    }
 )
+@dataclass(frozen=True)
+class CatalogDisposition:
+    """Typed non-decoded disposition for a catalog ID."""
+
+    status: str  # "read_elsewhere" or "not_applicable"
+    reason: str
+    consumer: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in ("read_elsewhere", "not_applicable"):
+            raise ValueError(f"CatalogDisposition.status must be 'read_elsewhere' or 'not_applicable', got {self.status!r}")
+        if not self.reason or not self.reason.strip():
+            raise ValueError("CatalogDisposition.reason must be non-empty")
+
+
+CATALOG_DISPOSITIONS: dict[str, CatalogDisposition] = {
+    "deutsche-bank/postbox_kontoabrechnung": CatalogDisposition(
+        "not_applicable",
+        "quarterly fee/interest notice; bookings in deutsche-bank/postbox_kontoauszug",
+    ),
+    "deutsche-bank/postbox_kontostandsmitteilung": CatalogDisposition(
+        "not_applicable",
+        "balance notice; balances proven by deutsche-bank/postbox_kontoauszug",
+    ),
+    "deutsche-bank/postbox_depot_reports": CatalogDisposition(
+        "not_applicable",
+        "custody depot report outside cash-ledger extraction/1",
+    ),
+    "deutsche-bank/postbox_tax_documents": CatalogDisposition(
+        "not_applicable",
+        "annual tax certificate outside cash-ledger extraction/1",
+    ),
+}
+NOT_APPLICABLE_CATALOG_IDS: frozenset[str] = frozenset(CATALOG_DISPOSITIONS)
 STATEMENT_CATEGORIES: frozenset[str] = frozenset({"statement", "statements", "feed", "export"})
+FINANCIAL_CATEGORIES: frozenset[str] = STATEMENT_CATEGORIES | frozenset({"data_export", "holdings"})
+_PDF_TEXT_CACHE: contextvars.ContextVar[dict[bytes, str] | None] = contextvars.ContextVar(
+    "_accounts_library_pdf_layout_text_cache",
+    default=None,
+)
 STATEMENT_FAMILIES: frozenset[str] = frozenset(
     {
         "estatement",
@@ -128,16 +197,20 @@ class DecoderRegistry:
         ``("ambiguous", specs)`` when two or more return ``True``, or ``("none", [])``.
         """
         matched: list[DecoderSpec] = []
-        for spec in self.latest_specs():
-            if spec.detect is None:
-                continue
-            try:
-                res = spec.detect(data, dict(facts))
-            except Exception as exc:
-                log.warning("Decoder %s v%d detect() failed: %s", spec.name, spec.version, exc)
-                continue
-            if res is True:
-                matched.append(spec)
+        cache_token = _PDF_TEXT_CACHE.set({})
+        try:
+            for spec in self.latest_specs():
+                if spec.detect is None:
+                    continue
+                try:
+                    res = spec.detect(data, dict(facts))
+                except Exception as exc:
+                    log.warning("Decoder %s v%d detect() failed: %s", spec.name, spec.version, exc)
+                    continue
+                if res is True:
+                    matched.append(spec)
+        finally:
+            _PDF_TEXT_CACHE.reset(cache_token)
         if len(matched) == 1:
             return "matched", matched
         if len(matched) > 1:
@@ -149,10 +222,15 @@ def pdf_layout_text(data: bytes, *, timeout: float = 30.0) -> str:
     """Extract layout-preserving text from PDF bytes via `pdftotext -layout - -`."""
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("pdf_layout_text expects bytes")
+    raw = bytes(data)
+    cache = _PDF_TEXT_CACHE.get()
+    cache_key = hashlib.sha256(raw).digest() if cache is not None else None
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     try:
         proc = subprocess.run(
             ["pdftotext", "-layout", "-", "-"],
-            input=bytes(data),
+            input=raw,
             capture_output=True,
             timeout=timeout,
             check=True,
@@ -164,7 +242,10 @@ def pdf_layout_text(data: bytes, *, timeout: float = 30.0) -> str:
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"pdftotext failed (rc={exc.returncode}): {stderr[:300]}") from exc
-    return proc.stdout.decode("utf-8", errors="replace")
+    text = proc.stdout.decode("utf-8", errors="replace")
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = text
+    return text
 
 
 def _load_private_module() -> Any | None:
@@ -238,18 +319,41 @@ def resolve_catalog_id(
     return None
 
 
+def get_catalog_disposition(catalog_id: str) -> CatalogDisposition | None:
+    """Return any explicit typed disposition (`read_elsewhere` or `not_applicable`) for `catalog_id`."""
+    norm = (catalog_id or "").strip().lower()
+    if not norm:
+        return None
+    if norm in CATALOG_DISPOSITIONS:
+        return CATALOG_DISPOSITIONS[norm]
+    priv_mod = _load_private_module()
+    if priv_mod is not None:
+        priv_map = getattr(priv_mod, "PRIVATE_CATALOG_DISPOSITIONS", None)
+        if isinstance(priv_map, Mapping) and norm in priv_map:
+            return priv_map[norm]
+    return None
+
+
 def is_not_applicable_catalog_id(
     catalog_id: str,
     *,
     category: str = "",
     artifact_family: str = "",
+    include_other: bool = True,
 ) -> bool:
-    """Return True when a catalog ID represents non-decodable content (legal/other/note/screenshot)."""
-    if (category or "").strip().lower() in NOT_APPLICABLE_CATEGORIES:
+    """Return True when a catalog ID represents non-decodable content (legal/tax/advice/audit/note/screenshot/other)."""
+    norm_cat = (category or "").strip().lower()
+    if norm_cat in NOT_APPLICABLE_CATEGORIES and (include_other or norm_cat != "other"):
         return True
-    if (artifact_family or "").strip().lower() in NOT_APPLICABLE_FAMILIES:
+    norm_fam = (artifact_family or "").strip().lower()
+    if norm_fam in NOT_APPLICABLE_FAMILIES and (
+        norm_fam != "other" or (include_other and norm_cat not in FINANCIAL_CATEGORIES)
+    ):
         return True
     norm = (catalog_id or "").strip().lower()
+    disp = get_catalog_disposition(norm)
+    if disp is not None:
+        return disp.status == "not_applicable"
     artifact = norm.rsplit("/", 1)[-1] if "/" in norm else norm
     if artifact in NOT_APPLICABLE_ARTIFACT_NAMES:
         return True
@@ -263,11 +367,14 @@ def is_statement_catalog_id(
     artifact_family: str = "",
 ) -> bool:
     """Return True when a catalog ID represents a statement/feed/export ordered first in registry views."""
+    norm = (catalog_id or "").strip().lower()
+    disp = get_catalog_disposition(norm)
+    if disp is not None and disp.status == "not_applicable":
+        return False
     if (category or "").strip().lower() in STATEMENT_CATEGORIES:
         return True
     if (artifact_family or "").strip().lower() in STATEMENT_FAMILIES:
         return True
-    norm = (catalog_id or "").strip().lower()
     artifact = norm.rsplit("/", 1)[-1] if "/" in norm else norm
     return any(
         tok in artifact

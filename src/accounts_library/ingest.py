@@ -55,6 +55,20 @@ _ALLOWED_COMPLETION_STATUSES = frozenset(
         "login_timeout",
     }
 )
+_FATAL_COVERAGE_STATUSES = frozenset(
+    {
+        "error",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "login_timeout",
+    }
+)
+_AMBIGUOUS_DELIVERY_ERROR_RE = re.compile(
+    r"(?i)\b(?:sink|upload|deliver(?:y|ed)?|ingest(?:_failed)?|sha_mismatch|file_missing|"
+    r"sha256\s*mismatch|urlopen|timed?\s*out|remote\s+end\s+closed|connection\s+(?:reset|refused|aborted)|"
+    r"redirect|pull_failed|size_error|batch_size_exceeded|commit_failed|http\s*[345]\d\d|status\s*[45]\d\d)\b"
+)
 
 _AUTH_HEADER_RE = re.compile(
     r"""(?i)(?:"|')?authorization(?:"|')?\s*[:=]\s*(?:"|')?(?:bearer\s+|basic\s+)?[^\s,;\"'}\]]+(?:"|')?"""
@@ -82,6 +96,8 @@ _CARD_LIKE_SEG_RE = re.compile(r"^(?:\d{4}[-xX*]?){3,4}\d{2,4}$")
 _OPAQUE_ID_SEG_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9_-]{12,}$")
 
 _SENSITIVE_DIAG_KEY_PARTS = (
+    "account_ref",
+    "by_account",
     "authorization",
     "cookie",
     "token",
@@ -615,10 +631,56 @@ def commit_manifest(
     touched_accounts: list[str] = []
     touched_scopes: list[str] = []
     total_bytes = 0
+    blocked_artifacts: set[str] = set()
+    blocked_families: set[str] = set()
+    block_all_coverage = False
+    unknown_family = False
 
-    for item in items:
+    def _route_item(filename: str, prov: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        facts = extract_routing_facts(prov)
+        routed = route_capture_file(
+            catalog,
+            filename=filename,
+            provider=clean_provider,
+            rel=facts["rel"],
+            artifact=facts["artifact"],
+            kind=facts["kind"],
+            doc_type=facts["doc_type"],
+            owner=facts["owner"],
+            channel=channel,
+            ledger_id=clean_ledger,
+            actor=clean_actor,
+            requested_account_id=requested_account_id,
+        )
+        family = str(routed.get("artifact_family") or classify_artifact_family(prov, filename))
+        return routed, family
+
+    def _mark_item_unsupported(item_obj: Any, family_name: str = "") -> None:
+        nonlocal block_all_coverage, unknown_family
+        if not isinstance(item_obj, dict):
+            block_all_coverage = True
+            return
+        # Batch cutoffs include unvisited items. Resolve their family just as
+        # for a fetched file so family-only marks cannot hide a failed month.
+        _, filename, _, prov = _normalize_item(item_obj)
+        art = _item_reliable_artifact_id(item_obj, prov)
+        if not art:
+            block_all_coverage = True
+            return
+        blocked_artifacts.add(art.lower())
+        if not family_name and filename:
+            _, family_name = _route_item(filename, prov)
+        if family_name:
+            blocked_families.add(family_name.strip().lower())
+        else:
+            # Without a filename we cannot attribute family-only marks. Keep
+            # independent evidence explicitly keyed by a different artifact.
+            unknown_family = True
+
+    for idx, item in enumerate(items):
         if not isinstance(item, dict):
             commit_errors.append("invalid_entry")
+            block_all_coverage = True
             continue
         file_id, filename, expected_sha, prov = _normalize_item(item)
         if (
@@ -629,6 +691,7 @@ def commit_manifest(
             or not _SHA256_RE.fullmatch(expected_sha)
         ):
             commit_errors.append(f"invalid_metadata:{filename or file_id}")
+            _mark_item_unsupported(item)
             continue
 
         try:
@@ -646,47 +709,48 @@ def commit_manifest(
                 if existing_doc_id:
                     duplicates += 1
                     committed_ids.append(existing_doc_id)
+                    existing_binding = store.get_active_binding(existing_doc_id)
+                    if existing_binding is not None:
+                        if existing_binding.account_id.startswith("unmapped:"):
+                            triage_count += 1
+                            _mark_item_unsupported(item)
+                        else:
+                            matched_count += 1
+                            if existing_binding.account_id not in touched_accounts:
+                                touched_accounts.append(existing_binding.account_id)
+                            touched_scopes.append(existing_binding.owner_scope)
                     continue
             commit_errors.append(f"file_missing:{filename}")
+            _mark_item_unsupported(item)
             continue
         except Exception as exc:
             if raise_on_fetch_error:
                 raise
             commit_errors.append(f"pull_failed:{filename}:{type(exc).__name__}")
+            _mark_item_unsupported(item)
             continue
 
         if not raw_bytes or len(raw_bytes) > max_file_bytes:
             commit_errors.append(f"size_error:{filename}")
+            _mark_item_unsupported(item)
             continue
         total_bytes += len(raw_bytes)
         if total_bytes > max_total_bytes:
             commit_errors.append(f"batch_size_exceeded:{filename}")
+            for remaining_item in items[idx:]:
+                _mark_item_unsupported(remaining_item)
             break
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if not hmac.compare_digest(actual_sha, expected_sha):
             commit_errors.append(f"sha_mismatch:{filename}")
+            _mark_item_unsupported(item)
             continue
 
-        facts = extract_routing_facts(prov)
-        routed = route_capture_file(
-            catalog,
-            filename=filename,
-            provider=clean_provider,
-            rel=facts["rel"],
-            artifact=facts["artifact"],
-            kind=facts["kind"],
-            doc_type=facts["doc_type"],
-            owner=facts["owner"],
-            channel=channel,
-            ledger_id=clean_ledger,
-            actor=clean_actor,
-            requested_account_id=requested_account_id,
-        )
+        routed, family = _route_item(filename, prov)
         account_id = str(routed["account_id"])
         scope = str(routed["owner_scope"])
         accounting_role = str(routed["accounting_role"])
         allowed_consumers = list(routed.get("consumers") or [])
-        family = str(routed.get("artifact_family") or classify_artifact_family(prov, filename))
         primary_channel = str(routed.get("primary_channel") or "").strip().lower()
         if (
             routed["status"] == "matched"
@@ -751,6 +815,7 @@ def commit_manifest(
                 duplicates += 1
             if doc.account_id.startswith("unmapped:"):
                 triage_count += 1
+                _mark_item_unsupported(item, doc.artifact_family)
             else:
                 matched_count += 1
             committed_ids.append(doc.document_id)
@@ -771,6 +836,7 @@ def commit_manifest(
                 on_file_committed(file_id, doc)
         except Exception as exc:
             commit_errors.append(f"ingest_failed:{filename}:{type(exc).__name__}")
+            _mark_item_unsupported(item, family)
 
     errors: list[str] = [*provider_errors, *commit_errors]
 
@@ -915,23 +981,32 @@ def commit_manifest(
 
     raw_coverage = manifest.get("coverage")
     if isinstance(raw_coverage, (dict, list)) and raw_coverage:
-        apply_coverage_updates(
-            store,
-            catalog=catalog,
-            ledger_id=clean_ledger,
-            actor=clean_actor,
-            provider=clean_provider,
-            coverage=raw_coverage,
-            requested_from=str(
-                manifest.get("requested_from") or manifest.get("from_date") or manifest.get("period_start") or ""
-            ).strip(),
-            requested_to=str(
-                manifest.get("requested_to") or manifest.get("to_date") or manifest.get("period_end") or ""
-            ).strip(),
+        gated_coverage = gate_coverage_updates(
+            raw_coverage,
             status=status,
-            run_id=clean_run_id or window_id,
-            default_account_ids=target_account_ids,
+            blocked_artifacts=blocked_artifacts,
+            blocked_families=blocked_families,
+            unknown_family=unknown_family,
+            block_all=block_all_coverage,
         )
+        if gated_coverage:
+            apply_coverage_updates(
+                store,
+                catalog=catalog,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                coverage=gated_coverage,
+                requested_from=str(
+                    manifest.get("requested_from") or manifest.get("from_date") or manifest.get("period_start") or ""
+                ).strip(),
+                requested_to=str(
+                    manifest.get("requested_to") or manifest.get("to_date") or manifest.get("period_end") or ""
+                ).strip(),
+                status=status,
+                run_id=clean_run_id or window_id,
+                default_account_ids=target_account_ids,
+            )
 
     raw_observed = manifest.get("observed")
     if isinstance(raw_observed, dict) and raw_observed:
@@ -944,9 +1019,9 @@ def commit_manifest(
             runner=clean_runner,
         )
 
-    if status in ("ok", "empty") and target_account_ids:
+    if status in ("ok", "empty") and not block_all_coverage and triage_count == 0 and not blocked_artifacts and target_account_ids:
         store.touch_accounts_last_synced(target_account_ids, ledger_id=clean_ledger, actor=clean_actor)
-    elif status == "partial" and validated_touched:
+    elif status in ("ok", "partial") and not block_all_coverage and validated_touched:
         store.touch_accounts_last_synced(validated_touched, ledger_id=clean_ledger, actor=clean_actor)
 
     return CommitReceipt(
@@ -1214,6 +1289,118 @@ def _months_beyond_portal_history(
     return out
 
 
+def _item_reliable_artifact_id(item: Any, prov: dict[str, Any] | None = None) -> str:
+    """Return an item's explicit artifact_id when reliably present, else empty string."""
+    if isinstance(prov, dict):
+        art = extract_routing_facts(prov)["artifact"]
+        if art:
+            return art
+    if not isinstance(item, dict):
+        return ""
+    direct = str(item.get("artifact_id") or item.get("artifact") or "").strip()
+    if direct:
+        return direct
+    for nested_key in ("provenance", "meta"):
+        nested = item.get(nested_key)
+        if isinstance(nested, dict):
+            art = extract_routing_facts(nested)["artifact"]
+            if art:
+                return art
+    return ""
+
+
+def _coverage_artifact_entries(
+    coverage: dict[str, Any] | list[dict[str, Any]] | None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Extract normalized `(artifact_id, info)` pairs from any supported coverage payload shape."""
+    items = coverage
+    if isinstance(coverage, dict) and isinstance(coverage.get("artifacts"), (dict, list)):
+        items = coverage["artifacts"]
+    if isinstance(items, dict):
+        return [
+            (str(key).strip(), info) for key, info in items.items()
+            if key not in ("marks", "coverage_marks") and str(key).strip() and isinstance(info, dict)
+        ]
+    entries = []
+    for info in items or ():
+        if isinstance(info, dict):
+            aid = str(info.get("artifact_id") or info.get("artifact") or info.get("id") or "").strip()
+            if aid:
+                entries.append((aid, info))
+    return entries
+
+
+def gate_coverage_updates(
+    coverage: dict[str, Any] | list[dict[str, Any]] | None,
+    *,
+    status: str,
+    blocked_artifacts: Iterable[str] = (),
+    blocked_families: Iterable[str] = (),
+    unknown_family: bool = False,
+    block_all: bool = False,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """Filter out unsupported coverage entries and marks before `apply_coverage_updates`.
+
+    Withholds new bounds, `verified_intervals`, `exhausted`, coverage marks, and clean dates
+    for failed/triaged/unverified artifacts (or all artifacts when `block_all=True` or the run
+    status is fatal), while preserving clean siblings, legitimate empty runs, and `session_budget`
+    verified chunks.
+    """
+    if not coverage or block_all:
+        return None
+    clean_status = (status or "").strip().lower()
+    if clean_status in _FATAL_COVERAGE_STATUSES:
+        return None
+
+    blocked_arts = {str(a).strip().lower() for a in (blocked_artifacts or ()) if str(a).strip()}
+    blocked_marks = blocked_arts | {
+        str(f).strip().lower() for f in (blocked_families or ()) if str(f).strip()
+    }
+
+    def _entry_allowed(aid: str, info: dict[str, Any]) -> bool:
+        if not aid:
+            return False
+        if aid.strip().lower() in blocked_arts:
+            return False
+        entry_status = str(info.get("status") or "").strip().lower()
+        return entry_status not in _FATAL_COVERAGE_STATUSES
+
+    def _filter_marks(raw_marks: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_marks, list):
+            return []
+        kept: list[dict[str, Any]] = []
+        for m in raw_marks:
+            if not isinstance(m, dict):
+                continue
+            m_aid = str(m.get("artifact_id") or "").strip().lower()
+            m_fam = str(m.get("artifact_family") or "").strip().lower()
+            if unknown_family and not m_aid:
+                continue
+            if blocked_marks:
+                if (m_aid and m_aid in blocked_marks) or (m_fam and m_fam in blocked_marks):
+                    continue
+                if not m_aid and not m_fam:
+                    continue
+            kept.append(m)
+        return kept
+
+    # Normalize all wire formats once. Retain duplicate artifact IDs with
+    # independent account selectors rather than collapsing them into a map.
+    out: dict[str, Any] = {}
+    kept = [
+        dict(info, artifact_id=aid)
+        for aid, info in _coverage_artifact_entries(coverage)
+        if _entry_allowed(aid, info)
+    ]
+    if kept:
+        out["artifacts"] = kept
+    if isinstance(coverage, dict):
+        marks = _filter_marks(coverage.get("marks") or coverage.get("coverage_marks"))
+        if marks:
+            out["marks"] = marks
+    return out or None
+
+
 def apply_coverage_updates(
     store: LibraryStore,
     *,
@@ -1251,25 +1438,8 @@ def apply_coverage_updates(
         resolved_defaults[0] if len(resolved_defaults) == 1 else ""
     )
 
-    entries: list[tuple[str, dict[str, Any]]] = []
+    entries = _coverage_artifact_entries(coverage)
     if isinstance(coverage, dict):
-        # Support either `{artifact_id: {...}}` or `{"artifacts": {...}, "marks": [...]}`
-        if isinstance(coverage.get("artifacts"), dict):
-            for aid, info in coverage["artifacts"].items():
-                if isinstance(info, dict):
-                    entries.append((str(aid).strip(), info))
-        elif isinstance(coverage.get("artifacts"), list):
-            for info in coverage["artifacts"]:
-                if isinstance(info, dict):
-                    aid = str(info.get("artifact_id") or info.get("artifact") or info.get("id") or "").strip()
-                    if aid:
-                        entries.append((aid, info))
-        else:
-            for k, v in coverage.items():
-                if k in ("marks", "coverage_marks"):
-                    continue
-                if isinstance(v, dict):
-                    entries.append((str(k).strip(), v))
         raw_marks = coverage.get("marks") or coverage.get("coverage_marks")
         if isinstance(raw_marks, list):
             for m in raw_marks:
@@ -1304,15 +1474,37 @@ def apply_coverage_updates(
                     )
                 except PermissionError:
                     continue
-    elif isinstance(coverage, list):
-        for info in coverage:
-            if isinstance(info, dict):
-                aid = str(info.get("artifact_id") or info.get("artifact") or info.get("id") or "").strip()
-                if aid:
-                    entries.append((aid, info))
+
+    # Resolve each scoped row before projecting it into legacy per-account state.
+    # Never propagate unknown selectors to requested accounts or persist raw refs.
+    scoped_entries: list[tuple[str, dict[str, Any]]] = []
+    for aid, info in entries:
+        if "by_account" not in info:
+            scoped_entries.append((aid, info))
+            continue
+        if not isinstance(info["by_account"], list):
+            continue
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in info["by_account"]:
+            if not isinstance(row, dict) or not str(row.get("account_ref") or "").strip():
+                continue
+            _, matches = _resolve_accounts_from_refs(
+                store, catalog, ledger_id=clean_ledger, actor=clean_actor,
+                provider=clean_provider, raw_refs=[row["account_ref"]],
+            )
+            if len(matches) != 1:
+                continue
+            grouped.setdefault(matches[0], []).append(row)
+        for account, rows in grouped.items():
+            # Different subaccounts can share a parent. Only project identical
+            # coverage; never let the last subaccount certify all its siblings.
+            fields = ("covered_from", "covered_to", "exhausted", "truncated_reason", "verified_intervals")
+            claims = [{key: row[key] for key in fields if key in row} for row in rows]
+            if all(claim == claims[0] for claim in claims):
+                scoped_entries.append((aid, dict(claims[0], account_id=account, account_scoped=True)))
 
     updated: list[dict[str, Any]] = []
-    for aid, info in entries:
+    for aid, info in scoped_entries:
         if not aid:
             continue
         exhausted = bool(info.get("exhausted", False))
@@ -1424,6 +1616,8 @@ def apply_coverage_updates(
                 "status",
             )
         }
+        if raw_account_refs:
+            extra_details["account_scoped"] = True
         if run_id:
             extra_details["last_run_id"] = run_id
         beyond_months = (
@@ -1488,6 +1682,9 @@ def record_ingest_completion(
     observed: dict[str, Any] | None = None,
     runner: str = "",
     window_id: str = "",
+    failed_artifacts: list[str] | tuple[str, ...] = (),
+    delivery_failed: bool = False,
+    created_count: int | None = None,
 ) -> dict[str, Any]:
     """Unified completion handler for Laptop Chrome (`POST /api/ingest/complete`, `/internal/ingest/complete`, `/collector/ingest/complete`)."""
     clean_actor = (actor or "").strip().lower()
@@ -1506,9 +1703,25 @@ def record_ingest_completion(
     ]
     clean_skipped = [_sanitize_skipped_entry(s) for s in (skipped or ()) if isinstance(s, dict)]
     clean_artifacts = [str(a).strip() for a in (artifacts or ()) if str(a).strip()]
+    clean_failed_artifacts = [str(a).strip() for a in (failed_artifacts or ()) if str(a).strip()]
+    clean_delivery_failed = bool(delivery_failed)
     clean_timings = sanitize_timings(timings_s)
     clean_diagnostics = sanitize_diagnostics(diagnostics)
-    stored_diagnostics = _diagnostics_for_status(clean_diagnostics, clean_status)
+
+    blocked_artifacts: set[str] = {a.lower() for a in clean_failed_artifacts}
+    blocked_families: set[str] = set()
+    block_all_coverage = False
+    has_triage_failure = False
+
+    def _block_scope(art_id: str, family_name: str = "") -> None:
+        nonlocal block_all_coverage
+        clean_art = (art_id or "").strip().lower()
+        if clean_art:
+            blocked_artifacts.add(clean_art)
+            if family_name:
+                blocked_families.add(family_name.strip().lower())
+        else:
+            block_all_coverage = True
 
     doc_account_ids: list[str] = []
     for doc_entry in documents or ():
@@ -1516,21 +1729,119 @@ def record_ingest_completion(
             da = str(doc_entry.get("account_id") or "").strip()
             if da and da not in doc_account_ids:
                 doc_account_ids.append(da)
+            if da.lower().startswith("unmapped:"):
+                has_triage_failure = True
+                _block_scope(
+                    _item_reliable_artifact_id(doc_entry),
+                    str(doc_entry.get("artifact_family") or ""),
+                )
+
     run_candidate_accounts: list[str] = []
     run_binding_scopes: list[str] = []
+    run_binding_details: list[dict[str, Any]] = []
     if (run_id or "").strip():
-        for ra, b_scope, is_active in store.list_run_bindings(
+        _, run_binding_details = store.list_run_binding_details(
             run_id,
             ledger_id=clean_ledger,
             actor=clean_actor,
             provider=clean_provider,
-        ):
+        )
+        for rb in run_binding_details:
+            ra = rb["account_id"]
+            b_scope = rb["owner_scope"]
+            is_active = rb["is_active"]
             if ra not in run_candidate_accounts:
                 run_candidate_accounts.append(ra)
             if b_scope:
                 run_binding_scopes.append(b_scope)
             if is_active and ra not in doc_account_ids:
                 doc_account_ids.append(ra)
+
+    # A missing run is an empty set of receipts. A duplicate may belong
+    # to an earlier run, but must still be visible to this actor and ledger.
+    verified_created: set[str] = set()
+    active_any_by_doc_id: dict[str, dict[str, Any]] = {}
+    for rb in run_binding_details:
+        if not rb["is_active"]:
+            continue
+        active_any_by_doc_id[rb["document_id"]] = rb
+        if rb["account_id"].lower().startswith("unmapped:"):
+            has_triage_failure = True
+            _block_scope(
+                extract_routing_facts(rb["provenance"])["artifact"],
+                rb["artifact_family"],
+            )
+        else:
+            verified_created.add(rb["document_id"])
+
+    for doc_entry in documents or ():
+        if not isinstance(doc_entry, dict):
+            continue
+        claimed_doc_id = str(doc_entry.get("document_id") or "").strip()
+        if not claimed_doc_id:
+            continue
+        claimed_art = _item_reliable_artifact_id(doc_entry)
+        claimed_fam = str(doc_entry.get("artifact_family") or "").strip()
+        created = doc_entry.get("created", True)
+        if created and (run_id or "").strip():
+            if claimed_doc_id not in verified_created:
+                raw_rb = active_any_by_doc_id.get(claimed_doc_id)
+                stored_art = extract_routing_facts(raw_rb["provenance"])["artifact"] if raw_rb else ""
+                _block_scope(claimed_art or stored_art, claimed_fam or (raw_rb["artifact_family"] if raw_rb else ""))
+        else:
+            existing = store.get_document(clean_actor, claimed_doc_id, ledger_id=clean_ledger)
+            if (
+                existing is None or existing.account_id.lower().startswith("unmapped:")
+                or existing.provider.strip().lower() != clean_provider
+                or (created and existing.uploaded_by != clean_actor)
+            ):
+                _block_scope(claimed_art, claimed_fam)
+            elif created:
+                # Standalone collectors may omit run_id. Count only distinct
+                # receipts for visible documents uploaded by this actor.
+                verified_created.add(claimed_doc_id)
+
+    if created_count is not None and created_count > len(verified_created):
+        block_all_coverage = True
+
+    if clean_delivery_failed and not clean_failed_artifacts:
+        block_all_coverage = True
+
+    if clean_delivery_failed or clean_failed_artifacts:
+        if clean_status in ("ok", "empty"):
+            probe_gated = gate_coverage_updates(
+                coverage,
+                status="partial",
+                blocked_artifacts=blocked_artifacts,
+                blocked_families=blocked_families,
+                block_all=block_all_coverage,
+            )
+            if not block_all_coverage and (ingested_count > 0 or bool(probe_gated)):
+                clean_status = "partial"
+            else:
+                clean_status = "error"
+    else:
+        # Legacy payloads without explicit delivery_failed/failed_artifacts: fail closed on fatal
+        # status or ambiguous upload/delivery errors.
+        if clean_status in _FATAL_COVERAGE_STATUSES:
+            block_all_coverage = True
+        elif clean_errors:
+            if clean_status in ("ok", "empty") or any(_AMBIGUOUS_DELIVERY_ERROR_RE.search(e) for e in clean_errors):
+                block_all_coverage = True
+            else:
+                # Legacy sinks prefix transport errors with a filename. Only
+                # an exact artifact prefix can limit the failure to one claim.
+                cov_aids = {aid.lower() for aid, _ in _coverage_artifact_entries(coverage)}
+                for error in clean_errors:
+                    prefix, sep, _ = error.partition(":")
+                    aid = prefix.strip().lower()
+                    if sep and aid in cov_aids:
+                        blocked_artifacts.add(aid)
+                    elif coverage:
+                        block_all_coverage = True
+                        break
+
+    stored_diagnostics = _diagnostics_for_status(clean_diagnostics, clean_status)
     explicit_account_ids = [str(a).strip() for a in (account_ids or ()) if str(a).strip()]
 
     target_account_ids = _resolve_target_accounts(
@@ -1554,19 +1865,27 @@ def record_ingest_completion(
 
     updated_states: list[dict[str, Any]] = []
     if coverage:
-        updated_states = apply_coverage_updates(
-            store,
-            catalog=catalog,
-            ledger_id=clean_ledger,
-            actor=clean_actor,
-            provider=clean_provider,
-            coverage=coverage,
-            requested_from=requested_from,
-            requested_to=requested_to,
+        gated_coverage = gate_coverage_updates(
+            coverage,
             status=clean_status,
-            run_id=run_id,
-            default_account_ids=target_account_ids,
+            blocked_artifacts=blocked_artifacts,
+            blocked_families=blocked_families,
+            block_all=block_all_coverage,
         )
+        if gated_coverage:
+            updated_states = apply_coverage_updates(
+                store,
+                catalog=catalog,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                coverage=gated_coverage,
+                requested_from=requested_from,
+                requested_to=requested_to,
+                status=clean_status,
+                run_id=run_id,
+                default_account_ids=target_account_ids,
+            )
 
     if isinstance(observed, dict) and observed:
         store.record_observed_portal(
@@ -1646,9 +1965,15 @@ def record_ingest_completion(
     else:
         event_account = f"unmapped:{clean_provider}:{clean_actor}"
 
-    if clean_status in ("ok", "empty") and target_account_ids:
+    if (
+        clean_status in ("ok", "empty")
+        and not block_all_coverage
+        and not has_triage_failure
+        and not blocked_artifacts
+        and target_account_ids
+    ):
         store.touch_accounts_last_synced(target_account_ids, ledger_id=clean_ledger, actor=clean_actor)
-    elif clean_status == "partial" and validated_doc_accounts:
+    elif clean_status in ("ok", "partial") and not block_all_coverage and validated_doc_accounts:
         store.touch_accounts_last_synced(validated_doc_accounts, ledger_id=clean_ledger, actor=clean_actor)
 
     period_label = ""

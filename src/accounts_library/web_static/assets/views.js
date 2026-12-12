@@ -674,7 +674,10 @@ function renderAccountHeaderCardHtml(acctId) {
   const { coveredTo, lastStatement, basis } = formatAccountCoverageMeta(cov);
   const nextDueHtml = accountNextDueHtml(cov);
   const lastCheckHtml = accountLastCheckHtml(cov);
-  const ledgerUrl = externalLedgerUrl();
+  const baseLedgerUrl = externalLedgerUrl();
+  const ledgerUrl = baseLedgerUrl && acct.account_id
+    ? `${baseLedgerUrl.replace(/\/+$/, "")}/#/accounts?lib=${encodeURIComponent(acct.account_id)}`
+    : baseLedgerUrl;
   const extraMenuItemsHtml = `
     <button type="button" class="sync-menu-item" role="menuitem" id="acct-upload-btn">Upload file…</button>
     <button type="button" class="sync-menu-item" role="menuitem" id="acct-schedule-btn">Edit schedule…</button>

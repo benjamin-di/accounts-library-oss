@@ -73,6 +73,7 @@ export const STATUS_LABELS = {
   closed: "Closed",
   closed_archive: "Closed",
   not_applicable: "N/A",
+  read_elsewhere: "Read elsewhere",
   completed: "OK",
   ok: "OK",
   failed: "Failed",

@@ -804,6 +804,11 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     /\.(csv|xlsx?)$/i.test(fnameLower);
   const isJson = mimeLower === "application/json" || fnameLower.endsWith(".json");
   const hasStructuredPreview = isSpreadsheet || isJson;
+  // A photographed document the document reader transcribed opens on its clean copy (pages upright,
+  // cropped and straightened); the original file stays one click away.
+  const reading = doc.reading || null;
+  const hasClean = Boolean(reading && reading.clean) && (isPdf || isImage);
+  const cleanUrl = `/api/documents/${encodeURIComponent(docId)}/clean?${ledgerParam()}`;
 
   const hasOutlineSections = !isImage && !isArchivePage && sections.length > 1;
   const outlineHtml = hasOutlineSections
@@ -855,14 +860,15 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   // Preview-first default for all visual/structured formats unless arriving via search/proof highlight.
   let defaultMode = "text";
   if (!(highlightTerm && sections.length)) {
-    if (isPdf) defaultMode = "pdf";
+    if (hasClean) defaultMode = "clean";
+    else if (isPdf) defaultMode = "pdf";
     else if (isImage) defaultMode = "image";
     else if (hasStructuredPreview) defaultMode = "preview";
   }
 
-  const canToggle = (isPdf || isImage || hasStructuredPreview) && sections.length > 0;
+  const canToggle = (isPdf || isImage || hasStructuredPreview) && (sections.length > 0 || hasClean);
   const previewTabLabel = isPdf ? "Original PDF" : isImage ? "Original Image" : isSpreadsheet ? "Spreadsheet" : "JSON Preview";
-  const textTabLabel = isImage ? "OCR Text" : "Extracted Text";
+  const textTabLabel = reading ? "Transcription" : isImage ? "OCR Text" : "Extracted Text";
   const previewModeKey = isPdf ? "pdf" : isImage ? "image" : "preview";
   const ocrFailedBadge = doc.parse_status === "failed" && sections.length === 0
     ? `<span class="badge warn" title="Text extraction failed; viewing original file">OCR failed</span>`
@@ -908,12 +914,16 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       ].filter(Boolean).join(" · ")}</div>
       <div class="toolbar-row reader-toolbar-actions">
         ${canToggle ? `<div class="reader-mode-toggle" role="group" aria-label="Document view mode">
+          ${hasClean ? `<button type="button" class="${defaultMode === "clean" ? "active" : ""}" data-reader-mode="clean">Clean copy</button>` : ""}
           <button type="button" class="${defaultMode === previewModeKey ? "active" : ""}" data-reader-mode="${previewModeKey}">${previewTabLabel}</button>
           <button type="button" class="${defaultMode === "text" ? "active" : ""}" data-reader-mode="text">${textTabLabel}</button>
         </div>` : ""}
         <button type="button" class="btn btn-xs" id="move-doc-btn">Move / Reclassify</button>
         ${String(doc.account_id || "").startsWith("unmapped:") ? "" : `<button type="button" class="btn btn-xs btn-danger" id="trash-doc-btn" title="Recoverable from the account's Trash tab for 30 days">Move to Trash</button>`}
-        <a class="btn btn-xs" href="${esc(rawUrl)}" target="_blank" rel="noopener">Download</a>
+        ${hasClean
+          ? `<a class="btn btn-xs" href="${esc(cleanUrl)}&amp;download=1" rel="noopener">Download PDF</a>
+        <a class="btn btn-xs" href="${esc(rawUrl)}" target="_blank" rel="noopener" title="The file as it was filed">Original</a>`
+          : `<a class="btn btn-xs" href="${esc(rawUrl)}" target="_blank" rel="noopener">Download</a>`}
         ${prevId ? `<button type="button" class="btn btn-xs" id="diff-btn">Redline vs Previous</button>` : ""}
       </div>
     </div>
@@ -923,10 +933,11 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     <div id="reader-layout" class="reader-layout${showOutlineNow ? "" : " no-outline"}">
       ${hasOutlineSections ? `<nav id="reader-outline" class="outline${showOutlineNow ? "" : " hidden"}" aria-label="Document sections"><details class="outline-details"${outlineStartsOpen ? " open" : ""}><summary class="outline-summary">Sections · ${sections.length}</summary>${outlineHtml}</details></nav>` : ""}
       <article id="reader-body">
+        ${hasClean ? `<div id="reader-clean-view" class="${defaultMode === "clean" ? "" : "hidden"}"><iframe class="pdf-frame" ${defaultMode === "clean" ? `src="${esc(cleanUrl)}"` : `data-src="${esc(cleanUrl)}"`} title="${esc(reading.title || doc.filename)}"></iframe><div class="acct-meta">Clean copy: pages upright, cropped and straightened from the original. Use ${esc(previewTabLabel)} to see the file as it was filed.</div></div>` : ""}
         ${isImage ? `<div id="reader-image-view" class="${defaultMode === "image" ? "" : "hidden"}">${imageStageHtml}</div>` : ""}
         ${isPdf ? `<div id="reader-pdf-view" class="${defaultMode === "pdf" ? "" : "hidden"}"><iframe class="pdf-frame" ${defaultMode === "pdf" ? `src="${esc(rawUrl)}"` : `data-src="${esc(rawUrl)}"`} title="${esc(doc.filename)}"></iframe></div>` : ""}
         ${hasStructuredPreview ? `<div id="reader-preview-view" class="${defaultMode === "preview" ? "" : "hidden"}"><div class="loading">Loading preview…</div></div>` : ""}
-        <div id="reader-text-view" class="${defaultMode === "text" ? "" : "hidden"}">${bodyHtml}</div>
+        <div id="reader-text-view" class="${defaultMode === "text" ? "" : "hidden"}">${reading && sections.length ? `<div class="acct-meta">${esc(reading.extraction || "Model transcription; verify against the preserved original.")}</div>` : ""}${bodyHtml}</div>
         <div id="diff-drawer" class="diff-drawer hidden"></div>
       </article>
     </div>`;
@@ -1025,6 +1036,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         const textView = document.getElementById("reader-text-view");
         const pdfView = document.getElementById("reader-pdf-view");
         const imgView = document.getElementById("reader-image-view");
+        const cleanView = document.getElementById("reader-clean-view");
         const previewView = document.getElementById("reader-preview-view");
         const outlineEl = document.getElementById("reader-outline");
         const layoutEl = document.getElementById("reader-layout");
@@ -1032,14 +1044,15 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         textView?.classList.toggle("hidden", mode !== "text");
         pdfView?.classList.toggle("hidden", mode !== "pdf");
         imgView?.classList.toggle("hidden", mode !== "image");
+        cleanView?.classList.toggle("hidden", mode !== "clean");
         previewView?.classList.toggle("hidden", mode !== "preview");
 
         const showOutline = hasOutlineSections && mode === "text";
         outlineEl?.classList.toggle("hidden", !showOutline);
         layoutEl?.classList.toggle("no-outline", !showOutline);
 
-        if (mode === "pdf") {
-          const frame = pdfView?.querySelector("iframe");
+        if (mode === "pdf" || mode === "clean") {
+          const frame = (mode === "pdf" ? pdfView : cleanView)?.querySelector("iframe");
           if (frame && !frame.getAttribute("src")) frame.setAttribute("src", frame.dataset.src || "");
         } else if (mode === "preview") {
           ensureStructuredPreviewLoaded();

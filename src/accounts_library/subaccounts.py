@@ -244,10 +244,23 @@ _HUB_TO_PRODUCT: dict[str, str] = {
     "fiduciary": "fiduciary",
     "card": "card",
     "loan": "loan",
+    "term deposit": "term-deposit",
+    "term-deposit": "term-deposit",
+    "term_deposit": "term-deposit",
 }
 _EXACT_KIND_PRODUCTS: frozenset[str] = frozenset(
-    {"current", "savings", "invest", "crypto", "fiduciary", "card", "loan"}
+    {"current", "savings", "invest", "crypto", "fiduciary", "card", "loan", "term-deposit"}
 )
+
+
+def _normalize_product_slug(raw: Any) -> str:
+    product = _clean_str(raw).lower()
+    if not product:
+        return ""
+    mapped = _HUB_TO_PRODUCT.get(re.sub(r"[\s_]+", " ", product).strip())
+    if mapped is not None:
+        return mapped
+    return product.replace("_", "-")
 
 
 def _prov_value(prov: Mapping[str, Any] | None, key: str) -> str:
@@ -287,15 +300,15 @@ def subaccount_facts(
 
     kind_raw = pick("kind").lower()
     if product:
-        # Collectors may slug the portal hub into ``product`` ("general-investment"); resolve it
-        # through the same aliases as ``hub`` so it matches the sub-account kind.
-        product = _HUB_TO_PRODUCT.get(re.sub(r"[\s_]+", " ", product).strip(), product)
+        # Collectors may slug the portal hub into ``product`` ("general-investment") or use underscores ("term_deposit").
+        product = _normalize_product_slug(product)
     else:
         hub_raw = re.sub(r"[\s_]+", " ", pick("hub").lower()).strip()
+        kind_slug = kind_raw.replace("_", "-")
         if hub_raw in _HUB_TO_PRODUCT:
             product = _HUB_TO_PRODUCT[hub_raw]
-        elif kind_raw in _EXACT_KIND_PRODUCTS:
-            product = kind_raw
+        elif kind_slug in _EXACT_KIND_PRODUCTS:
+            product = kind_slug
 
     if not scope:
         source_raw = pick("source").lower()
@@ -485,13 +498,24 @@ def place_document(
     if not facts_map:
         return {"subaccount_ids": [], "scope": "none", "via": None}
 
-    fact_product = _clean_str(facts_map.get("product")).lower()
+    fact_product = _normalize_product_slug(facts_map.get("product"))
     fact_ccy = _clean_str(facts_map.get("currency")).upper()
 
     # 3. Typed ref / mask / legacy rel >=6 digits match (checks all statuses, including closed).
     matched_ids = match_subaccount_refs(sub_list, facts_map)
     if len(matched_ids) == 1:
-        return {"subaccount_ids": [next(iter(matched_ids))], "scope": "subaccounts", "via": "ref"}
+        matched_id = next(iter(matched_ids))
+        matched_sub = next((s for s in sub_list if str(s.get("subaccount_id")) == matched_id), None)
+        if matched_sub is not None:
+            sub_kind = _normalize_product_slug(matched_sub.get("kind"))
+            sub_ccy = _clean_str(matched_sub.get("currency")).upper()
+            if fact_product and sub_kind and sub_kind != fact_product:
+                # Contradictory product on a ref/mask match stops here — fail closed.
+                return {"subaccount_ids": [], "scope": "none", "via": None}
+            if fact_product and fact_ccy and sub_ccy and sub_ccy != fact_ccy:
+                # Structured product + currency contradiction (e.g. multi-currency extraction row) fails closed.
+                return {"subaccount_ids": [], "scope": "none", "via": None}
+        return {"subaccount_ids": [matched_id], "scope": "subaccounts", "via": "ref"}
     if len(matched_ids) > 1:
         candidates = [s for s in sub_list if str(s.get("subaccount_id")) in matched_ids]
         narrowed = _narrow_ref_candidates(
@@ -519,6 +543,12 @@ def place_document(
                 if len(by_kind_ccy) == 1 or (len(by_kind_ccy) > 1 and fact_scope in ("", "multi")):
                     return {
                         "subaccount_ids": sorted({str(s["subaccount_id"]) for s in by_kind_ccy}),
+                        "scope": "subaccounts",
+                        "via": "product",
+                    }
+                if not by_kind_ccy and len(by_kind) == 1 and not _clean_str(by_kind[0].get("currency")):
+                    return {
+                        "subaccount_ids": [str(by_kind[0]["subaccount_id"])],
                         "scope": "subaccounts",
                         "via": "product",
                     }
@@ -564,8 +594,29 @@ def resolve_subaccounts(
     return place_document(subaccounts, facts, explicit)["subaccount_ids"]
 
 
-def mask_subaccount_refs(subaccount: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy of a sub-account dict with account_number/iban/card ref values masked to last 4 chars."""
+def mask_subaccount_refs(
+    subaccount: Mapping[str, Any],
+    *,
+    peers: Iterable[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return a copy of a sub-account dict with account_number/iban/card ref values masked to last 4 chars.
+
+    When ``peers`` is provided, distinct ref values that collide on their last 4 chars extend minimally
+    (keeping at least 1 leading char masked) so operator CLI/UI output never displays ambiguous masks.
+    """
+    peer_values: set[str] = set()
+    if peers is not None:
+        for peer in (*peers, subaccount):
+            if not isinstance(peer, Mapping):
+                continue
+            for pref in peer.get("refs") or ():
+                if not isinstance(pref, Mapping):
+                    continue
+                if str(pref.get("type") or "") in _STRIP_DASH_SPACE_REF_TYPES:
+                    pval = str(pref.get("value") or "")
+                    if pval:
+                        peer_values.add(pval)
+
     masked_refs: list[dict[str, str]] = []
     for ref in subaccount.get("refs") or ():
         if not isinstance(ref, Mapping):
@@ -573,7 +624,15 @@ def mask_subaccount_refs(subaccount: Mapping[str, Any]) -> dict[str, Any]:
         ref_type = str(ref.get("type") or "")
         value = str(ref.get("value") or "")
         if ref_type in _STRIP_DASH_SPACE_REF_TYPES:
-            value = value[-4:]
+            tail = value[-4:]
+            colliding = [pv for pv in peer_values if pv != value and pv.endswith(tail)]
+            if colliding and len(value) > 4:
+                for width in range(5, len(value)):
+                    cand = value[-width:]
+                    if all(not pv.endswith(cand) for pv in colliding):
+                        tail = cand
+                        break
+            value = tail
         masked_refs.append({"type": ref_type, "value": value})
     out: dict[str, Any] = {
         "subaccount_id": str(subaccount.get("subaccount_id") or ""),

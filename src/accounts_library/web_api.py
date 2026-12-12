@@ -65,6 +65,7 @@ from accounts_library.models import (
     DEFAULT_ACCOUNT_CLASSES,
     DEFAULT_CHANNELS,
     DEFAULT_LEDGER_ID,
+    DocumentRecord,
     scope_is_subset,
 )
 from accounts_library.observed_inventory import build_observed_provider_panel
@@ -74,6 +75,17 @@ from accounts_library.pins import (
     normalize_sha256_list,
 )
 from accounts_library.policy import get_capture_policies
+from accounts_library.reading import (
+    ReaderBusyError,
+    ReaderError,
+    ReaderUnauthorizedError,
+    clean_via_reader,
+    download_stem,
+    parse_reading,
+    reading_summary,
+)
+from accounts_library.reading import reader_token as resolve_reader_token
+from accounts_library.reading import reader_url as resolve_reader_url
 from accounts_library.search import compute_section_diff
 from accounts_library.store import (
     DEFAULT_CONSUMER,
@@ -253,6 +265,19 @@ def _sanitize_download_filename(filename: str) -> str:
     return (safe or "document.bin")[:120]
 
 
+def _content_disposition(kind: str, name: str) -> str:
+    """A Content-Disposition with an ASCII fallback name and the full UTF-8 name (RFC 6266/5987)."""
+    fallback = _sanitize_download_filename(name)
+    return f"{kind}; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _doc_json(doc: DocumentRecord) -> dict[str, Any]:
+    """A document as the WebUI sees it: its fields, with the stored READING reduced to its summary."""
+    payload = asdict(doc)
+    payload["reading"] = reading_summary(payload.pop("reading_json", ""))
+    return payload
+
+
 def _parse_int_param(raw: str | None, default: int, *, minimum: int = 1, maximum: int = 200) -> int | None:
     if raw is None or raw == "":
         return default
@@ -390,8 +415,12 @@ def build_web_routes(
     laptop_bridge: Any = None,
     android_bridge: Any = None,
     job_poller: BridgeJobPoller | None = None,
+    reader_url: str | None = None,
+    reader_transport: Any = None,
+    reader_caller_token: str | None = None,
 ) -> list[BaseRoute]:
     resolved_static = static_dir or WEB_STATIC_DIR
+    resolved_reader_url = resolve_reader_url(reader_url)
     enabled_fetch_providers = fetch_providers if fetch_providers is not None else DEFAULT_FETCH_PROVIDERS
     live_sources = dict(configured_sources or {})
     resolved_person_labels = dict(person_labels or {})
@@ -530,10 +559,18 @@ def build_web_routes(
     _last_catalog_persist_sig: list[str] = [""]
 
     def _effective_fetch_capabilities(*, allow_stale: bool = False) -> tuple[dict[str, dict[str, Any]], frozenset[str], bool]:
+        def stored_catalog() -> dict[str, dict[str, Any]]:
+            # Persisted capabilities describe history; they never authorize starting a job.
+            try:
+                return store.get_provider_catalog(include_policy_fallback=False)
+            except Exception:
+                log.warning("Could not read stored provider catalog", exc_info=True)
+                return {}
+
         if fetch_relay is None:
-            return {}, frozenset(), False
+            return stored_catalog(), frozenset(), False
         if resolved_caps is None or not resolved_caps.configured():
-            return {}, enabled_fetch_providers, True
+            return stored_catalog(), enabled_fetch_providers, True
         enabled_caps, available = _call_with_allow_stale(resolved_caps.get, allow_stale=allow_stale)
         catalog_caps: dict[str, dict[str, Any]] | None = None
         if hasattr(resolved_caps, "get_catalog"):
@@ -564,10 +601,7 @@ def build_web_routes(
                 eff_ids = enabled_keys
             return caps_by_id, eff_ids, available
         if not available:
-            try:
-                stored_caps = store.get_provider_catalog(include_policy_fallback=False)
-            except Exception:
-                stored_caps = {}
+            stored_caps = stored_catalog()
             if stored_caps:
                 return stored_caps, frozenset(), False
         return {}, enabled_fetch_providers if available else frozenset(), available
@@ -1536,7 +1570,7 @@ def build_web_routes(
         placement = await anyio.to_thread.run_sync(_load_placement)
         sub_ids = list(placement.get("subaccount_ids") or ())
         p_scope = str(placement.get("scope") or "none")
-        doc_payload = asdict(updated_doc)
+        doc_payload = _doc_json(updated_doc)
         doc_payload["subaccount_ids"] = sub_ids
         doc_payload["placement_scope"] = p_scope
         return _json(
@@ -1668,7 +1702,7 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         except TrashRestoreConflictError as exc:
             return _json({"error": "restore_conflict", "document_id": exc.document_id, "detail": str(exc)}, 409)
-        return _json({"status": "restored", "document": asdict(restored)})
+        return _json({"status": "restored", "document": _doc_json(restored)})
 
     async def _api_trash(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1689,7 +1723,7 @@ def build_web_routes(
                 "ledger_id": ledger_id,
                 "retention_days": TRASH_RETENTION_DAYS,
                 "counts": counts,
-                "documents": [{**asdict(doc), **meta} for doc, meta in rows],
+                "documents": [{**_doc_json(doc), **meta} for doc, meta in rows],
             }
         )
 
@@ -2128,7 +2162,7 @@ def build_web_routes(
             return _json({"error": "forbidden_ledger"}, 403)
         payload = []
         for d in docs:
-            item = asdict(d)
+            item = _doc_json(d)
             if kwargs["account_id"]:
                 p = placements.get(d.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
                 sub_ids = list(p["subaccount_ids"])
@@ -2173,7 +2207,7 @@ def build_web_routes(
         if loaded is None:
             return _json({"error": "not_found"}, 404)
         doc, sections, prev_doc, placement, acct_name, archive, english = loaded
-        doc_payload = asdict(doc)
+        doc_payload = _doc_json(doc)
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
         if acct_name:
             doc_payload["account_display_name"] = acct_name
@@ -2261,6 +2295,71 @@ def build_web_routes(
             headers["Content-Range"] = f"bytes {start}-{end}/{len(payload)}"
             return Response(content=chunk, status_code=206, media_type=media_type, headers=headers)
         return Response(content=payload, media_type=media_type, headers=headers)
+
+    async def _api_document_clean(request: Request) -> Response:
+        """The clean copy of a photographed document (pages upright, cropped and straightened) as a PDF,
+        rebuilt by the document reader from the original and its stored reading. Access is exactly the
+        original file's (`/raw`): another person's or another ledger's document is not found."""
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        doc_id = request.path_params["document_id"]
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        try:
+            loaded = await anyio.to_thread.run_sync(
+                lambda: store.get_document_raw(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+            )
+        except (CorruptedObjectError, SymlinkRejectedError) as exc:
+            log.error("CAS integrity/symlink failure for %s: %s", doc_id, exc)
+            return _json({"error": "storage_integrity_error"}, 500)
+        except FileNotFoundError:
+            return _json({"error": "not_found"}, 404)
+        if loaded is None:
+            return _json({"error": "not_found"}, 404)
+        doc, payload = loaded
+        reading = parse_reading(doc.reading_json)
+        if not reading or not reading.get("pages"):
+            return _json({"error": "no_reading"}, 404)
+        token = resolve_reader_token(reader_caller_token)  # read per request, so a rotated file applies
+        if not resolved_reader_url or not token:
+            return _json({"error": "reader_unavailable"}, 503)
+        try:
+            pdf = await clean_via_reader(
+                payload,
+                doc.filename,
+                doc.source_mime,
+                reading,
+                resolved_reader_url,
+                token=token,
+                transport=reader_transport,
+            )
+        except ReaderUnauthorizedError:
+            return _json({"error": "reader_unavailable"}, 503)
+        except ReaderBusyError:
+            return JSONResponse(
+                {"error": "reader_busy"}, status_code=503, headers={**API_SECURITY_HEADERS, "Retry-After": "30"}
+            )
+        except ReaderError as exc:
+            log.warning("Clean copy of %s failed: %s", doc_id, exc)
+            return _json({"error": "reader_failed"}, 502)
+        if pdf is None:
+            return _json({"error": "no_clean_copy"}, 404)
+        kind = "attachment" if request.query_params.get("download") == "1" else "inline"
+        return Response(
+            content=pdf,
+            media_type="application/pdf",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Disposition": _content_disposition(kind, f"{download_stem(reading, doc.filename)}.pdf"),
+                "Content-Security-Policy": (
+                    "default-src 'none'; object-src 'self'; frame-ancestors 'self'; form-action 'none'"
+                ),
+            },
+        )
 
     async def _api_document_preview(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -2576,7 +2675,7 @@ def build_web_routes(
                 )
             except ValueError:
                 return _json({"error": "invalid_request"}, 400)
-            return _json({"status": "created" if created else "duplicate", "document": asdict(doc)}, 201 if created else 200)
+            return _json({"status": "created" if created else "duplicate", "document": _doc_json(doc)}, 201 if created else 200)
         finally:
             await form.close()
 
@@ -2831,6 +2930,12 @@ def build_web_routes(
         coverage = body.get("coverage") if isinstance(body.get("coverage"), (dict, list)) else None
         errors = [str(e) for e in (body.get("errors") or []) if str(e).strip()] if isinstance(body.get("errors"), list) else []
         skipped = [s for s in (body.get("skipped") or []) if isinstance(s, dict)] if isinstance(body.get("skipped"), list) else []
+        failed_artifacts = (
+            [str(a).strip() for a in body["failed_artifacts"] if str(a).strip()]
+            if isinstance(body.get("failed_artifacts"), list)
+            else []
+        )
+        delivery_failed = bool(body.get("delivery_failed", False))
         account_id = str(body.get("account_id") or "").strip() or None
         channel = str(body.get("channel") or "push").strip().lower() or "push"
         runner = str(body.get("runner") or "").strip().lower()
@@ -2861,6 +2966,10 @@ def build_web_routes(
             "timings_s": timings_s,
             "diagnostics": diagnostics,
         }
+        if failed_artifacts:
+            payload["failed_artifacts"] = failed_artifacts
+        if delivery_failed:
+            payload["delivery_failed"] = True
         if completion_documents is not None:
             payload["documents"] = completion_documents
         if completion_account_ids is not None:
@@ -2891,6 +3000,9 @@ def build_web_routes(
                     diagnostics=diagnostics,
                     observed=observed,
                     runner=runner,
+                    failed_artifacts=failed_artifacts,
+                    delivery_failed=delivery_failed,
+                    created_count=created_count,
                 )
             )
         except PermissionError:
@@ -3271,6 +3383,7 @@ def build_web_routes(
         Route("/api/trash", _api_trash, methods=["GET"]),
         Route("/api/ocr/requeue", _api_ocr_requeue, methods=["POST"]),
         Route("/api/documents/{document_id}/raw", _api_document_raw, methods=["GET"]),
+        Route("/api/documents/{document_id}/clean", _api_document_clean, methods=["GET"]),
         Route("/api/documents/{document_id}/preview", _api_document_preview, methods=["GET"]),
         Route("/api/documents/{document_id}/diff/{other_id}", _api_document_diff, methods=["GET"]),
         Route("/api/search", _api_search, methods=["GET"]),

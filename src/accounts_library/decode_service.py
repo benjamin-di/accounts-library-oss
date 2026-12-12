@@ -19,6 +19,7 @@ from accounts_library.decoders import (
     DecoderFixture,
     DecoderRegistry,
     DecoderSpec,
+    get_catalog_disposition,
     get_default_registry,
     is_not_applicable_catalog_id,
     is_statement_catalog_id,
@@ -267,10 +268,15 @@ def decode_document(
     with store._read_conn() as conn:
         doc = conn.execute(
             """
-            SELECT document_id, source_sha256, provider, channel, artifact_family, filename,
-                   period_start, period_end, period_label, source_mime, provenance_json
-            FROM documents
-            WHERE document_id = ?
+            SELECT d.document_id, d.source_sha256, d.provider, d.channel, d.artifact_family, d.filename,
+                   d.period_start, d.period_end, d.period_label, d.source_mime, d.provenance_json,
+                   d.parent_document_id,
+                   p.provider AS parent_provider, p.channel AS parent_channel,
+                   p.artifact_family AS parent_artifact_family, p.filename AS parent_filename,
+                   p.provenance_json AS parent_provenance_json
+            FROM documents d
+            LEFT JOIN documents p ON p.document_id = d.parent_document_id
+            WHERE d.document_id = ?
             """,
             (document_id,),
         ).fetchone()
@@ -298,17 +304,10 @@ def decode_document(
         subaccount_ids = _load_document_subaccount_ids(conn, document_id)
 
     prov = _parse_provenance(doc["provenance_json"])
-    resolved_cat = resolve_catalog_id(
-        channel=str(doc["channel"] or ""),
-        provider=str(doc["provider"] or ""),
-        provenance=prov,
-        artifact_family=str(doc["artifact_family"] or ""),
-        filename=str(doc["filename"] or ""),
-    )
+    resolved_cat = _resolve_document_or_parent_catalog_id(doc, prov, include_stamped=True)
     effective_cat = (
         stamped_catalog_id
         or resolved_cat
-        or (str(prov.get("decode_stamped_catalog_id") or "").strip() or None)
         or (spec.catalog_ids[0] if spec.catalog_ids else None)
     )
     facts = _build_decode_facts(
@@ -406,9 +405,19 @@ def _iter_active_documents_for_decoder(
             """
             SELECT DISTINCT d.document_id, d.account_id, d.source_sha256, d.provider, d.channel,
                    d.artifact_family, d.filename, d.period_start, d.period_end, d.period_label,
-                   d.source_mime, d.captured_at, d.provenance_json
+                   d.source_mime, d.captured_at, d.provenance_json, d.parent_document_id,
+                   p.provider AS parent_provider, p.channel AS parent_channel,
+                   p.artifact_family AS parent_artifact_family, p.filename AS parent_filename,
+                   p.provenance_json AS parent_provenance_json
             FROM documents d
             JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+            LEFT JOIN documents p ON p.document_id = d.parent_document_id
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM documents zc
+                JOIN document_bindings zcb ON zcb.document_id = zc.document_id AND zcb.is_active = 1
+                WHERE zc.parent_document_id = d.document_id
+            )
             ORDER BY (d.period_end IS NULL OR d.period_end = '') ASC, d.period_end ASC,
                      d.captured_at ASC, d.document_id ASC
             """
@@ -418,25 +427,11 @@ def _iter_active_documents_for_decoder(
     matched: list[dict[str, Any]] = []
     for r in rows:
         prov = _parse_provenance(r["provenance_json"])
-        cat = resolve_catalog_id(
-            channel=str(r["channel"] or ""),
-            provider=str(r["provider"] or ""),
-            provenance=prov,
-            artifact_family=str(r["artifact_family"] or ""),
-            filename=str(r["filename"] or ""),
-        )
+        cat = _resolve_document_or_parent_catalog_id(r, prov, include_stamped=True)
         if cat is not None:
             if cat.strip().lower() in target_cats:
                 item = dict(r)
                 item["_resolved_catalog_id"] = cat
-                matched.append(item)
-            continue
-
-        stamped = str(prov.get("decode_stamped_catalog_id") or "").strip().lower()
-        if stamped:
-            if stamped in target_cats:
-                item = dict(r)
-                item["_resolved_catalog_id"] = stamped
                 matched.append(item)
             continue
 
@@ -563,9 +558,13 @@ def claim_next_decode_job(
             f"""
             SELECT j.id, j.document_id, j.attempts, d.source_sha256, d.provider, d.channel,
                    d.artifact_family, d.filename, d.period_start, d.period_end, d.period_label,
-                   d.source_mime, d.provenance_json
+                   d.source_mime, d.provenance_json, d.parent_document_id,
+                   p.provider AS parent_provider, p.channel AS parent_channel,
+                   p.artifact_family AS parent_artifact_family, p.filename AS parent_filename,
+                   p.provenance_json AS parent_provenance_json
             FROM jobs j
             JOIN documents d ON d.document_id = j.document_id
+            LEFT JOIN documents p ON p.document_id = d.parent_document_id
             WHERE j.kind = 'decode' AND j.status = 'pending' AND j.attempts < j.max_attempts
               AND EXISTS (SELECT 1 FROM document_bindings b WHERE b.document_id = d.document_id AND b.is_active = 1)
               {excl_sql}
@@ -628,6 +627,44 @@ def _merge_document_provenance(
         return True
 
 
+def _resolve_document_or_parent_catalog_id(
+    row: Mapping[str, Any],
+    prov: Mapping[str, Any],
+    *,
+    include_stamped: bool = True,
+) -> str | None:
+    """Resolve catalog_id from a document, its stamped provenance, or its parent ZIP document."""
+    cat = resolve_catalog_id(
+        channel=str(row["channel"] or ""),
+        provider=str(row["provider"] or ""),
+        provenance=prov,
+        artifact_family=str(row["artifact_family"] or ""),
+        filename=str(row["filename"] or ""),
+    )
+    if cat is not None:
+        return cat
+    if include_stamped:
+        stamped = str(prov.get("decode_stamped_catalog_id") or "").strip().lower()
+        if stamped:
+            return stamped
+    if row["parent_document_id"]:
+        parent_prov = _parse_provenance(row["parent_provenance_json"])
+        parent_cat = resolve_catalog_id(
+            channel=str(row["parent_channel"] or ""),
+            provider=str(row["parent_provider"] or ""),
+            provenance=parent_prov,
+            artifact_family=str(row["parent_artifact_family"] or ""),
+            filename=str(row["parent_filename"] or ""),
+        )
+        if parent_cat is not None:
+            return parent_cat
+        if include_stamped:
+            parent_stamped = str(parent_prov.get("decode_stamped_catalog_id") or "").strip().lower()
+            if parent_stamped:
+                return parent_stamped
+    return None
+
+
 def stamp_unstamped_documents(
     store: LibraryStore,
     *,
@@ -641,9 +678,19 @@ def stamp_unstamped_documents(
             """
             SELECT DISTINCT d.document_id, d.source_sha256, d.provider, d.channel,
                    d.artifact_family, d.filename, d.period_start, d.period_end, d.period_label,
-                   d.source_mime, d.captured_at, d.provenance_json
+                   d.source_mime, d.captured_at, d.provenance_json, d.parent_document_id,
+                   p.provider AS parent_provider, p.channel AS parent_channel,
+                   p.artifact_family AS parent_artifact_family, p.filename AS parent_filename,
+                   p.provenance_json AS parent_provenance_json
             FROM documents d
             JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+            LEFT JOIN documents p ON p.document_id = d.parent_document_id
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM documents zc
+                JOIN document_bindings zcb ON zcb.document_id = zc.document_id AND zcb.is_active = 1
+                WHERE zc.parent_document_id = d.document_id
+            )
             ORDER BY (d.period_end IS NULL OR d.period_end = '') ASC, d.period_end ASC,
                      d.captured_at ASC, d.document_id ASC
             """
@@ -654,20 +701,18 @@ def stamp_unstamped_documents(
     stamped = 0
     ambiguous = 0
     none_count = 0
+    skipped_not_applicable = 0
     by_catalog_id: dict[str, int] = {}
 
     for r in rows:
         prov = _parse_provenance(r["provenance_json"])
-        cat = resolve_catalog_id(
-            channel=str(r["channel"] or ""),
-            provider=str(r["provider"] or ""),
-            provenance=prov,
-            artifact_family=str(r["artifact_family"] or ""),
-            filename=str(r["filename"] or ""),
-        )
-        if cat is not None:
+        if _resolve_document_or_parent_catalog_id(r, prov, include_stamped=True) is not None:
             continue
-        if str(prov.get("decode_stamped_catalog_id") or "").strip():
+        meta = prov.get("meta") if isinstance(prov.get("meta"), Mapping) else {}
+        category = str(prov.get("category") or meta.get("category") or "").strip().lower()
+        fam = str(r["artifact_family"] or "").strip().lower()
+        if is_not_applicable_catalog_id("", category=category, artifact_family=fam, include_other=False):
+            skipped_not_applicable += 1
             continue
 
         scanned += 1
@@ -722,6 +767,7 @@ def stamp_unstamped_documents(
         "stamped": stamped,
         "ambiguous": ambiguous,
         "none": none_count,
+        "skipped_not_applicable": skipped_not_applicable,
         "by_catalog_id": dict(sorted(by_catalog_id.items())),
     }
 
@@ -751,13 +797,7 @@ def process_pending_decode_once(
         doc_id = str(job["document_id"])
         try:
             prov = _parse_provenance(job["provenance_json"])
-            cat = resolve_catalog_id(
-                channel=str(job["channel"] or ""),
-                provider=str(job["provider"] or ""),
-                provenance=prov,
-                artifact_family=str(job["artifact_family"] or ""),
-                filename=str(job["filename"] or ""),
-            )
+            cat = _resolve_document_or_parent_catalog_id(job, prov, include_stamped=True)
             specs: list[DecoderSpec] = []
             stamped_cat: str | None = None
             if cat is not None:
@@ -1261,7 +1301,7 @@ def list_decoder_registry_status(
     ``person`` scopes counts to what that WebUI/MCP caller may see (ledger documents plus their own
     private ones; never ``restricted``). ``None`` is the operator CLI view over every binding.
 
-    Statuses: ``decoded``, ``pending``, ``not_applicable``, ``missing``.
+    Statuses: ``decoded``, ``pending``, ``read_elsewhere``, ``not_applicable``, ``missing``.
     Ordered with statements first, then descending document count, then catalog_id.
     """
     reg = registry if registry is not None else get_default_registry()
@@ -1278,10 +1318,20 @@ def list_decoder_registry_status(
         rows = conn.execute(
             f"""
             SELECT DISTINCT d.document_id, d.provider, d.channel, d.artifact_family,
-                   d.filename, d.provenance_json
+                   d.filename, d.provenance_json, d.parent_document_id, b.ledger_id,
+                   p.provider AS parent_provider, p.channel AS parent_channel,
+                   p.artifact_family AS parent_artifact_family, p.filename AS parent_filename,
+                   p.provenance_json AS parent_provenance_json
             FROM documents d
             JOIN document_bindings b ON b.document_id = d.document_id
+            LEFT JOIN documents p ON p.document_id = d.parent_document_id
             WHERE {' AND '.join(clauses)}
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM documents zc
+                  JOIN document_bindings zcb ON zcb.document_id = zc.document_id AND zcb.is_active = 1
+                  WHERE zc.parent_document_id = d.document_id
+              )
             """,
             params,
         ).fetchall()
@@ -1298,66 +1348,87 @@ def list_decoder_registry_status(
     grouped: dict[str, dict[str, Any]] = {}
     for r in rows:
         prov = _parse_provenance(r["provenance_json"])
-        cat = resolve_catalog_id(
-            channel=str(r["channel"] or ""),
-            provider=str(r["provider"] or ""),
-            provenance=prov,
-            artifact_family=str(r["artifact_family"] or ""),
-            filename=str(r["filename"] or ""),
-        )
-        if cat is None:
-            stamped = str(prov.get("decode_stamped_catalog_id") or "").strip().lower()
-            cat = stamped or None
-        if cat is None:
-            norm_ch = str(r["channel"] or "").strip().lower() or "upload"
-            cat = f"{norm_ch}/unstamped"
+        cat = _resolve_document_or_parent_catalog_id(r, prov, include_stamped=True)
         meta = prov.get("meta") if isinstance(prov.get("meta"), Mapping) else {}
         category = str(
-            prov.get("category") or meta.get("category") or catalog_categories.get(cat.lower()) or ""
+            prov.get("category")
+            or meta.get("category")
+            or (catalog_categories.get(cat.lower()) if cat else "")
+            or ""
         ).strip().lower()
         fam = str(r["artifact_family"] or "").strip().lower()
-        doc_not_applicable = is_not_applicable_catalog_id(cat, category=category, artifact_family=fam)
-        doc_is_statement = is_statement_catalog_id(cat, category=category, artifact_family=fam)
+        row_ledger = str(r["ledger_id"] or DEFAULT_LEDGER_ID).strip().lower() or DEFAULT_LEDGER_ID
+        doc_non_financial = row_ledger != DEFAULT_LEDGER_ID
+        doc_not_applicable = doc_non_financial or is_not_applicable_catalog_id(
+            cat or "", category=category, artifact_family=fam
+        )
+        if cat is None:
+            norm_ch = str(r["channel"] or "").strip().lower() or "upload"
+            cat = f"{norm_ch}/not_applicable" if doc_not_applicable else f"{norm_ch}/unstamped"
+        doc_is_statement = (
+            False if doc_not_applicable else is_statement_catalog_id(cat, category=category, artifact_family=fam)
+        )
         entry = grouped.get(cat)
         if entry is None:
             entry = {
                 "catalog_id": cat,
                 "document_count": 0,
                 "all_not_applicable": doc_not_applicable,
+                "all_non_financial": doc_non_financial,
                 "is_statement": doc_is_statement,
             }
             grouped[cat] = entry
         else:
             entry["all_not_applicable"] = entry["all_not_applicable"] and doc_not_applicable
+            entry["all_non_financial"] = entry["all_non_financial"] and doc_non_financial
             if not entry["is_statement"] and doc_is_statement:
                 entry["is_statement"] = True
         entry["document_count"] += 1
 
     items: list[dict[str, Any]] = []
     for cat, info in grouped.items():
-        if info["all_not_applicable"]:
+        matching_specs = reg.for_catalog_id(cat)
+        promoted_match = None
+        for spec in matching_specs:
+            if spec.name in promoted:
+                promoted_match = promoted[spec.name]
+                break
+        disp = get_catalog_disposition(cat)
+        reason: str | None = None
+        consumer: str | None = None
+        if promoted_match is not None:
+            status = "decoded"
+            dec_name = str(promoted_match["decoder"])
+            dec_ver = int(promoted_match["decoder_version"])
+        elif matching_specs:
+            status = "pending"
+            dec_name = matching_specs[0].name
+            dec_ver = int(matching_specs[0].version)
+        elif disp is not None and disp.status == "read_elsewhere":
+            status = "read_elsewhere"
+            dec_name = None
+            dec_ver = None
+            reason = disp.reason
+            consumer = disp.consumer or None
+        elif disp is not None and disp.status == "not_applicable":
             status = "not_applicable"
             dec_name = None
             dec_ver = None
+            reason = disp.reason
+        elif info["all_non_financial"]:
+            status = "not_applicable"
+            dec_name = None
+            dec_ver = None
+            reason = "non-financial ledger"
+        elif info["all_not_applicable"]:
+            status = "not_applicable"
+            dec_name = None
+            dec_ver = None
+            reason = "non-statement artifact"
         else:
-            matching_specs = reg.for_catalog_id(cat)
-            promoted_match = None
-            for spec in matching_specs:
-                if spec.name in promoted:
-                    promoted_match = promoted[spec.name]
-                    break
-            if promoted_match is not None:
-                status = "decoded"
-                dec_name = str(promoted_match["decoder"])
-                dec_ver = int(promoted_match["decoder_version"])
-            elif matching_specs:
-                status = "pending"
-                dec_name = matching_specs[0].name
-                dec_ver = int(matching_specs[0].version)
-            else:
-                status = "missing"
-                dec_name = None
-                dec_ver = None
+            status = "missing"
+            dec_name = None
+            dec_ver = None
         items.append(
             {
                 "catalog_id": cat,
@@ -1366,6 +1437,8 @@ def list_decoder_registry_status(
                 "decoder_version": dec_ver,
                 "document_count": int(info["document_count"]),
                 "is_statement": bool(info["is_statement"]),
+                "reason": reason,
+                "consumer": consumer,
             }
         )
 
@@ -1759,6 +1832,8 @@ def proven_periods(store: LibraryStore, account_id: str, *, ledger_id: str = DEF
                 joins = opening == 0 and (not earlier or earlier[-1][3] == 0)
             if ok and joins:
                 day = date.fromisoformat(o_day)
+                if idx == 0 and opening == 0 and day.day > 1:
+                    day = day.replace(day=1)
                 while day.isoformat() <= c_day:
                     days_ok.add(day.isoformat())
                     day += timedelta(days=1)
