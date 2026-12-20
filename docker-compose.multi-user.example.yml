@@ -1,0 +1,45 @@
+services:
+  accounts-library:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m
+    environment:
+      ACCOUNTS_LIBRARY_DATA_DIR: /data
+      AL_PUBLIC_URL: https://accounts.example.test
+      AL_AUTH_MODE: oidc
+      AL_OIDC_ISSUER: https://id.example.test
+      AL_OIDC_CLIENT_ID: accounts-library-web
+      AL_OIDC_REQUIRED_GROUP: accounts-library
+      AL_REQUIRE_LEDGER_GROUPS: "1"
+      # Explicitly protect the shared default ledger so newly admitted users without this group
+      # fail closed into an isolated auto-provisioned personal workspace.
+      AL_DEFAULT_LEDGER_GROUP: household
+      AL_AUTO_PROVISION_PERSONAL_LEDGER: "1"
+      AL_AUTO_PROVISION_GROUPS: accounts-library
+      # Enable AES-256-GCM encrypted self-service Synci Open Banking credentials.
+      # Generate with: python3 -c "import secrets; print(secrets.token_hex(32))"
+      AL_SECRETS_KEY_FILE: /run/secrets/al_secrets_key
+      # Optional: HTTP MCP gateway admission (keep separate from ingest/consumer tokens).
+      # AL_MCP_BEARER_TOKEN: replace-with-strong-token
+      # AL_IDENTITY_ACTOR_HEADER: X-AL-Actor
+      # AL_IDENTITY_SUBJECT_HEADER: X-AL-Subject
+      # AL_IDENTITY_ISSUER_HEADER: X-AL-Issuer
+      # AL_IDENTITY_GROUPS_HEADER: X-AL-Groups
+    volumes:
+      # Use a dedicated fresh data directory (do NOT reuse a standalone ./data directory without
+      # first verifying/updating ledgers.required_group for `financial` in library.db and any
+      # accounts-index.yaml catalog). Mount the secrets directory read-only so atomic host key
+      # file replacements take effect without stale bind-mount inodes.
+      # Container runs as UID/GID 1000:1000 (`library`):
+      #   (umask 077 && mkdir -p ./data-multi-user ./secrets && test ! -e ./secrets/al_secrets_key && python3 -c "import secrets; print(secrets.token_hex(32))" > ./secrets/al_secrets_key && chmod 400 ./secrets/al_secrets_key)
+      #   chown -R 1000:1000 ./data-multi-user ./secrets
+      - ./data-multi-user:/data
+      - ./secrets:/run/secrets:ro
+    restart: unless-stopped

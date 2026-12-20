@@ -1,0 +1,16 @@
+.git/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.artifacts/
+data/
+data-multi-user/
+demo-data/
+secrets/
+dist/
+build/
+*.egg-info/
+.DS_Store

@@ -11,9 +11,9 @@ WORKDIR /app
 FROM base AS build
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml README.md ./
-RUN uv sync --no-dev --no-install-project
+RUN uv sync --no-dev --extra oidc --no-install-project
 COPY src ./src
-RUN uv sync --no-dev --no-editable
+RUN uv sync --no-dev --extra oidc --no-editable
 
 FROM base AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils=25.03.0-5+deb13u4 && rm -rf /var/lib/apt/lists/*

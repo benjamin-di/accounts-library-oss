@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
-import base64
 import json
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -83,18 +83,24 @@ PUBLIC_STATIC_FILES = [
 PUBLIC_DOCS_AND_EXAMPLES = [
     ROOT / "LICENSE",
     ROOT / "README.md",
+    ROOT / ".dockerignore",
     ROOT / "Dockerfile",
     ROOT / "docker-compose.example.yml",
+    ROOT / "docker-compose.multi-user.example.yml",
     ROOT / "examples/accounts-index.example.yaml",
     ROOT / "examples/sources.example.yaml",
 ]
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_consumer_pins.py",
     ROOT / "tests/test_deutsche_bank_decoder.py",
     ROOT / "tests/test_deutsche_bank_csv_decoder.py",
     ROOT / "tests/test_deutsche_bank_kontoauszug_decoder.py",
     ROOT / "tests/test_extraction_and_decoders.py",
     ROOT / "tests/test_ibkr_flex_ux.py",
+    ROOT / "tests/test_mcp_hardening.py",
+    ROOT / "tests/test_mcp_write_tools.py",
+    ROOT / "tests/test_multi_user_hardening_oss.py",
     ROOT / "tests/test_multi_user_isolation.py",
     ROOT / "tests/test_paypal_decoder.py",
     ROOT / "tests/test_paypal_statement_pdf.py",
@@ -107,76 +113,144 @@ PUBLIC_TEST_FILES = [
     ROOT / "tests/js/core.test.mjs",
 ]
 
-# Encoded so this exported test file itself never embeds personal/fleet literals.
-_DENYLIST_B64 = (
-    "ZGlja2dpZXNzZXI=",
-    "c29waGll",
-    "c3lkaWNrZ2llc3Nlcg==",
-    "Y3lkaWNfZWRvYw==",
-    "aG91c2Vob2xkLWFjY291bnRz",
-    "cG9ydGZvbGlvLXJlcG9ydGluZw==",
-    "ZnJlZWRvbTI0",
-    "bG9uZXN0YXI=",
-    "YmFua2ludGVy",
-    "dmlzZWNh",
-    "bGd0X3NmdHA=",
-    "bGFwdG9wX3J1bm5lcg==",
-    "bGFwdG9wLWJyaWRnZQ==",
-    "cGl4ZWw=",
-    "YWxpcGF5aGs=",
-    "b2N0b3B1cw==",
-    "c2FudGFuZGVy",
-)
-_USER_FACING_DENYLIST_B64 = ("d2h4MQ==",)
-_WORD_DENYLIST_B64 = (
-    "aHNiYw==",
-    "d29vZA==",
-    "bGd0",
-    "d2lraS1leHRyYWN0b3I=",
-)
-
-_DENYLIST_TERMS = tuple(base64.b64decode(item).decode("ascii") for item in _DENYLIST_B64)
-_USER_FACING_DENYLIST_TERMS = tuple(
-    base64.b64decode(item).decode("ascii") for item in _USER_FACING_DENYLIST_B64
-)
-# Letters and digits bound a word, underscores do not: "<term>_code" identifiers are caught too.
-_WORD_DENYLIST_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    + "|".join(re.escape(base64.b64decode(item).decode("ascii")) for item in _WORD_DENYLIST_B64)
-    + r")(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-
 _RFC1918_RE = re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
 
 
-def test_public_files_have_no_denylist_rfc1918_or_iban_literals() -> None:
+def test_public_files_have_no_rfc1918_or_iban_literals() -> None:
     all_public_files = [
         *PUBLIC_SRC_FILES,
         *PUBLIC_STATIC_FILES,
         *PUBLIC_DOCS_AND_EXAMPLES,
         *PUBLIC_TEST_FILES,
+        ROOT / "tests/test_public_hygiene.py",
     ]
     for path in all_public_files:
         assert path.is_file(), f"Missing expected public file: {path}"
         text = path.read_text(encoding="utf-8")
-        lower = text.lower()
-        for term in _DENYLIST_TERMS:
-            assert term not in lower, f"Denylist term found in public file: {path.relative_to(ROOT)}"
-        assert not _WORD_DENYLIST_RE.search(text), f"Word-bounded denylist term found in public file: {path.relative_to(ROOT)}"
         assert not _RFC1918_RE.search(text), f"RFC1918 IP literal found in {path.relative_to(ROOT)}"
         assert not _IBAN_RE.search(text), f"IBAN-like literal found in {path.relative_to(ROOT)}"
-
-    for path in (*PUBLIC_DOCS_AND_EXAMPLES, *PUBLIC_STATIC_FILES):
-        lower = path.read_text(encoding="utf-8").lower()
-        for term in _USER_FACING_DENYLIST_TERMS:
-            assert term not in lower, f"Internal extractor token found in {path.relative_to(ROOT)}"
 
 
 def test_version_matches_pyproject() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert accounts_library.__version__ == pyproject["project"]["version"]
+
+
+def test_public_overlay_pyproject_matches_root() -> None:
+    """Keep publish/overlay/pyproject.toml and Dockerfile runtime metadata locked to root."""
+    overlay_path = ROOT / "publish/overlay/pyproject.toml"
+    if not overlay_path.is_file():
+        return
+    root_cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    overlay_cfg = tomllib.loads(overlay_path.read_text(encoding="utf-8"))
+
+    for key in ("version", "requires-python", "dependencies", "optional-dependencies", "scripts"):
+        assert overlay_cfg["project"].get(key) == root_cfg["project"].get(key), (
+            f"publish/overlay/pyproject.toml [project].{key} drifted from pyproject.toml"
+        )
+    assert overlay_cfg.get("tool", {}).get("ruff") == root_cfg.get("tool", {}).get("ruff"), (
+        "publish/overlay/pyproject.toml [tool.ruff] drifted from pyproject.toml"
+    )
+    overlay_dockerfile = ROOT / "publish/overlay/Dockerfile"
+    if overlay_dockerfile.is_file():
+        sync_lines = [
+            line.strip()
+            for line in overlay_dockerfile.read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith("RUN uv sync ")
+        ]
+        assert sync_lines, "publish/overlay/Dockerfile has no RUN uv sync steps"
+        for line in sync_lines:
+            assert "--extra oidc" in line, (
+                f"publish/overlay/Dockerfile must install --extra oidc for multi-user OIDC Compose startup: {line}"
+            )
+
+
+def _git_check_export_ignored(rel_paths: list[str]) -> dict[str, bool]:
+    """Return {rel_path: is_effectively_export_ignored} using Git's live .gitattributes evaluation."""
+    if not rel_paths:
+        return {}
+    query_paths: set[str] = set()
+    for rel in rel_paths:
+        query_paths.add(rel)
+        parent = Path(rel).parent
+        while parent != Path("."):
+            p_str = parent.as_posix()
+            query_paths.add(p_str)
+            query_paths.add(f"{p_str}/")
+            parent = parent.parent
+    ordered = sorted(query_paths)
+    proc = subprocess.run(
+        ["git", "check-attr", "export-ignore", "--stdin"],
+        input="\n".join(ordered) + "\n",
+        text=True,
+        capture_output=True,
+        cwd=ROOT,
+        check=True,
+    )
+    attr_set: dict[str, bool] = {}
+    for line in proc.stdout.splitlines():
+        path_part, _, val = line.rpartition(": export-ignore: ")
+        if path_part:
+            attr_set[path_part] = val.strip() == "set"
+    result: dict[str, bool] = {}
+    for rel in rel_paths:
+        ignored = attr_set.get(rel, False)
+        parent = Path(rel).parent
+        while not ignored and parent != Path("."):
+            p_str = parent.as_posix()
+            if attr_set.get(p_str, False) or attr_set.get(f"{p_str}/", False):
+                ignored = True
+                break
+            parent = parent.parent
+        result[rel] = ignored
+    return result
+
+
+def test_public_tests_and_docs_gitattributes_sync() -> None:
+    """Keep .gitattributes test allowlist synced with PUBLIC_TEST_FILES and validate effective Git export rules."""
+    gitattributes_path = ROOT / ".gitattributes"
+    if not gitattributes_path.is_file():
+        return
+    ga_lines = [line.strip() for line in gitattributes_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ga_test_rels = {
+        line.split()[0]
+        for line in ga_lines
+        if line.startswith("tests/") and line.endswith(" -export-ignore")
+    }
+    expected_test_rels = {
+        *(p.relative_to(ROOT).as_posix() for p in PUBLIC_TEST_FILES),
+        "tests/test_public_hygiene.py",
+    }
+    assert ga_test_rels == expected_test_rels, (
+        f".gitattributes and PUBLIC_TEST_FILES drifted: "
+        f"only_in_gitattributes={sorted(ga_test_rels - expected_test_rels)}, "
+        f"only_in_test={sorted(expected_test_rels - ga_test_rels)}"
+    )
+    ignored = {line.split()[0] for line in ga_lines if line.endswith(" export-ignore")}
+    for doc_path in PUBLIC_DOCS_AND_EXAMPLES:
+        rel = doc_path.relative_to(ROOT).as_posix()
+        assert rel not in ignored, f"Public doc/example is export-ignored in .gitattributes: {rel}"
+
+    # Verify Git's effective export-ignore evaluation across all real files in tests/ and public docs.
+    if (ROOT / ".git").exists():
+        all_test_rels = sorted(
+            p.relative_to(ROOT).as_posix()
+            for p in (ROOT / "tests").rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        )
+        test_ignored = _git_check_export_ignored(all_test_rels)
+        effectively_exported_tests = {rel for rel, is_ign in test_ignored.items() if not is_ign}
+        assert effectively_exported_tests == expected_test_rels, (
+            f"Effective Git export-ignore rules on tests/ drifted: "
+            f"unexpectedly_exported={sorted(effectively_exported_tests - expected_test_rels)}, "
+            f"unexpectedly_ignored={sorted(expected_test_rels - effectively_exported_tests)}"
+        )
+
+        doc_rels = [p.relative_to(ROOT).as_posix() for p in PUBLIC_DOCS_AND_EXAMPLES]
+        doc_ignored = _git_check_export_ignored(doc_rels)
+        ignored_docs = sorted(rel for rel, is_ign in doc_ignored.items() if is_ign)
+        assert not ignored_docs, f"Public docs/examples effectively export-ignored by Git: {ignored_docs}"
 
 
 def _walk_required_imports(

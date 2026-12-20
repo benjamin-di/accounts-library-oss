@@ -5,6 +5,10 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .artifacts/
+data/
+data-multi-user/
+demo-data/
+secrets/
 dist/
 build/
 *.egg-info/

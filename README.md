@@ -38,6 +38,16 @@ docker compose up --build
 
 The compose example binds strictly to `127.0.0.1:8000`, persists state in `./data:/data`, and runs with `AL_AUTH_MODE=single-user` and `AL_LOCAL_USER=alice`.
 
+### Option C: Multi-User Workspaces with OIDC & Self-Service Synci
+
+See [docker-compose.multi-user.example.yml](docker-compose.multi-user.example.yml) for a hardened multi-user deployment behind an OIDC provider:
+
+- **Fail-closed bootstrap & existing data/catalogs:** Set `AL_AUTH_MODE=oidc`, `AL_REQUIRE_LEDGER_GROUPS=1`, `AL_AUTO_PROVISION_PERSONAL_LEDGER=1`, and an explicit `AL_DEFAULT_LEDGER_GROUP` (for example `household`). On a fresh data directory (`./data-multi-user`), admitted users who belong to `AL_OIDC_REQUIRED_GROUP` but not `AL_DEFAULT_LEDGER_GROUP` receive an isolated personal workspace on first sign-in and cannot read or write the shared default ledger. Because bootstrap uses `INSERT OR IGNORE` and catalog seeding applies `ledgers.<id>.required_group` from `accounts-index.yaml`, always start with a fresh data directory—or, when converting an existing standalone `./data` directory or importing a catalog (note that `examples/accounts-index.example.yaml` sets `required_group: accounts-library`), explicitly verify and update `financial`'s `required_group` to your shared group (e.g. `household`) before enabling OIDC multi-user access.
+- **Host storage & key permissions:** The container runs as UID/GID `1000:1000` (`library`). Pre-create `./data-multi-user` and `./secrets/al_secrets_key` with `umask 077` (refusing to overwrite an existing key), `chmod 400` on the key file, and `chown -R 1000:1000` on both directories. Mount `./secrets:/run/secrets:ro` (directory mount, not a single-file bind mount) so atomic key file replacements on the host are visible inside the container immediately. Both paths (plus `./data` and `./demo-data`) are excluded from Git (`.gitignore`) and Docker build contexts (`.dockerignore`).
+- **Workspace sharing & roles:** Personal workspaces are ACL-managed (`owner`, `editor`, `viewer`). Owners can generate single-use `/join/<token>` invite links, change member roles, or remove members; demoting an owner immediately revokes their pending invites, and removing a member (or when a member leaves) immediately revokes their pending invites and disables/wipes any personal Synci credentials they contributed.
+- **Scope widening:** Moving a `private` document into a shared `ledger` account (or moving a document into another shared workspace) requires explicit sharing confirmation (`confirm_share=true`) and scrubs private provenance fields before sharing.
+- **Self-service Synci encryption & key rotation:** Provide a 32-byte key (64 hex chars or base64) in `AL_SECRETS_KEY_FILE` (preferred) or `AL_SECRETS_KEY` to store per-workspace Synci Open Banking tokens with AES-256-GCM bound to ledger/connection AAD. To rotate keys without downtime when mounting `./secrets:/run/secrets:ro`, place the new 32-byte key on line 1 of `AL_SECRETS_KEY_FILE` above the previous key (newline-separated: the first key encrypts new writes while any listed key can decrypt; if using a single-file bind mount or inline `AL_SECRETS_KEY`, recreate the container first so the updated key is loaded), re-enter each connection's Synci API token and save (saving with a blank token preserves the existing ciphertext), verify each connection decrypts/discovers cleanly, and only then remove the retired key.
+
 ## Multi-Domain Accounts
 
 `account_class` accepts any lowercase slug (with built-in UI presets and free-form custom slugs), so one library can track multiple domains cleanly:
@@ -183,6 +193,8 @@ With `AL_READER_URL` and a caller token in `AL_READER_TOKEN_FILE` set (and the e
 | `AL_INTERNAL_CONSUMER_TOKEN` | *(unset)* | Comma-separated `consumer:token` pairs for `/internal/bindings`, `/internal/coverage` and `/internal/cas/{sha256}` |
 | `AL_OIDC_ISSUER` / `AL_OIDC_CLIENT_ID` | *(unset)* | OIDC provider settings (requires `accounts-library[oidc]`) |
 | `AL_OIDC_REQUIRED_GROUP` | `accounts-library` | Required OIDC group claim when OIDC is enabled |
+| `AL_REQUIRE_LEDGER_GROUPS` | `0` | `1` enforces per-ledger `required_group` claims and ACL workspace membership checks |
+| `AL_DEFAULT_LEDGER_GROUP` | *(unset)* | Group required to access the default `financial` ledger when `AL_REQUIRE_LEDGER_GROUPS=1` |
 | `AL_AUTO_PROVISION_PERSONAL_LEDGER` | `0` | `1` auto-creates an isolated personal workspace on first sign-in for admitted users without a shared ledger |
 | `AL_AUTO_PROVISION_GROUPS` | *(unset)* | Optional comma-separated group names eligible for personal-workspace auto-provisioning |
 | `AL_SECRETS_KEY_FILE` / `AL_SECRETS_KEY` | *(unset)* | 32-byte AES-256-GCM key(s) enabling per-workspace self-service Synci Open Banking tokens encrypted at rest |
@@ -203,6 +215,11 @@ With `AL_READER_URL` and a caller token in `AL_READER_TOKEN_FILE` set (and the e
 - **SQL-enforced `owner_scope` isolation:** Every document carries an `owner_scope` (`ledger`, `private`, or `restricted`). Authorization is enforced in SQL before metadata, FTS snippets, or raw bytes leave the store; `private` and `restricted` documents are visible only to their uploader (`uploaded_by`) and never exported to downstream ledger consumers.
 - **Trusted-gateway identity headers:** HTTP `/mcp` authenticates requests with `AL_MCP_BEARER_TOKEN` and reads the caller's identity from `X-AL-Actor` and `X-AL-Groups` (set by your authenticated API gateway). Keep MCP, ingest, and internal-consumer tokens distinct.
 - **Single-process deployment:** Run `accounts-library serve` with a single worker process (`uvicorn` default `workers=1`). In-memory job state and SQLite WAL write serialization are designed for a single-process instance.
+
+## Backups & Data-at-Rest Storage
+
+- **Consistent online SQLite backups:** `library.db` runs in SQLite WAL mode. Never copy a live `library.db` with plain `cp` or `rsync` without its `-wal`/`-shm` sidecars; instead snapshot `library.db` through SQLite's online backup API (`sqlite3 /data/library.db ".backup /backups/library.db"` or Python's `sqlite3.Connection.backup()`), and back up `accounts-index.yaml` and `cas/objects/` alongside it. Verify restored snapshots with `PRAGMA integrity_check;`.
+- **Encryption at rest:** User-managed Synci API tokens stored in SQLite are encrypted with AES-256-GCM (`AL_SECRETS_KEY_FILE` / `AL_SECRETS_KEY`) and cannot be decrypted from a bare database backup without the key. Document binaries in `cas/objects/` and full-text tables in `library.db` are stored unencrypted on disk so standard streaming, PDF preview, and FTS5 search work directly; protect the host volume and offsite backups with disk/repository encryption (for example LUKS and encrypted Restic/Borg archives).
 
 ## Synchronization evidence
 

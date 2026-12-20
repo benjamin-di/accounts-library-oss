@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.79.2] - 2026-12-21
+
+### Fixed
+
+- Install `--extra oidc` in the container image (`Dockerfile`) so multi-user OIDC Compose deployments start out of the box with `signin-window[oidc]`.
+- Expand public CI test coverage with synthetic multi-user hardening tests (`tests/test_multi_user_hardening_oss.py`), MCP hardening/write-tool tests, and consumer pin tests.
+- Enforce package metadata parity and effective public test/doc export rules in CI, and keep `tests/test_public_hygiene.py` strictly generic (RFC1918/IBAN, packaging, and import-closure checks only).
+- Document multi-user OIDC and self-service Synci setup (including fresh data directories, catalog group verification, UID `1000:1000` storage/key permissions, and key rotation), backups/storage-at-rest behavior, `.dockerignore`/`.gitignore` runtime exclusions, and `docker-compose.multi-user.example.yml`.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.79.1` (Dockerfile `--extra oidc`, tests, CI checks, and documentation only; no Python runtime or schema changes).
+
 ## [4.79.1] - 2026-12-20
 
 _Changes since public version 4.74.2._
