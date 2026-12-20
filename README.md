@@ -183,6 +183,10 @@ With `AL_READER_URL` and a caller token in `AL_READER_TOKEN_FILE` set (and the e
 | `AL_INTERNAL_CONSUMER_TOKEN` | *(unset)* | Comma-separated `consumer:token` pairs for `/internal/bindings`, `/internal/coverage` and `/internal/cas/{sha256}` |
 | `AL_OIDC_ISSUER` / `AL_OIDC_CLIENT_ID` | *(unset)* | OIDC provider settings (requires `accounts-library[oidc]`) |
 | `AL_OIDC_REQUIRED_GROUP` | `accounts-library` | Required OIDC group claim when OIDC is enabled |
+| `AL_AUTO_PROVISION_PERSONAL_LEDGER` | `0` | `1` auto-creates an isolated personal workspace on first sign-in for admitted users without a shared ledger |
+| `AL_AUTO_PROVISION_GROUPS` | *(unset)* | Optional comma-separated group names eligible for personal-workspace auto-provisioning |
+| `AL_SECRETS_KEY_FILE` / `AL_SECRETS_KEY` | *(unset)* | 32-byte AES-256-GCM key(s) enabling per-workspace self-service Synci Open Banking tokens encrypted at rest |
+| `AL_IDENTITY_SUBJECT_HEADER` | `X-Fleet-Subject` | Trusted gateway header carrying the immutable OIDC subject (`sub`) on `/mcp` |
 | `AL_EXTRACTION_URL` | *(unset)* | Optional external OCR/document extractor endpoint (falls back to in-process `pypdf` when unset) |
 | `AL_READER_URL` | *(unset)* | Optional document reader endpoint for photographed documents (see [Photographed Documents](#photographed-documents)); unset keeps the existing extraction only |
 | `AL_READER_TOKEN_FILE` | *(unset)* | File holding this app's caller token for the document reader (first line); unset, unreadable or empty means the reader is not used |

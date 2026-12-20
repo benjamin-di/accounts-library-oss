@@ -31,6 +31,7 @@ from accounts_library.ingest import sanitize_error_text
 from accounts_library.models import DEFAULT_LEDGER_ID
 from accounts_library.policy import parse_period_range
 from accounts_library.sources.base import IngestBatch, IngestItem
+from accounts_library.store import SynciTokenRevokedError
 
 log = logging.getLogger("accounts_library.sources.synci")
 
@@ -144,7 +145,7 @@ def _api_route_for(
         return None
     slug_norm = (slug or "").strip().lower()
     cid_norm = (conn_id or "").strip().lower()
-    if slug_norm.startswith("token-"):
+    if re.fullmatch(r"token-\d+", slug_norm):
         return None
     candidates = {c for c in (slug_norm, cid_norm) if c}
     if not candidates:
@@ -166,7 +167,7 @@ def _resolve_connection_owner_scope(
 ) -> str:
     """Resolve finding owner_scope from configured routes; fail closed to 'private'."""
     matched = _api_route_for(slug, conn_id, routes)
-    if matched is None:
+    if matched is None or not matched[1].active:
         return "private"
     return "ledger" if matched[1].owner_scope == "ledger" else "private"
 
@@ -300,6 +301,8 @@ class SynciPollResult:
     polled_conn_ids: tuple[str, ...] = ()
     failed_conn_ids: tuple[str, ...] = ()
     failed_tokens: tuple[str, ...] = ()
+    polled_raw_slugs: tuple[str, ...] = ()
+    failed_raw_slugs: tuple[str, ...] = ()
 
 
 def evaluate_synci_connection_health(
@@ -749,6 +752,7 @@ class SynciApiTransport:
         sleep_fn: Callable[[float], None] = time.sleep,
         now_fn: Callable[[], datetime] | None = None,
         opener: Callable[[urllib.request.Request, float], Any] | None = None,
+        check_active: Callable[[], None] | None = None,
     ) -> None:
         if isinstance(token, str):
             tokens = [token.strip()] if token.strip() else []
@@ -767,6 +771,7 @@ class SynciApiTransport:
         self.sleep = sleep_fn
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._opener = opener
+        self._check_active = check_active
 
     @property
     def token(self) -> str:
@@ -794,6 +799,8 @@ class SynciApiTransport:
             },
         )
         for attempt in range(5):
+            if self._check_active is not None:
+                self._check_active()
             try:
                 if self._opener is not None:
                     resp_ctx = self._opener(req, self.timeout)
@@ -949,6 +956,115 @@ class SynciApiTransport:
             "rules_attached": sorted(str(a["id"]) for a in accounts if a.get("rules")),
         }
 
+    @staticmethod
+    def _seed_slug_to_cids(
+        known_conn_slugs: dict[str, str] | None,
+        known_slug_history: dict[str, Sequence[str]] | None,
+    ) -> dict[str, set[str]]:
+        slug_to_cids: dict[str, set[str]] = {}
+        for known_cid, known_slug in (known_conn_slugs or {}).items():
+            k_cid_l = str(known_cid or "").strip().lower()
+            k_slug_l = str(known_slug or "").strip().lower()
+            if k_cid_l and k_slug_l:
+                slug_to_cids.setdefault(k_slug_l, set()).add(k_cid_l)
+        for hist_slug, hist_cids in (known_slug_history or {}).items():
+            h_slug_l = str(hist_slug or "").strip().lower()
+            if not h_slug_l or not hist_cids:
+                continue
+            for hist_cid in hist_cids:
+                h_cid_l = str(hist_cid or "").strip().lower()
+                if h_cid_l:
+                    slug_to_cids.setdefault(h_slug_l, set()).add(h_cid_l)
+        return slug_to_cids
+
+    def discover_streams(
+        self,
+        *,
+        token: str | None = None,
+        known_conn_slugs: dict[str, str] | None = None,
+        known_slug_history: dict[str, Sequence[str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Discover bank connections and redacted account summaries for self-service stream mapping."""
+        active_token = token or self._tokens[0]
+        connections = list(self.pages("/finance/connections", include="institution", token=active_token))
+        accounts_by_conn: dict[str, list[dict[str, Any]]] = {}
+        if connections:
+            try:
+                for acct in self.pages("/finance/accounts", token=active_token):
+                    cid = str(acct.get("financial_connection_id") or "").strip()
+                    if not cid:
+                        continue
+                    iban_or_num = str(acct.get("iban") or acct.get("account_number") or "").strip()
+                    masked_suffix = f"••••{iban_or_num[-4:]}" if len(iban_or_num) >= 4 else ""
+                    accounts_by_conn.setdefault(cid, []).append(
+                        {
+                            "name": str(acct.get("name") or acct.get("display_name") or "").strip(),
+                            "currency": str(acct.get("currency") or "").strip().upper(),
+                            "type": str(acct.get("type") or "").strip().lower(),
+                            "masked_ref": masked_suffix,
+                        }
+                    )
+            except SynciError:
+                pass
+        streams: list[dict[str, Any]] = []
+        for conn in connections:
+            cid = str(conn.get("id") or "").strip()
+            if not cid:
+                continue
+            slug = synci_connection_slug(conn)
+            inst = conn.get("institution") if isinstance(conn.get("institution"), dict) else {}
+            inst_name = str(inst.get("name") or "Bank").strip() or "Bank"
+            country = str(inst.get("country") or "").strip().upper()
+            provider_slug = re.sub(r"[^a-z0-9]+", "-", inst_name.lower()).strip("-") or "synci"
+            accts = accounts_by_conn.get(cid, [])
+            currencies = sorted({a["currency"] for a in accts if a.get("currency")})
+            base_suggested = f"{inst_name} ({country})" if country else inst_name
+            suffix_m = re.search(r"-([a-z0-9]{4})$", slug)
+            conn_suffix = suffix_m.group(1) if suffix_m else cid[-4:]
+            streams.append(
+                {
+                    "stream_key": slug,
+                    "synci_connection_id": cid,
+                    "connection_suffix": conn_suffix,
+                    "institution": inst_name,
+                    "country": country,
+                    "provider": provider_slug,
+                    "status": str(conn.get("status") or "").strip().lower(),
+                    "enabled": bool(conn.get("enabled", True)),
+                    "consent_expires_at": conn.get("consent_expires_at"),
+                    "currencies": currencies,
+                    "suggested_display_name": base_suggested,
+                    "accounts": accts,
+                }
+            )
+        # If two connections for the same bank & country happen to share the same 4-char trailing
+        # suffix (either in the current batch or against historically recorded checkpoint
+        # conn_slugs / slug_history), disambiguate their stream_key using their stable Synci
+        # connection ID so discovery and polling agree and routes never collide or overwrite.
+        slug_to_cids = self._seed_slug_to_cids(known_conn_slugs, known_slug_history)
+        for s in streams:
+            sk = str(s["stream_key"]).lower()
+            cid_l = str(s.get("synci_connection_id") or "").strip().lower()
+            if sk and cid_l:
+                slug_to_cids.setdefault(sk, set()).add(cid_l)
+        for s in streams:
+            if len(slug_to_cids.get(str(s["stream_key"]).lower(), set())) > 1 and s.get("synci_connection_id"):
+                old_slug = str(s["stream_key"])
+                cid_val = str(s["synci_connection_id"])
+                s["legacy_stream_key"] = old_slug
+                s["stream_key"] = cid_val
+                s["connection_suffix"] = hashlib.sha256(cid_val.encode("utf-8")).hexdigest()[:6]
+        # Disambiguate suggested names when multiple Synci connections share the same bank & country.
+        name_counts: dict[str, int] = {}
+        for s in streams:
+            key = str(s["suggested_display_name"]).lower()
+            name_counts[key] = name_counts.get(key, 0) + 1
+        for s in streams:
+            if name_counts.get(str(s["suggested_display_name"]).lower(), 0) > 1 and s.get("connection_suffix"):
+                s["suggested_display_name"] = f"{s['suggested_display_name']} · {s['connection_suffix']}"
+        streams.sort(key=lambda s: s["stream_key"])
+        return streams
+
     def poll(
         self,
         *,
@@ -956,6 +1072,9 @@ class SynciApiTransport:
         content_hashes: dict[str, str] | None = None,
         written_at: dict[str, str] | None = None,
         state_versions: dict[str, int] | None = None,
+        force_full_check: Callable[[str, str], bool] | None = None,
+        known_conn_slugs: dict[str, str] | None = None,
+        known_slug_history: dict[str, Sequence[str]] | None = None,
     ) -> SynciPollResult:
         """Poll all configured tokens with per-connection isolation, MAX_QUIET, and feed health."""
         now = self._now_fn()
@@ -966,20 +1085,29 @@ class SynciApiTransport:
         findings: list[dict[str, Any]] = []
         polled_slugs: list[str] = []
         failed_slugs: list[str] = []
+        polled_raw_slugs: list[str] = []
+        failed_raw_slugs: list[str] = []
         polled_conn_ids: list[str] = []
         failed_conn_ids: list[str] = []
         failed_tokens: list[str] = []
         seen_conn_ids: set[str] = set()
 
+        # Gather all unique connections across tokens first so colliding 4-char slugs
+        # are detected across both the current poll batch and previously seen checkpoint
+        # connections (preventing alternating same-suffix banks from sharing a suffix slug).
+        discovered_conns: list[tuple[str, dict[str, Any], str, str]] = []
         for tok_idx, tok in enumerate(self._tokens):
             try:
                 connections = list(self.pages("/finance/connections", include="institution", token=tok))
+            except SynciTokenRevokedError:
+                raise
             except Exception as exc:
                 tok_slug = f"token-{tok_idx + 1}"
                 failed_tokens.append(tok_slug)
                 findings.append(
                     {
                         "kind": "synci_connection_error",
+                        "token_error": True,
                         "account_id": f"synci:{tok_slug}",
                         "provider": "synci",
                         "owner_scope": "private",
@@ -1001,82 +1129,102 @@ class SynciApiTransport:
                     continue
                 if cid:
                     seen_conn_ids.add(cid)
+                raw_slug = synci_connection_slug(conn)
+                discovered_conns.append((tok, conn, cid, raw_slug))
 
-                s = synci_connection_slug(conn)
-                state_key = cid or s
-                sv_map = state_versions or {}
-                conn_v = sv_map[state_key] if state_key in sv_map else sv_map.get(s)
-                version_ok = conn_v == SYNCI_STATE_VERSION
-                wm_raw = watermarks.get(state_key)
-                if not wm_raw and s != state_key:
-                    wm_raw = watermarks.get(s)
-                mark = (wm_raw or None) if version_ok else None
-                try:
-                    doc = self.capture_connection(conn, watermark=mark, now=now, token=tok)
-                except Exception as exc:
-                    failed_slugs.append(s)
-                    failed_conn_ids.append(state_key)
-                    findings.append(
-                        {
-                            "kind": "synci_connection_error",
-                            "account_id": f"synci:{s}",
-                            "provider": "synci",
-                            "owner_scope": "private",
-                            "connection_id": state_key,
-                            "connection_slug": s,
-                            "stream_key": s,
-                            "status": "error",
-                            "error_class": _error_class_for_exception(exc),
-                            "reason": sanitize_error_text(f"Synci capture failed for {s}: {exc}"),
-                        }
-                    )
-                    continue
+        slug_to_cids = self._seed_slug_to_cids(known_conn_slugs, known_slug_history)
+        for _tok, _conn, cid, raw_slug in discovered_conns:
+            if cid:
+                slug_to_cids.setdefault(raw_slug.lower(), set()).add(cid.lower())
 
-                polled_slugs.append(s)
-                polled_conn_ids.append(state_key)
-                fetched_docs.append((s, doc))
-                findings.extend(evaluate_synci_connection_health(s, doc, now, owner_scope="private"))
-
-                h = synci_content_hash(doc)
-                wa_map = written_at or {}
-                last_written_raw = wa_map.get(state_key)
-                if not last_written_raw and s != state_key:
-                    last_written_raw = wa_map.get(s)
-                last_written_dt = _parse_watermark_dt(last_written_raw) if last_written_raw else None
-                quiet = last_written_dt is None or (now - last_written_dt) >= self.max_quiet
-                prev_hash = None
-                if content_hashes is not None:
-                    prev_hash = content_hashes.get(state_key)
-                    if not prev_hash and s != state_key:
-                        prev_hash = content_hashes.get(s)
-                if (
-                    version_ok
-                    and content_hashes is not None
-                    and prev_hash == h
-                    and not synci_new_transactions(doc, mark)
-                    and not quiet
-                ):
-                    continue
-
-                filename = f"{now:%Y-%m-%d}_synci-{s}-{now:%H%M%S}z.json"
-                capture_id = f"{s}/{filename}"
-                raw = (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-                newest_tx = max(
-                    (str(t["updated_at"]) for t in doc["transactions"] if t.get("updated_at")),
-                    default=mark or "",
+        for tok, conn, cid, raw_slug in discovered_conns:
+            is_colliding = len(slug_to_cids.get(raw_slug.lower(), set())) > 1 and bool(cid)
+            s = cid if is_colliding else raw_slug
+            state_key = cid or raw_slug
+            cap_stem = (
+                f"{raw_slug}-{hashlib.sha256(cid.encode('utf-8')).hexdigest()[:6]}"
+                if is_colliding
+                else raw_slug
+            )
+            force_full = bool(force_full_check is not None and force_full_check(s, state_key))
+            sv_map = state_versions or {}
+            conn_v = sv_map[state_key] if state_key in sv_map else sv_map.get(s)
+            version_ok = conn_v == SYNCI_STATE_VERSION
+            wm_raw = watermarks.get(state_key)
+            if not wm_raw and s != state_key:
+                wm_raw = watermarks.get(s)
+            mark = None if force_full else ((wm_raw or None) if version_ok else None)
+            try:
+                doc = self.capture_connection(conn, watermark=mark, now=now, token=tok)
+            except SynciTokenRevokedError:
+                raise
+            except Exception as exc:
+                failed_slugs.append(s)
+                failed_raw_slugs.append(raw_slug)
+                failed_conn_ids.append(state_key)
+                findings.append(
+                    {
+                        "kind": "synci_connection_error",
+                        "account_id": f"synci:{s}",
+                        "provider": "synci",
+                        "owner_scope": "private",
+                        "connection_id": state_key,
+                        "connection_slug": s,
+                        "stream_key": s,
+                        "status": "error",
+                        "error_class": _error_class_for_exception(exc),
+                        "reason": sanitize_error_text(f"Synci capture failed for {s}: {exc}"),
+                    }
                 )
-                captures.append(
-                    SynciCapture(
-                        capture_id=capture_id,
-                        filename=filename,
-                        data=raw,
-                        stream_key=s,
-                        captured_at=doc["fetched_at"],
-                        content_hash=h,
-                        watermark=newest_tx,
-                        conn_id=state_key,
-                    )
+                continue
+
+            polled_slugs.append(s)
+            polled_raw_slugs.append(raw_slug)
+            polled_conn_ids.append(state_key)
+            fetched_docs.append((s, doc))
+            findings.extend(evaluate_synci_connection_health(s, doc, now, owner_scope="private"))
+
+            h = synci_content_hash(doc)
+            wa_map = written_at or {}
+            last_written_raw = wa_map.get(state_key)
+            if not last_written_raw and s != state_key:
+                last_written_raw = wa_map.get(s)
+            last_written_dt = _parse_watermark_dt(last_written_raw) if last_written_raw else None
+            quiet = last_written_dt is None or (now - last_written_dt) >= self.max_quiet
+            prev_hash = None
+            if content_hashes is not None:
+                prev_hash = content_hashes.get(state_key)
+                if not prev_hash and s != state_key:
+                    prev_hash = content_hashes.get(s)
+            if (
+                not force_full
+                and version_ok
+                and content_hashes is not None
+                and prev_hash == h
+                and not synci_new_transactions(doc, mark)
+                and not quiet
+            ):
+                continue
+
+            filename = f"{now:%Y-%m-%d}_synci-{cap_stem}-{now:%H%M%S}z.json"
+            capture_id = f"{cap_stem}/{filename}"
+            raw = (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+            newest_tx = max(
+                (str(t["updated_at"]) for t in doc["transactions"] if t.get("updated_at")),
+                default=mark or "",
+            )
+            captures.append(
+                SynciCapture(
+                    capture_id=capture_id,
+                    filename=filename,
+                    data=raw,
+                    stream_key=s,
+                    captured_at=doc["fetched_at"],
+                    content_hash=h,
+                    watermark=newest_tx,
+                    conn_id=state_key,
                 )
+            )
 
         return SynciPollResult(
             captures=tuple(captures),
@@ -1087,6 +1235,8 @@ class SynciApiTransport:
             polled_conn_ids=tuple(polled_conn_ids),
             failed_conn_ids=tuple(failed_conn_ids),
             failed_tokens=tuple(failed_tokens),
+            polled_raw_slugs=tuple(polled_raw_slugs),
+            failed_raw_slugs=tuple(failed_raw_slugs),
         )
 
     def fetch_captures(
@@ -1204,6 +1354,11 @@ NO_ROUTES_PROBLEM = (
     "no capture can be ingested"
 )
 
+SELF_SERVICE_NO_ROUTES_PROBLEM = (
+    "No Synci bank routes are mapped yet. "
+    "Open Synci Open Banking → Map Banks to map your banks"
+)
+
 
 def _parse_watermark_dt(raw: str | None) -> datetime | None:
     text = str(raw or "").strip()
@@ -1247,6 +1402,8 @@ class SynciSource:
         now_fn: Callable[[], datetime] | None = None,
         vault_prefix: str = "synci-captures",
         name: str | None = None,
+        check_active: Callable[[], None] | None = None,
+        expected_token_enc_sha256: str | None = None,
     ) -> None:
         self.transport = transport
         self.routes = dict(routes) if routes is not None else dict(DEFAULT_SYNCI_ROUTES)
@@ -1275,10 +1432,19 @@ class SynciSource:
             self.compare_dir = Path(compare_dir)
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self.vault_prefix = vault_prefix.rstrip("/")
+        self.check_active = check_active
+        self.expected_token_enc_sha256 = expected_token_enc_sha256
         if name:
             self.name = name.strip()
         if not self.routes and not self.shadow:
-            log.error("%s.", NO_ROUTES_PROBLEM)
+            log.error("%s.", self._no_routes_problem())
+
+    @property
+    def _is_self_service(self) -> bool:
+        return self.name.startswith("synci-conn:")
+
+    def _no_routes_problem(self) -> str:
+        return SELF_SERVICE_NO_ROUTES_PROBLEM if self._is_self_service else NO_ROUTES_PROBLEM
 
     def pull(self, checkpoint: dict[str, Any]) -> IngestBatch:
         watermarks: dict[str, str] = dict(checkpoint.get("watermarks") or {})
@@ -1299,6 +1465,29 @@ class SynciSource:
         }
         conn_slugs: dict[str, str] = {
             str(k): str(v) for k, v in (checkpoint.get("conn_slugs") or {}).items() if k and v
+        }
+        slug_history: dict[str, set[str]] = {}
+        raw_slug_hist = checkpoint.get("slug_history")
+        if isinstance(raw_slug_hist, dict):
+            for h_slug, h_cids in raw_slug_hist.items():
+                hs_l = str(h_slug or "").strip().lower()
+                if hs_l and isinstance(h_cids, list):
+                    for hc in h_cids:
+                        hc_l = str(hc or "").strip().lower()
+                        if hc_l:
+                            slug_history.setdefault(hs_l, set()).add(hc_l)
+        for e_cid, e_slug in conn_slugs.items():
+            ec_l = e_cid.strip().lower()
+            es_l = e_slug.strip().lower()
+            if ec_l and es_l:
+                slug_history.setdefault(es_l, set()).add(ec_l)
+        route_seed_rev = int(checkpoint.get("route_seed_rev") or 0)
+        has_routed_conns_tracking = "routed_conns" in checkpoint and isinstance(checkpoint.get("routed_conns"), dict)
+        routed_conns: dict[str, str] = {
+            str(k): str(v) for k, v in (checkpoint.get("routed_conns") or {}).items() if k and v
+        }
+        pending_full_pull: set[str] = {
+            str(k).strip().lower() for k in (checkpoint.get("pending_full_pull") or []) if str(k).strip()
         }
         last_poll_at = str(checkpoint.get("last_poll_at") or "").strip()
         quiet_counts: dict[str, int] = {str(k): int(v) for k, v in (checkpoint.get("quiet_counts") or {}).items()}
@@ -1335,25 +1524,51 @@ class SynciSource:
             if last_poll_dt is not None:
                 elapsed_s = (now_dt - last_poll_dt).total_seconds()
                 if 0.0 <= elapsed_s < self.min_interval_hours * 3600.0:
-                    problem = f"{NO_ROUTES_PROBLEM}." if (not self.routes and not self.shadow) else ""
                     return IngestBatch(
                         items=(),
                         next_checkpoint=dict(checkpoint),
                         findings=(),
                         skipped=({"reason": "min_interval_not_elapsed", "last_poll_at": last_poll_at},),
-                        problem=problem,
+                        problem="",
                     )
 
         poll_result: SynciPollResult | None = None
         if is_api:
             assert isinstance(self.transport, SynciApiTransport)
+            unmapped_lower = {k.strip().lower() for k in last_unmapped_alert_at}
+
+            def _needs_full_pull(slug_val: str, state_key: str) -> bool:
+                if self.shadow or not self.routes:
+                    return False
+                matched_r = _api_route_for(slug_val, state_key, self.routes)
+                if matched_r is None:
+                    return False
+                rkey, route_obj = matched_r
+                if not route_obj.active:
+                    return False
+                slug_l = slug_val.strip().lower()
+                sk_l = state_key.strip().lower()
+                rk_l = rkey.strip().lower()
+                if slug_l in pending_full_pull or sk_l in pending_full_pull or rk_l in pending_full_pull:
+                    return True
+                prev_acct = routed_conns.get(state_key) or routed_conns.get(slug_val)
+                was_unmapped = slug_l in unmapped_lower or sk_l in unmapped_lower
+                return bool(
+                    (has_routed_conns_tracking and prev_acct != route_obj.account_id)
+                    or (was_unmapped and prev_acct != route_obj.account_id)
+                )
+
             poll_result = self.transport.poll(
                 watermarks=watermarks,
                 content_hashes=content_hashes,
                 written_at=written_at,
                 state_versions=state_versions,
+                force_full_check=_needs_full_pull,
+                known_conn_slugs=conn_slugs,
+                known_slug_history={k: sorted(v) for k, v in slug_history.items()},
             )
-            last_poll_at = now_iso
+            if not (poll_result.failed_tokens and not poll_result.polled_conn_ids):
+                last_poll_at = now_iso
 
             def _migrate_state_key(mapping: dict[str, Any], state_key: str, slug: str) -> None:
                 if slug and slug != state_key:
@@ -1361,12 +1576,16 @@ class SynciSource:
                     if state_key not in mapping and legacy_val is not None:
                         mapping[state_key] = legacy_val
 
-            for s_slug, s_cid in zip(poll_result.polled_slugs, poll_result.polled_conn_ids, strict=True):
+            p_raw = poll_result.polled_raw_slugs or poll_result.polled_slugs
+            for s_slug, s_cid in zip(p_raw, poll_result.polled_conn_ids, strict=True):
                 if s_cid and s_slug:
                     conn_slugs[s_cid] = s_slug
-            for f_slug, f_cid in zip(poll_result.failed_slugs, poll_result.failed_conn_ids, strict=True):
+                    slug_history.setdefault(s_slug.strip().lower(), set()).add(s_cid.strip().lower())
+            f_raw = poll_result.failed_raw_slugs or poll_result.failed_slugs
+            for f_slug, f_cid in zip(f_raw, poll_result.failed_conn_ids, strict=True):
                 if f_cid and f_slug:
                     conn_slugs[f_cid] = f_slug
+                    slug_history.setdefault(f_slug.strip().lower(), set()).add(f_cid.strip().lower())
 
             # Save and migrate full per-connection transport state keyed by connection id for every
             # connection polled successfully, whether or not its capture is ingested.
@@ -1378,7 +1597,12 @@ class SynciSource:
                     _migrate_state_key(content_hashes, state_key, polled_slug)
                     _migrate_state_key(written_at, state_key, polled_slug)
                     _migrate_state_key(state_versions, state_key, polled_slug)
+                    _migrate_state_key(routed_conns, state_key, polled_slug)
                     state_versions[state_key] = SYNCI_STATE_VERSION
+                    if not self.shadow and self.routes and not has_routed_conns_tracking and state_key not in routed_conns:
+                        matched_r = _api_route_for(polled_slug, state_key, self.routes)
+                        if matched_r is not None and matched_r[1].active and not _needs_full_pull(polled_slug, state_key):
+                            routed_conns[state_key] = matched_r[1].account_id
 
             for cap in poll_result.captures:
                 cap_slug = (cap.stream_key or "").strip()
@@ -1409,7 +1633,14 @@ class SynciSource:
                 scoped = dict(finding)
                 f_slug = str(scoped.get("connection_slug") or scoped.get("stream_key") or "").strip()
                 f_cid = str(scoped.get("connection_id") or "").strip()
-                scoped["owner_scope"] = _resolve_connection_owner_scope(f_slug, self.routes, conn_id=f_cid)
+                resolved_scope = _resolve_connection_owner_scope(f_slug, self.routes, conn_id=f_cid)
+                if (
+                    self._is_self_service
+                    and scoped.get("kind") == "synci_connection_error"
+                    and bool(scoped.get("token_error"))
+                ):
+                    resolved_scope = "ledger"
+                scoped["owner_scope"] = resolved_scope
                 raw_api_findings.append(scoped)
 
             polled_conn_set = set(poll_result.polled_conn_ids)
@@ -1423,17 +1654,35 @@ class SynciSource:
                 if tok_slug not in errored_tokens:
                     polled_key_set.add(tok_slug)
 
-            if not poll_result.failed_tokens and conn_slugs:
+            if not poll_result.failed_tokens and (conn_slugs or slug_history):
                 slug_cutoff = now_dt - SYNCI_SEEN_SHAS_RETENTION
                 active_cids = polled_conn_set | failed_conn_set
+                active_cids_l = {c.strip().lower() for c in active_cids if c}
+                routed_keys = {k.strip().lower() for k in self.routes if k and k.strip()}
+                recent_cids_l = {
+                    cid.strip().lower()
+                    for cid, ts in written_at.items()
+                    if (wa_dt := _parse_watermark_dt(ts)) is not None and wa_dt >= slug_cutoff
+                }
+                kept_history: dict[str, set[str]] = {}
+                for h_slug, h_cids in slug_history.items():
+                    if (
+                        h_slug in routed_keys
+                        or bool(h_cids & routed_keys)
+                        or bool(h_cids & active_cids_l)
+                        or bool(h_cids & recent_cids_l)
+                    ):
+                        kept_history[h_slug] = set(h_cids)
+                slug_history = kept_history
+                routed_slugs = set(slug_history.keys())
                 conn_slugs = {
                     cid: slug
                     for cid, slug in conn_slugs.items()
                     if cid in active_cids
-                    or (
-                        (wa_dt := _parse_watermark_dt(written_at.get(cid))) is not None
-                        and wa_dt >= slug_cutoff
-                    )
+                    or slug.strip().lower() in routed_keys
+                    or cid.strip().lower() in routed_keys
+                    or slug.strip().lower() in routed_slugs
+                    or cid.strip().lower() in recent_cids_l
                 }
 
             if self.shadow:
@@ -1706,19 +1955,36 @@ class SynciSource:
                 )
                 if not in_cooldown:
                     last_unmapped_alert_at[unmapped_key] = now_iso
-                    findings.append(
-                        {
-                            "kind": "synci_unmapped_stream",
-                            "account_id": f"unmapped:synci:{unmapped_key}",
-                            "provider": "synci",
-                            "owner_scope": "private",
-                            "status": "unmapped_warning",
-                            "stream_key": unmapped_key,
-                            "capture_id": cap.capture_id,
-                            "filename": cap.filename,
-                            "reason": f"Unmapped Synci stream {unmapped_key}",
-                        }
-                    )
+                    if self._is_self_service:
+                        # Keep the actionable alert visible to workspace members while
+                        # omitting bank slugs, full connection IDs, and capture filenames
+                        # so unmapped banks are never disclosed to shared workspace viewers.
+                        findings.append(
+                            {
+                                "kind": "synci_unmapped_stream",
+                                "account_id": self.name,
+                                "provider": "synci",
+                                "owner_scope": "ledger",
+                                "status": "unmapped_warning",
+                                "reason": (
+                                    "New Synci bank is not mapped yet — open Synci Open Banking → Map Banks to map or ignore it."
+                                ),
+                            }
+                        )
+                    else:
+                        findings.append(
+                            {
+                                "kind": "synci_unmapped_stream",
+                                "account_id": f"unmapped:synci:{unmapped_key}",
+                                "provider": "synci",
+                                "owner_scope": "private",
+                                "status": "unmapped_warning",
+                                "stream_key": unmapped_key,
+                                "capture_id": cap.capture_id,
+                                "filename": cap.filename,
+                                "reason": f"Unmapped Synci stream {unmapped_key}",
+                            }
+                        )
                 continue
             stream_key, route = matched
             wm_key = (cap.stream_key or "").strip() or stream_key
@@ -1763,6 +2029,7 @@ class SynciSource:
                 "capture_id": cap.capture_id,
                 "captured_at": cap.captured_at,
                 "scope": "account",
+                **({"synci_connection_id": cap.conn_id} if (cap.conn_id or "").strip() else {}),
                 **(prov_extra or {}),
             }
             items.append(
@@ -1786,6 +2053,13 @@ class SynciSource:
                 )
             )
             seen_shas[cap.capture_id] = sha
+            if is_api and not self.shadow and route.active:
+                routed_key = (cap.conn_id or "").strip() or (cap.stream_key or "").strip() or stream_key
+                if routed_key:
+                    routed_conns[routed_key] = route.account_id
+                for clear_k in (routed_key, stream_key, (cap.stream_key or "").strip()):
+                    if clear_k:
+                        pending_full_pull.discard(clear_k.lower())
             if cap.file_stat is not None:
                 seen_stats[cap.capture_id] = [cap.file_stat[0], cap.file_stat[1]]
             if not is_api and cap.content_hash:
@@ -1797,10 +2071,19 @@ class SynciSource:
         # and throttle repeated alerts per stream to at most once per quiet_alert_cooldown_hours.
         api_route_written_at: dict[str, str] = {}
         if is_api:
+            cp_slug_cids: dict[str, set[str]] = {k: set(v) for k, v in slug_history.items()}
+            for c_id, c_slug in conn_slugs.items():
+                if c_id and c_slug:
+                    cp_slug_cids.setdefault(c_slug.strip().lower(), set()).add(c_id.strip().lower())
             for state_key, ts in written_at.items():
                 if not ts:
                     continue
-                slug_for_key = conn_slugs.get(state_key, state_key)
+                raw_slug_for_key = conn_slugs.get(state_key, state_key)
+                slug_for_key = (
+                    state_key
+                    if len(cp_slug_cids.get(raw_slug_for_key.strip().lower(), set())) > 1
+                    else raw_slug_for_key
+                )
                 matched_route = _api_route_for(slug_for_key, state_key, self.routes)
                 if matched_route is None:
                     continue
@@ -1872,35 +2155,83 @@ class SynciSource:
 
         # Unroutable captures are never marked seen, so every run meets them again and this
         # state holds for as long as the condition does, whatever the alert cooldown says.
+        # In API mode, unchanged captures are suppressed by poll(); still check every polled
+        # connection against self.routes so an unmapped bank never flips back to healthy
+        # (while leaving unmapped_captures untouched so cooldown stamps still expire on time).
+        unmapped_problem_streams: dict[str, int] = dict(unmapped_captures)
+        if is_api and not self.shadow and poll_result is not None:
+            for p_slug, p_cid in zip(poll_result.polled_slugs, poll_result.polled_conn_ids, strict=False):
+                if _api_route_for(p_slug, p_cid, self.routes) is None:
+                    unmapped_key = (p_slug or p_cid or "").strip().lower() or "unknown"
+                    unmapped_problem_streams.setdefault(unmapped_key, 0)
         problem = ""
-        if unmapped_captures:
-            n_caps = sum(unmapped_captures.values())
-            n_streams = len(unmapped_captures)
-            problem = (
-                f"{n_caps} capture{'' if n_caps == 1 else 's'} in {n_streams} stream "
-                f"folder{'' if n_streams == 1 else 's'} have no route and were not ingested. "
-                + (
+        if is_api and not self.shadow and poll_result is not None and (poll_result.failed_tokens or poll_result.failed_conn_ids):
+            conn_errors = [f for f in poll_result.findings if f.get("kind") == "synci_connection_error"]
+            auth_errors = [f for f in conn_errors if str(f.get("error_class") or "") in ("HTTP_401", "HTTP_403")]
+            if auth_errors:
+                err_cls = str(auth_errors[0].get("error_class") or "HTTP_401")
+                problem = (
+                    f"Synci authentication failed ({err_cls}) — rotate or reconnect your Synci API token."
+                )
+            elif poll_result.failed_tokens:
+                problem = "Synci API token request failed."
+            else:
+                # Keep the shared run summary generic; per-connection slugs/reasons remain on
+                # the appropriately scoped synci_connection_error findings so private bank names
+                # never leak through ledger-visible summary events.
+                problem = f"Synci capture failed for {len(poll_result.failed_conn_ids)} connection(s)."
+        if unmapped_problem_streams:
+            n_caps = sum(unmapped_problem_streams.values())
+            n_streams = len(unmapped_problem_streams)
+            caps_note = f" ({n_caps} capture{'' if n_caps == 1 else 's'})" if n_caps > 0 else ""
+            if self._is_self_service:
+                unmapped_msg = (
+                    f"{n_streams} linked Synci bank{'' if n_streams == 1 else 's'}"
+                    f"{caps_note} "
+                    f"{'is' if n_streams == 1 else 'are'} not mapped yet. "
+                    + (
+                        f"{self._no_routes_problem()}."
+                        if not self.routes
+                        else "Open Synci Open Banking → Map Banks to map or ignore new bank streams."
+                    )
+                )
+            else:
+                if n_caps > 0:
+                    unmapped_msg = (
+                        f"{n_caps} capture{'' if n_caps == 1 else 's'} in {n_streams} stream "
+                        f"folder{'' if n_streams == 1 else 's'} have no route and were not ingested. "
+                    )
+                else:
+                    unmapped_msg = (
+                        f"{n_streams} Synci stream{'' if n_streams == 1 else 's'} "
+                        f"{'has' if n_streams == 1 else 'have'} no route and {'was' if n_streams == 1 else 'were'} not ingested. "
+                    )
+                unmapped_msg += (
                     f"{NO_ROUTES_PROBLEM}."
                     if not self.routes
                     else "Add a route for each (set `active: false` to ignore a stream on purpose) "
                     "in AL_SYNCI_ROUTES_PATH or the source's `routes`."
                 )
-            )
-        elif not self.routes:
-            problem = f"{NO_ROUTES_PROBLEM}."
+            problem = f"{problem} {unmapped_msg}".strip() if problem else unmapped_msg
+        elif not self.routes and not problem:
+            problem = f"{self._no_routes_problem()}."
         # Keep cooldown stamps only for streams that are still unroutable.
         # In API mode an unchanged poll suppresses captures, so keep stamps until routed or expired.
         if is_api:
-            slug_to_cids: dict[str, list[str]] = {}
+            slug_to_cids: dict[str, set[str]] = {k: set(v) for k, v in slug_history.items()}
             for cid, cslug in conn_slugs.items():
-                slug_to_cids.setdefault(cslug.strip().lower(), []).append(cid)
+                slug_to_cids.setdefault(cslug.strip().lower(), set()).add(cid)
             cooldown_s = self.quiet_alert_cooldown_hours * 3600.0
             kept_unmapped: dict[str, str] = {}
             for k, ts in last_unmapped_alert_at.items():
                 if k not in unmapped_captures:
                     cids = slug_to_cids.get(k.strip().lower(), [])
                     if cids:
-                        if all(_api_route_for(k, cid, self.routes) is not None for cid in cids):
+                        ambiguous = len(set(c.lower() for c in cids)) > 1
+                        if all(
+                            _api_route_for(cid if ambiguous else k, cid, self.routes) is not None
+                            for cid in cids
+                        ):
                             continue
                     elif _api_route_for(k, "", self.routes) is not None:
                         continue
@@ -1934,6 +2265,14 @@ class SynciSource:
             next_cp["state_versions"] = state_versions
         if conn_slugs:
             next_cp["conn_slugs"] = conn_slugs
+        if slug_history:
+            next_cp["slug_history"] = {k: sorted(v) for k, v in sorted(slug_history.items()) if v}
+        if route_seed_rev > 0:
+            next_cp["route_seed_rev"] = route_seed_rev
+        if is_api and not self.shadow:
+            next_cp["routed_conns"] = routed_conns
+            if pending_full_pull:
+                next_cp["pending_full_pull"] = sorted(pending_full_pull)
         if last_poll_at:
             next_cp["last_poll_at"] = last_poll_at
         if last_finding_alerts:

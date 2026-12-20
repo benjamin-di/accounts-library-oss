@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from accounts_library.catalog import AccountsCatalog
+from accounts_library.catalog import AccountsCatalog, quarantine_account_id
 from accounts_library.channels import NON_PRIMARY_CHANNELS, RUNNER_DELIVERY_CHANNELS
 from accounts_library.models import DEFAULT_LEDGER_ID, DocumentRecord
 from accounts_library.policy import classify_artifact_family, parse_period_range
@@ -458,18 +458,82 @@ def summarize_full_listing(
 def extract_routing_facts(prov: dict[str, Any]) -> dict[str, str]:
     """Extract normalized facts-only routing fields from a provenance dict (and optional nested `meta`)."""
     meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
+
+    def _str_or_empty(*vals: Any) -> str:
+        for v in vals:
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
     return {
-        "rel": str(prov.get("rel") or meta.get("rel") or "").strip(),
-        "artifact": str(
-            prov.get("artifact_id")
-            or prov.get("artifact")
-            or meta.get("artifact_id")
-            or meta.get("artifact")
-            or ""
-        ).strip(),
-        "kind": str(prov.get("kind") or meta.get("kind") or "").strip(),
-        "doc_type": str(prov.get("doc_type") or meta.get("doc_type") or "").strip(),
-        "owner": str(prov.get("owner") or meta.get("owner") or "").strip(),
+        "rel": _str_or_empty(prov.get("rel"), meta.get("rel")),
+        "artifact": _str_or_empty(
+            prov.get("artifact_id"),
+            prov.get("artifact"),
+            meta.get("artifact_id"),
+            meta.get("artifact"),
+        ),
+        "kind": _str_or_empty(prov.get("kind"), meta.get("kind")),
+        "doc_type": _str_or_empty(prov.get("doc_type"), meta.get("doc_type")),
+        "owner": _str_or_empty(prov.get("owner"), meta.get("owner")),
+    }
+
+
+def extract_routing_rel_path(
+    filename: str,
+    prov: dict[str, Any] | None = None,
+    *,
+    legacy_vault_path: str | None = None,
+) -> str:
+    """Resolve the canonical relative path used for catalog routing."""
+    prov_dict = prov if isinstance(prov, dict) else {}
+    meta = prov_dict.get("meta") if isinstance(prov_dict.get("meta"), dict) else {}
+    for val in (
+        legacy_vault_path,
+        prov_dict.get("relative_path"),
+        meta.get("relative_path"),
+        filename,
+    ):
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_document_routing_inputs(
+    doc: Any, prov: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """Extract consistent routing inputs (`rel_path`, `filename`, `provider`, and facts) for a stored document."""
+    if prov is None:
+        try:
+            parsed_prov = json.loads(getattr(doc, "provenance_json", None) or "{}")
+            prov = parsed_prov if isinstance(parsed_prov, dict) else {}
+        except ValueError:
+            prov = {}
+    meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
+
+    def _str_or_empty(*vals: Any) -> str:
+        for v in vals:
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    filename = _str_or_empty(getattr(doc, "filename", None))
+    rel_path = extract_routing_rel_path(
+        filename,
+        prov,
+        legacy_vault_path=getattr(doc, "legacy_vault_path", None),
+    )
+    provider = _str_or_empty(
+        getattr(doc, "provider", None),
+        prov.get("provider"),
+        meta.get("provider"),
+    )
+    facts = extract_routing_facts(prov)
+    return {
+        "rel_path": rel_path,
+        "filename": filename,
+        "provider": provider,
+        **facts,
     }
 
 
@@ -492,6 +556,17 @@ def _normalize_item(item: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]
         prov = dict(item["provenance"])
         if item.get("artifact_id"):
             prov.setdefault("artifact_id", item["artifact_id"])
+        if item.get("relative_path"):
+            prov.setdefault("relative_path", item["relative_path"])
+        sibling_meta = item.get("meta")
+        if isinstance(sibling_meta, dict) and sibling_meta:
+            existing_meta = prov.get("meta")
+            if isinstance(existing_meta, dict):
+                merged_meta = dict(sibling_meta)
+                merged_meta.update(existing_meta)
+                prov["meta"] = merged_meta
+            else:
+                prov["meta"] = dict(sibling_meta)
     else:
         prov = {
             k: v
@@ -510,6 +585,7 @@ def route_capture_file(
     *,
     filename: str,
     provider: str,
+    rel_path: str | None = None,
     rel: str = "",
     artifact: str = "",
     kind: str = "",
@@ -519,11 +595,12 @@ def route_capture_file(
     ledger_id: str,
     actor: str,
     requested_account_id: str | None = None,
+    exclude_restricted: bool = False,
 ) -> dict[str, Any]:
     """Resolve account, owner_scope, accounting_role, and consumers exclusively via catalog or per-actor quarantine."""
     if catalog is not None:
         return catalog.resolve_for_ingest(
-            rel_path=filename,
+            rel_path=(rel_path or filename),
             filename=filename,
             provider=provider,
             rel=rel,
@@ -535,14 +612,11 @@ def route_capture_file(
             ledger_id=ledger_id,
             actor=actor,
             requested_account_id=requested_account_id,
+            exclude_restricted=exclude_restricted,
         )
     clean_actor = (actor or "").strip().lower()
     slug = (provider or channel or "unknown").strip().lower()
-    quarantine_id = (
-        f"unmapped:{slug}:{clean_actor}"
-        if clean_actor and clean_actor != "system"
-        else f"unmapped:{slug}"
-    )
+    quarantine_id = quarantine_account_id(slug, clean_actor, ledger_id=ledger_id)
     return {
         "status": "unmapped",
         "candidates": [],
@@ -592,6 +666,7 @@ def commit_manifest(
     on_file_committed: Callable[[str, DocumentRecord], None] | None = None,
     raise_on_fetch_error: bool = False,
     full_listing: bool = False,
+    authorize_background_actor: bool = False,
 ) -> CommitReceipt:
     """Verify, route through catalog, durably commit to SQLite/CAS, and record scoped capture events.
 
@@ -641,6 +716,7 @@ def commit_manifest(
         routed = route_capture_file(
             catalog,
             filename=filename,
+            rel_path=extract_routing_rel_path(filename, prov),
             provider=clean_provider,
             rel=facts["rel"],
             artifact=facts["artifact"],
@@ -767,20 +843,22 @@ def commit_manifest(
 
         prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
         if "period" in prov:
-            period_label = str(prov.get("period") or "").strip()
+            period_label = prov["period"].strip() if isinstance(prov.get("period"), str) else ""
         elif "period" in prov_meta:
-            period_label = str(prov_meta.get("period") or "").strip()
+            period_label = prov_meta["period"].strip() if isinstance(prov_meta.get("period"), str) else ""
         else:
-            period_label = str(manifest.get("month") or "").strip()
+            raw_month = manifest.get("month")
+            period_label = raw_month.strip() if isinstance(raw_month, str) else ""
         p_start, p_end = parse_period_range(period_label)
         if p_end is None:
             fn_s, fn_e = parse_period_range(filename)
             p_start = p_start or fn_s
             p_end = fn_e
 
+        raw_tool = prov.get("tool")
         enriched_prov: dict[str, Any] = {
             **prov,
-            "tool": str(prov.get("tool") or "statement-fetch"),
+            "tool": raw_tool.strip() if isinstance(raw_tool, str) and raw_tool.strip() else "statement-fetch",
         }
         if window_id:
             enriched_prov["window_id"] = window_id
@@ -808,6 +886,7 @@ def commit_manifest(
                 accounting_role=accounting_role,
                 allowed_consumers=allowed_consumers,
                 provenance=enriched_prov,
+                authorize_background_actor=authorize_background_actor,
             )
             if created:
                 ingested += 1
@@ -834,6 +913,11 @@ def commit_manifest(
             touched_scopes.append(scope)
             if on_file_committed is not None:
                 on_file_committed(file_id, doc)
+        except PermissionError as exc:
+            if authorize_background_actor and str(exc).startswith("forbidden_ledger:"):
+                raise
+            commit_errors.append(f"ingest_failed:{filename}:{type(exc).__name__}")
+            _mark_item_unsupported(item, family)
         except Exception as exc:
             commit_errors.append(f"ingest_failed:{filename}:{type(exc).__name__}")
             _mark_item_unsupported(item, family)
@@ -849,7 +933,7 @@ def commit_manifest(
     elif requested_account_id and (not touched_accounts or requested_account_id in touched_accounts):
         event_account = requested_account_id
     else:
-        event_account = f"unmapped:{clean_provider}:{clean_actor}"
+        event_account = quarantine_account_id(clean_provider, clean_actor, ledger_id=clean_ledger)
     if touched_scopes:
         if any(s == "restricted" for s in touched_scopes):
             event_scope = "restricted"
@@ -944,21 +1028,10 @@ def commit_manifest(
         if not touched_accounts:
             # Nothing landed and the requested account was not shown: the run belongs to what it saw.
             event_account = (
-                next(iter(account_checks)) if len(account_checks) == 1 else f"unmapped:{clean_provider}:{clean_actor}"
+                next(iter(account_checks))
+                if len(account_checks) == 1
+                else quarantine_account_id(clean_provider, clean_actor, ledger_id=clean_ledger)
             )
-
-    store.record_capture_event(
-        account_id=event_account,
-        provider=clean_provider,
-        channel=channel,
-        actor=clean_actor,
-        owner_scope=event_scope,
-        ledger_id=clean_ledger,
-        status=status,
-        reason=sanitize_error_text("; ".join(sanitized_errors[:5]), max_len=500),
-        document_count=total_committed,
-        details=details,
-    )
 
     target_account_ids = _resolve_target_accounts(
         store,
@@ -980,8 +1053,8 @@ def commit_manifest(
     )
 
     raw_coverage = manifest.get("coverage")
-    if isinstance(raw_coverage, (dict, list)) and raw_coverage:
-        gated_coverage = gate_coverage_updates(
+    gated_coverage = (
+        gate_coverage_updates(
             raw_coverage,
             status=status,
             blocked_artifacts=blocked_artifacts,
@@ -989,6 +1062,30 @@ def commit_manifest(
             unknown_family=unknown_family,
             block_all=block_all_coverage,
         )
+        if isinstance(raw_coverage, (dict, list)) and raw_coverage
+        else None
+    )
+    raw_observed = manifest.get("observed")
+
+    with store.atomic_write(
+        actor=clean_actor,
+        ledger_id=clean_ledger,
+        authorize_background_actor=authorize_background_actor,
+    ) as tx_conn:
+        store.record_capture_event(
+            account_id=event_account,
+            provider=clean_provider,
+            channel=channel,
+            actor=clean_actor,
+            owner_scope=event_scope,
+            ledger_id=clean_ledger,
+            status=status,
+            reason=sanitize_error_text("; ".join(sanitized_errors[:5]), max_len=500),
+            document_count=total_committed,
+            details=details,
+            _conn=tx_conn,
+        )
+
         if gated_coverage:
             apply_coverage_updates(
                 store,
@@ -1006,23 +1103,34 @@ def commit_manifest(
                 status=status,
                 run_id=clean_run_id or window_id,
                 default_account_ids=target_account_ids,
+                _conn=tx_conn,
             )
 
-    raw_observed = manifest.get("observed")
-    if isinstance(raw_observed, dict) and raw_observed:
-        store.record_observed_portal(
-            ledger_id=clean_ledger,
-            actor=clean_actor,
-            provider=clean_provider,
-            observed=raw_observed,
-            run_id=clean_run_id or window_id,
-            runner=clean_runner,
-        )
+        if isinstance(raw_observed, dict) and raw_observed:
+            store.record_observed_portal(
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                observed=raw_observed,
+                run_id=clean_run_id or window_id,
+                runner=clean_runner,
+                _conn=tx_conn,
+            )
 
-    if status in ("ok", "empty") and not block_all_coverage and triage_count == 0 and not blocked_artifacts and target_account_ids:
-        store.touch_accounts_last_synced(target_account_ids, ledger_id=clean_ledger, actor=clean_actor)
-    elif status in ("ok", "partial") and not block_all_coverage and validated_touched:
-        store.touch_accounts_last_synced(validated_touched, ledger_id=clean_ledger, actor=clean_actor)
+        if status in ("ok", "empty") and not block_all_coverage and triage_count == 0 and not blocked_artifacts and target_account_ids:
+            store.touch_accounts_last_synced(
+                target_account_ids,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                _conn=tx_conn,
+            )
+        elif status in ("ok", "partial") and not block_all_coverage and validated_touched:
+            store.touch_accounts_last_synced(
+                validated_touched,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                _conn=tx_conn,
+            )
 
     return CommitReceipt(
         status=status,
@@ -1415,6 +1523,8 @@ def apply_coverage_updates(
     run_id: str = "",
     default_account_id: str = "",
     default_account_ids: Iterable[str] = (),
+    authorize_background_actor: bool = False,
+    _conn: Any = None,
 ) -> list[dict[str, Any]]:
     """Persist `provider_sync_state` (and any explicit `coverage_marks`) from a completion/manifest `coverage` payload.
 
@@ -1426,6 +1536,29 @@ def apply_coverage_updates(
     clean_provider = (provider or "").strip().lower()
     if not clean_actor or not clean_provider:
         return []
+
+    if _conn is None:
+        with store.atomic_write(
+            actor=clean_actor,
+            ledger_id=clean_ledger,
+            authorize_background_actor=authorize_background_actor,
+        ) as tx_conn:
+            return apply_coverage_updates(
+                store,
+                catalog=catalog,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                coverage=coverage,
+                requested_from=requested_from,
+                requested_to=requested_to,
+                status=status,
+                run_id=run_id,
+                default_account_id=default_account_id,
+                default_account_ids=default_account_ids,
+                authorize_background_actor=False,
+                _conn=tx_conn,
+            )
 
     resolved_defaults: list[str] = []
     for raw_aid in default_account_ids or ():
@@ -1471,8 +1604,12 @@ def apply_coverage_updates(
                         reason=sanitize_error_text(str(m.get("reason") or "")),
                         run_id=run_id,
                         actor=clean_actor,
+                        authorize_background_actor=authorize_background_actor,
+                        _conn=_conn,
                     )
-                except PermissionError:
+                except PermissionError as exc:
+                    if authorize_background_actor and str(exc).startswith("forbidden_ledger:"):
+                        raise
                     continue
 
     # Resolve each scoped row before projecting it into legacy per-account state.
@@ -1637,6 +1774,8 @@ def apply_coverage_updates(
                 exhausted=exhausted,
                 last_status=art_status,
                 details=extra_details,
+                authorize_background_actor=authorize_background_actor,
+                _conn=_conn,
             )
             updated.append(rec)
             if entry_acct and beyond_months:
@@ -1651,8 +1790,12 @@ def apply_coverage_updates(
                             reason="beyond-portal-history",
                             run_id=run_id,
                             actor=clean_actor,
+                            authorize_background_actor=authorize_background_actor,
+                            _conn=_conn,
                         )
-                    except PermissionError:
+                    except PermissionError as exc:
+                        if authorize_background_actor and str(exc).startswith("forbidden_ledger:"):
+                            raise
                         break
     return updated
 
@@ -1685,6 +1828,7 @@ def record_ingest_completion(
     failed_artifacts: list[str] | tuple[str, ...] = (),
     delivery_failed: bool = False,
     created_count: int | None = None,
+    authorize_background_actor: bool = False,
 ) -> dict[str, Any]:
     """Unified completion handler for Laptop Chrome (`POST /api/ingest/complete`, `/internal/ingest/complete`, `/collector/ingest/complete`)."""
     clean_actor = (actor or "").strip().lower()
@@ -1864,14 +2008,23 @@ def record_ingest_completion(
     )
 
     updated_states: list[dict[str, Any]] = []
-    if coverage:
-        gated_coverage = gate_coverage_updates(
+    gated_coverage = (
+        gate_coverage_updates(
             coverage,
             status=clean_status,
             blocked_artifacts=blocked_artifacts,
             blocked_families=blocked_families,
             block_all=block_all_coverage,
         )
+        if coverage
+        else None
+    )
+
+    with store.atomic_write(
+        actor=clean_actor,
+        ledger_id=clean_ledger,
+        authorize_background_actor=authorize_background_actor,
+    ) as tx_conn:
         if gated_coverage:
             updated_states = apply_coverage_updates(
                 store,
@@ -1885,141 +2038,154 @@ def record_ingest_completion(
                 status=clean_status,
                 run_id=run_id,
                 default_account_ids=target_account_ids,
+                _conn=tx_conn,
             )
 
-    if isinstance(observed, dict) and observed:
-        store.record_observed_portal(
-            ledger_id=clean_ledger,
-            actor=clean_actor,
-            provider=clean_provider,
-            observed=observed,
-            run_id=run_id,
-            runner=clean_runner,
-        )
+        if isinstance(observed, dict) and observed:
+            store.record_observed_portal(
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                provider=clean_provider,
+                observed=observed,
+                run_id=run_id,
+                runner=clean_runner,
+                _conn=tx_conn,
+            )
 
-    # Determine scoped account & owner_scope fail-closed across all touched/target/coverage accounts.
-    coverage_account_ids: list[str] = []
-    for st in updated_states:
-        st_aid = str(st.get("account_id") or "").strip()
-        if st_aid and st_aid not in coverage_account_ids:
-            coverage_account_ids.append(st_aid)
-    if isinstance(coverage, dict):
-        raw_marks = coverage.get("marks") or coverage.get("coverage_marks")
-        if isinstance(raw_marks, list):
-            for raw_m in raw_marks:
-                if isinstance(raw_m, dict):
-                    m_aid = str(raw_m.get("account_id") or "").strip()
-                    if m_aid and m_aid not in coverage_account_ids:
-                        coverage_account_ids.append(m_aid)
-        raw_entries: list[Any] = []
-        if isinstance(coverage.get("artifacts"), dict):
-            raw_entries.extend(coverage["artifacts"].values())
-        elif isinstance(coverage.get("artifacts"), list):
-            raw_entries.extend(coverage["artifacts"])
+        # Determine scoped account & owner_scope fail-closed across all touched/target/coverage accounts.
+        coverage_account_ids: list[str] = []
+        for st in updated_states:
+            st_aid = str(st.get("account_id") or "").strip()
+            if st_aid and st_aid not in coverage_account_ids:
+                coverage_account_ids.append(st_aid)
+        if isinstance(coverage, dict):
+            raw_marks = coverage.get("marks") or coverage.get("coverage_marks")
+            if isinstance(raw_marks, list):
+                for raw_m in raw_marks:
+                    if isinstance(raw_m, dict):
+                        m_aid = str(raw_m.get("account_id") or "").strip()
+                        if m_aid and m_aid not in coverage_account_ids:
+                            coverage_account_ids.append(m_aid)
+            raw_entries: list[Any] = []
+            if isinstance(coverage.get("artifacts"), dict):
+                raw_entries.extend(coverage["artifacts"].values())
+            elif isinstance(coverage.get("artifacts"), list):
+                raw_entries.extend(coverage["artifacts"])
+            else:
+                raw_entries.extend(v for k, v in coverage.items() if k not in ("marks", "coverage_marks"))
+            for entry in raw_entries:
+                if isinstance(entry, dict):
+                    e_aid = str(entry.get("account_id") or "").strip()
+                    if e_aid and e_aid not in coverage_account_ids:
+                        coverage_account_ids.append(e_aid)
+                    if isinstance(entry.get("account_ids"), (list, tuple)):
+                        for ea in entry["account_ids"]:
+                            clean_ea = str(ea or "").strip()
+                            if clean_ea and clean_ea not in coverage_account_ids:
+                                coverage_account_ids.append(clean_ea)
+        elif isinstance(coverage, list):
+            for entry in coverage:
+                if isinstance(entry, dict):
+                    e_aid = str(entry.get("account_id") or "").strip()
+                    if e_aid and e_aid not in coverage_account_ids:
+                        coverage_account_ids.append(e_aid)
+                    if isinstance(entry.get("account_ids"), (list, tuple)):
+                        for ea in entry["account_ids"]:
+                            clean_ea = str(ea or "").strip()
+                            if clean_ea and clean_ea not in coverage_account_ids:
+                                coverage_account_ids.append(clean_ea)
+
+        all_candidate_accounts: list[str] = []
+        for aid in [*target_account_ids, *explicit_account_ids, *doc_account_ids, *run_candidate_accounts, *coverage_account_ids]:
+            if aid and aid not in all_candidate_accounts:
+                all_candidate_accounts.append(aid)
+
+        touched_scopes: list[str] = list(run_binding_scopes)
+        for aid in all_candidate_accounts:
+            if aid.lower().startswith("unmapped:"):
+                touched_scopes.append("private")
+                continue
+            meta = _lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)
+            touched_scopes.append(meta[0] if meta is not None else "private")
+        if any(s == "restricted" for s in touched_scopes):
+            event_scope = "restricted"
         else:
-            raw_entries.extend(v for k, v in coverage.items() if k not in ("marks", "coverage_marks"))
-        for entry in raw_entries:
-            if isinstance(entry, dict):
-                e_aid = str(entry.get("account_id") or "").strip()
-                if e_aid and e_aid not in coverage_account_ids:
-                    coverage_account_ids.append(e_aid)
-                if isinstance(entry.get("account_ids"), (list, tuple)):
-                    for ea in entry["account_ids"]:
-                        clean_ea = str(ea or "").strip()
-                        if clean_ea and clean_ea not in coverage_account_ids:
-                            coverage_account_ids.append(clean_ea)
-    elif isinstance(coverage, list):
-        for entry in coverage:
-            if isinstance(entry, dict):
-                e_aid = str(entry.get("account_id") or "").strip()
-                if e_aid and e_aid not in coverage_account_ids:
-                    coverage_account_ids.append(e_aid)
-                if isinstance(entry.get("account_ids"), (list, tuple)):
-                    for ea in entry["account_ids"]:
-                        clean_ea = str(ea or "").strip()
-                        if clean_ea and clean_ea not in coverage_account_ids:
-                            coverage_account_ids.append(clean_ea)
+            event_scope = "ledger" if (touched_scopes and all(s == "ledger" for s in touched_scopes)) else "private"
 
-    all_candidate_accounts: list[str] = []
-    for aid in [*target_account_ids, *explicit_account_ids, *doc_account_ids, *run_candidate_accounts, *coverage_account_ids]:
-        if aid and aid not in all_candidate_accounts:
-            all_candidate_accounts.append(aid)
+        req_clean = (account_id or "").strip()
+        if req_clean and req_clean in target_account_ids and (len(all_candidate_accounts) <= 1 or event_scope == "ledger"):
+            event_account = req_clean
+        elif len(target_account_ids) == 1 and len(all_candidate_accounts) <= 1:
+            event_account = target_account_ids[0]
+        else:
+            event_account = quarantine_account_id(clean_provider, clean_actor, ledger_id=clean_ledger)
 
-    touched_scopes: list[str] = list(run_binding_scopes)
-    for aid in all_candidate_accounts:
-        if aid.lower().startswith("unmapped:"):
-            touched_scopes.append("private")
-            continue
-        meta = _lookup_account_meta(store, catalog, aid, ledger_id=clean_ledger)
-        touched_scopes.append(meta[0] if meta is not None else "private")
-    if any(s == "restricted" for s in touched_scopes):
-        event_scope = "restricted"
-    else:
-        event_scope = "ledger" if (touched_scopes and all(s == "ledger" for s in touched_scopes)) else "private"
+        if (
+            clean_status in ("ok", "empty")
+            and not block_all_coverage
+            and not has_triage_failure
+            and not blocked_artifacts
+            and target_account_ids
+        ):
+            store.touch_accounts_last_synced(
+                target_account_ids,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                _conn=tx_conn,
+            )
+        elif clean_status in ("ok", "partial") and not block_all_coverage and validated_doc_accounts:
+            store.touch_accounts_last_synced(
+                validated_doc_accounts,
+                ledger_id=clean_ledger,
+                actor=clean_actor,
+                _conn=tx_conn,
+            )
 
-    req_clean = (account_id or "").strip()
-    if req_clean and req_clean in target_account_ids and (len(all_candidate_accounts) <= 1 or event_scope == "ledger"):
-        event_account = req_clean
-    elif len(target_account_ids) == 1 and len(all_candidate_accounts) <= 1:
-        event_account = target_account_ids[0]
-    else:
-        event_account = f"unmapped:{clean_provider}:{clean_actor}"
+        period_label = ""
+        if requested_from and requested_to:
+            period_label = f"{requested_from}_to_{requested_to}"
+        elif requested_to:
+            period_label = requested_to
 
-    if (
-        clean_status in ("ok", "empty")
-        and not block_all_coverage
-        and not has_triage_failure
-        and not blocked_artifacts
-        and target_account_ids
-    ):
-        store.touch_accounts_last_synced(target_account_ids, ledger_id=clean_ledger, actor=clean_actor)
-    elif clean_status in ("ok", "partial") and not block_all_coverage and validated_doc_accounts:
-        store.touch_accounts_last_synced(validated_doc_accounts, ledger_id=clean_ledger, actor=clean_actor)
+        details: dict[str, Any] = {
+            "run_id": run_id,
+            "requested_from": requested_from,
+            "requested_to": requested_to,
+            "artifacts": clean_artifacts,
+        }
+        if target_account_ids:
+            details["accounts"] = list(target_account_ids)
+        if clean_runner:
+            details["runner"] = clean_runner
+        if clean_window_id:
+            details["window_id"] = clean_window_id
+        if clean_errors:
+            details["errors"] = clean_errors
+        if clean_skipped:
+            details["skipped"] = clean_skipped
+        if coverage:
+            details["coverage"] = sanitize_diagnostics(
+                coverage if isinstance(coverage, dict) else {"entries": coverage}
+            )
+        if clean_timings:
+            details["timings_s"] = clean_timings
+        if stored_diagnostics:
+            details["diagnostics"] = stored_diagnostics
 
-    period_label = ""
-    if requested_from and requested_to:
-        period_label = f"{requested_from}_to_{requested_to}"
-    elif requested_to:
-        period_label = requested_to
-
-    details: dict[str, Any] = {
-        "run_id": run_id,
-        "requested_from": requested_from,
-        "requested_to": requested_to,
-        "artifacts": clean_artifacts,
-    }
-    if target_account_ids:
-        details["accounts"] = list(target_account_ids)
-    if clean_runner:
-        details["runner"] = clean_runner
-    if clean_window_id:
-        details["window_id"] = clean_window_id
-    if clean_errors:
-        details["errors"] = clean_errors
-    if clean_skipped:
-        details["skipped"] = clean_skipped
-    if coverage:
-        details["coverage"] = sanitize_diagnostics(
-            coverage if isinstance(coverage, dict) else {"entries": coverage}
+        event_rec = store.record_capture_event(
+            account_id=event_account,
+            provider=clean_provider,
+            channel=channel,
+            actor=clean_actor,
+            owner_scope=event_scope,
+            ledger_id=clean_ledger,
+            status=clean_status,
+            reason=sanitize_error_text("; ".join(clean_errors[:5]), max_len=500),
+            period_label=period_label,
+            document_count=max(0, int(ingested_count or 0)),
+            details=details,
+            _conn=tx_conn,
         )
-    if clean_timings:
-        details["timings_s"] = clean_timings
-    if stored_diagnostics:
-        details["diagnostics"] = stored_diagnostics
-
-    event_rec = store.record_capture_event(
-        account_id=event_account,
-        provider=clean_provider,
-        channel=channel,
-        actor=clean_actor,
-        owner_scope=event_scope,
-        ledger_id=clean_ledger,
-        status=clean_status,
-        reason=sanitize_error_text("; ".join(clean_errors[:5]), max_len=500),
-        period_label=period_label,
-        document_count=max(0, int(ingested_count or 0)),
-        details=details,
-    )
 
     return {
         "ok": True,

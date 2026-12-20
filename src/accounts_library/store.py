@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import tempfile
 import threading
@@ -49,11 +50,14 @@ from accounts_library.extractors import (
 )
 from accounts_library.models import (
     ACCOUNT_OWNER_SCOPES,
+    ACL_REQUIRED_GROUP_SENTINEL,
     CONSUMER_READABLE_SCOPES,
     DEFAULT_LEDGER_ID,
+    LEDGER_ROLE_RANK,
     VALID_ACCOUNT_STATUSES,
     VALID_ACCOUNTING_ROLES,
     VALID_COVERAGE_MARK_STATES,
+    VALID_LEDGER_ROLES,
     VALID_OWNER_SCOPES,
     AccountRecord,
     CaptureEventRecord,
@@ -65,6 +69,7 @@ from accounts_library.models import (
     SectionRecord,
     scope_is_subset,
     validate_account_class,
+    validate_channel,
 )
 from accounts_library.periods import parse_iso_date
 from accounts_library.pins import (
@@ -95,6 +100,14 @@ from accounts_library.requirements import (
     zero_balance_currency,
 )
 from accounts_library.search import build_fts_query, extract_normalized_numbers
+from accounts_library.secrets import (
+    SecretDecryptionError,
+    SecretsKeyMissingError,
+    decrypt_secret,
+    encrypt_secret,
+    mask_secret_hint,
+    secrets_key_configured,
+)
 from accounts_library.subaccounts import (
     MAX_LABEL_LEN,
     MAX_REF_VALUE_LEN,
@@ -139,6 +152,145 @@ class TrashRestoreConflictError(ValueError):
         self.document_id = document_id
 
 
+class LedgerNotEmptyError(ValueError):
+    """Raised when attempting to delete a workspace/ledger that still contains accounts or documents."""
+
+
+class AccountNotEmptyError(ValueError):
+    """Raised when attempting to delete an account that still has documents, trash, pins, or active Synci routes."""
+
+
+class AccountExistsError(ValueError):
+    """Raised when an insert-only account creation hits an existing account_id."""
+
+    def __init__(self, account_id: str, *, existing: dict[str, Any]) -> None:
+        super().__init__(f"Account {account_id!r} already exists.")
+        self.account_id = account_id
+        self.existing = dict(existing)
+
+
+class SynciTokenRevokedError(ValueError):
+    """Raised when attempting to use a Synci connection whose token was revoked."""
+
+
+class SynciRouteObsoleteError(RuntimeError):
+    """Raised when a Synci route was disabled, removed, or retargeted during an in-flight sync."""
+
+
+_LAST_SEEN_THROTTLE_SECONDS = 300.0
+
+_SAFE_SHARED_SYNC_ERROR_HEADS = (
+    re.compile(r"^Source sync failed(?:\s+\([A-Za-z0-9_]+\))?\.?$"),
+    re.compile(r"^Synci authentication failed \(HTTP_40[13]\) — rotate or reconnect your Synci API token\.?$"),
+    re.compile(r"^Synci API token request failed\.?$"),
+    re.compile(r"^Synci capture failed for \d+ connection\(s\)\.?$"),
+)
+
+_SAFE_SHARED_SYNC_ERROR_TAILS = (
+    re.compile(
+        r"^\d+ linked Synci banks?(?: \(\d+ captures?\))? (?:is|are) not mapped yet\. "
+        r"(?:No Synci bank routes are mapped yet\. Open Synci Open Banking → Map Banks to map your banks\.|"
+        r"Open Synci Open Banking → Map Banks to map or ignore new bank streams\.)$"
+    ),
+    re.compile(
+        r"^\d+ captures? in \d+ stream folders? have no route and were not ingested\. "
+        r"(?:No Synci routes are configured \(AL_SYNCI_ROUTES_PATH or the source's `routes` in sources\.yaml\); no capture can be ingested\.|"
+        r"Add a route for each \(set `active: false` to ignore a stream on purpose\) in AL_SYNCI_ROUTES_PATH or the source's `routes`\.)$"
+    ),
+    re.compile(
+        r"^\d+ Synci streams? (?:has|have) no route and (?:was|were) not ingested\. "
+        r"(?:No Synci routes are configured \(AL_SYNCI_ROUTES_PATH or the source's `routes` in sources\.yaml\); no capture can be ingested\.|"
+        r"Add a route for each \(set `active: false` to ignore a stream on purpose\) in AL_SYNCI_ROUTES_PATH or the source's `routes`\.)$"
+    ),
+)
+
+_SAFE_SHARED_SYNC_ERROR_EXACT = (
+    *_SAFE_SHARED_SYNC_ERROR_HEADS,
+    *_SAFE_SHARED_SYNC_ERROR_TAILS,
+    re.compile(r"^No Synci bank routes are mapped yet\. Open Synci Open Banking → Map Banks to map your banks\.?$"),
+    re.compile(r"^No Synci routes are configured \(AL_SYNCI_ROUTES_PATH or the source's `routes` in sources\.yaml\); no capture can be ingested\.?$"),
+    re.compile(r"^Synci connection is inactive or revoked\.?$"),
+    re.compile(
+        r"^Token revoked when its contributor left the workspace — "
+        r"open Edit / Rotate and enter a new Synci API token to resume\.?$"
+    ),
+    re.compile(
+        r"^Stored Synci token cannot be decrypted with the active encryption key — "
+        r"open Edit / Rotate and re-enter your Synci API token\.?$"
+    ),
+    re.compile(
+        r"^Synci connection is paused, revoked, or cannot be decrypted with the active encryption key\.?$"
+    ),
+    re.compile(
+        r"^One or more linked Synci banks are not mapped yet\. "
+        r"Open Synci Open Banking → Map Banks to map or ignore new bank streams\.?$"
+    ),
+    re.compile(r"^One or more Synci streams have no route and were not ingested\.?$"),
+)
+
+_SYNCED_PREFIX_RE = re.compile(r"^(Synced \d+ new, \d+ unchanged, \d+ skipped)\.\s*(.+)$", re.DOTALL)
+_SYNCED_COMPLETE_RE = re.compile(r"^Synced \d+ new, \d+ unchanged, \d+ skipped\.?$")
+
+
+def _sanitize_shared_event_reason(raw: str) -> str:
+    """Allowlist only the exact numeric Synced summary or sanitized sync error text."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    m_sync = _SYNCED_PREFIX_RE.match(text)
+    if m_sync:
+        return f"{m_sync.group(1)}. {_sanitize_shared_sync_error(m_sync.group(2))}"
+    if _SYNCED_COMPLETE_RE.fullmatch(text):
+        return text
+    return _sanitize_shared_sync_error(text)
+
+
+def _sanitize_shared_sync_error(err: str) -> str:
+    """Allowlist safe generic sync errors so legacy raw exceptions/slugs cannot leak on read."""
+    text = str(err or "").strip()
+    if not text:
+        return ""
+    if any(p.match(text) for p in _SAFE_SHARED_SYNC_ERROR_EXACT):
+        return text
+    if ". " in text:
+        head, tail = text.split(". ", 1)
+        if any(p.match(head + ".") for p in _SAFE_SHARED_SYNC_ERROR_HEADS) and any(
+            p.match(tail) for p in _SAFE_SHARED_SYNC_ERROR_TAILS
+        ):
+            return text
+    if "HTTP_401" in text:
+        return "Synci authentication failed (HTTP_401) — rotate or reconnect your Synci API token."
+    if "HTTP_403" in text:
+        return "Synci authentication failed (HTTP_403) — rotate or reconnect your Synci API token."
+    if "Map Banks" in text or "not mapped yet" in text:
+        return (
+            "One or more linked Synci banks are not mapped yet. "
+            "Open Synci Open Banking → Map Banks to map or ignore new bank streams."
+        )
+    if "AL_SYNCI_ROUTES_PATH" in text or "no route" in text.lower():
+        return "One or more Synci streams have no route and were not ingested."
+    return "Source sync failed."
+
+
+def _iso_age_seconds(prev_iso: str, now_iso: str) -> float:
+    """Return elapsed seconds between two ISO-8601 UTC timestamps, or +inf if invalid/future."""
+    if not prev_iso or not now_iso:
+        return math.inf
+    try:
+        prev_dt = datetime.fromisoformat(prev_iso.replace("Z", "+00:00"))
+        now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+        if prev_dt.tzinfo is None:
+            prev_dt = prev_dt.replace(tzinfo=UTC)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=UTC)
+        delta = (now_dt - prev_dt).total_seconds()
+        if delta < -5.0:
+            return math.inf
+        return max(0.0, delta)
+    except ValueError:
+        return math.inf
+
+
 log = logging.getLogger(__name__)
 
 TRASH_RETENTION_DAYS = 30
@@ -174,6 +326,77 @@ def _row_reading_json(row: sqlite3.Row) -> str:
     except (IndexError, KeyError):
         return ""
 
+
+_FETCH_OPTION_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+
+
+def sanitize_fetch_options(raw: Any) -> dict[str, str]:
+    """Validate and normalize per-account fetch options (string key -> non-empty string value)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("fetch_options must be a JSON object.")
+    if len(raw) > 20:
+        raise ValueError("fetch_options may have at most 20 keys.")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            raise ValueError("fetch_options keys must be strings.")
+        ck = k.strip()
+        if not _FETCH_OPTION_KEY_RE.fullmatch(ck):
+            raise ValueError(f"Invalid fetch_options key: {k!r}")
+        if v is None:
+            continue
+        if isinstance(v, (dict, list)):
+            raise ValueError(f"fetch_options[{ck!r}] must be a scalar value.")
+        cv = str(v).strip()
+        if not cv:
+            continue
+        if len(cv) > 256:
+            raise ValueError(f"fetch_options[{ck!r}] exceeds 256 characters.")
+        out[ck] = cv
+    return out
+
+
+def extract_fetch_options(raw_profile: Any) -> dict[str, str]:
+    """Extract normalized `fetch_options` dict from `fetch_profile_json` or parsed dict."""
+    parsed: Any = raw_profile
+    if isinstance(raw_profile, str):
+        try:
+            parsed = json.loads(raw_profile or "{}")
+        except ValueError:
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    raw_opts = parsed.get("options")
+    if not isinstance(raw_opts, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_opts.items():
+        if not isinstance(k, str) or not _FETCH_OPTION_KEY_RE.fullmatch(k.strip()):
+            continue
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        cv = str(v).strip()
+        if cv:
+            out[k.strip()] = cv[:256]
+    return out
+
+
+def merge_fetch_profile_options(existing_json: str, options: dict[str, str]) -> str:
+    """Return updated `fetch_profile_json` storing `options` without clobbering other profile keys."""
+    try:
+        profile = json.loads(existing_json or "{}")
+    except ValueError:
+        profile = {}
+    if not isinstance(profile, dict):
+        profile = {}
+    if options:
+        profile["options"] = dict(sorted(options.items()))
+    else:
+        profile.pop("options", None)
+    return json.dumps(profile, sort_keys=True)
+
 #: Capture-event detail keys holding per-account check results; event listings never return them.
 _ACCOUNT_CHECK_KEYS = ("account_checks", "other_accounts")
 DEFAULT_CONSUMER = ""
@@ -199,6 +422,24 @@ DEFAULT_OIDC_REQUIRED_GROUP = "accounts-library"
 def default_oidc_required_group() -> str:
     raw = os.environ.get("AL_OIDC_REQUIRED_GROUP")
     return DEFAULT_OIDC_REQUIRED_GROUP if raw is None else raw.strip()
+
+
+def default_financial_ledger_group() -> str:
+    """Return the bootstrap required_group for the default `financial` ledger.
+
+    When multi-user personal workspace auto-provisioning is enabled (via
+    ``AL_AUTO_PROVISION_PERSONAL_LEDGER=1``) and no non-blank
+    ``AL_DEFAULT_LEDGER_GROUP`` is configured, fail closed to ACL-only
+    (``__al_acl__``) so newly admitted members are isolated into auto-provisioned
+    personal workspaces instead of becoming implicit owners of ``financial``.
+    """
+    explicit = (os.environ.get("AL_DEFAULT_LEDGER_GROUP") or "").strip()
+    if explicit:
+        return explicit
+    auto_enabled = os.environ.get("AL_AUTO_PROVISION_PERSONAL_LEDGER", "").strip().lower() in ("1", "true", "yes")
+    if auto_enabled:
+        return ACL_REQUIRED_GROUP_SENTINEL
+    return default_oidc_required_group()
 
 
 _EXPORT_TS_TOKEN_RE = re.compile(
@@ -307,6 +548,316 @@ def _prov_nonempty_str(prov: Mapping[str, Any] | None, key: str) -> str:
         if isinstance(mraw, str) and mraw.strip():
             return mraw.strip()
     return ""
+
+
+_PROV_BOOL_KEYS: frozenset[str] = frozenset({"period_locked", "family_locked", "content_addressed"})
+_PROV_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_PROV_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_PROV_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_PROV_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_PROV_CURRENCY_RE = re.compile(r"^[A-Za-z]{3,6}$")
+_PROV_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PROV_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
+_PROV_PERIOD_DAY_RANGE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})(?:_to_|-to-|\.\.|\s+to\s+)(\d{4}-\d{2}-\d{2})$",
+    re.IGNORECASE,
+)
+_PROV_PERIOD_MONTH_RANGE_RE = re.compile(
+    r"^(\d{4}-\d{2})(?:_to_|-to-|\.\.|\s+to\s+)(\d{4}-\d{2})$",
+    re.IGNORECASE,
+)
+_PROV_PERIOD_SINGLE_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?|-[Qq]([1-4]))?$")
+_PROV_PERIOD_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+
+
+def _normalize_period_scalar(raw: str) -> str | None:
+    """Validate and normalize a complete supported period representation.
+
+    Supports YYYY, YYYY-MM, YYYY-MM-DD, YYYYMMDD, YYYY-Q[1-4], and same-granularity
+    ranges (YYYY-MM-DD or YYYY-MM) joined by ``_to_``, ``-to-``, ``..``, or
+    whitespace-padded ``to``; normalizes ranges to canonical ``<start>_to_<end>``
+    and quarters to uppercase ``YYYY-Q[1-4]``.
+    """
+    s = raw.strip()
+    if not s or any(ord(ch) < 32 for ch in s):
+        return None
+
+    def _valid_ymd_tok(tok: str) -> str | None:
+        parts = tok.split("-")
+        try:
+            y, mo, d = int(parts[0]), int(parts[1]), int(parts[2])
+            if not (1990 <= y <= 2099):
+                return None
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+
+    def _valid_ym_tok(tok: str) -> str | None:
+        parts = tok.split("-")
+        try:
+            y, mo = int(parts[0]), int(parts[1])
+            if not (1990 <= y <= 2099 and 1 <= mo <= 12):
+                return None
+            return f"{y:04d}-{mo:02d}"
+        except ValueError:
+            return None
+
+    drm = _PROV_PERIOD_DAY_RANGE_RE.match(s)
+    if drm:
+        left = _valid_ymd_tok(drm.group(1))
+        right = _valid_ymd_tok(drm.group(2))
+        if left is None or right is None or left > right:
+            return None
+        return f"{left}_to_{right}"
+
+    mrm = _PROV_PERIOD_MONTH_RANGE_RE.match(s)
+    if mrm:
+        left = _valid_ym_tok(mrm.group(1))
+        right = _valid_ym_tok(mrm.group(2))
+        if left is None or right is None or left > right:
+            return None
+        return f"{left}_to_{right}"
+
+    cm = _PROV_PERIOD_COMPACT_RE.match(s)
+    if cm:
+        try:
+            y, mo, d = int(cm.group(1)), int(cm.group(2)), int(cm.group(3))
+            if not (1990 <= y <= 2099):
+                return None
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+
+    sm = _PROV_PERIOD_SINGLE_RE.match(s)
+    if sm:
+        y = int(sm.group(1))
+        if not (1990 <= y <= 2099):
+            return None
+        if sm.group(4):
+            return f"{y:04d}-Q{sm.group(4)}"
+        if sm.group(2):
+            mo = int(sm.group(2))
+            if not (1 <= mo <= 12):
+                return None
+            if sm.group(3):
+                try:
+                    return date(y, mo, int(sm.group(3))).isoformat()
+                except ValueError:
+                    return None
+            return f"{y:04d}-{mo:02d}"
+        return f"{y:04d}"
+
+    return None
+_PROV_DOC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PROV_SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+_PROV_SCOPES: frozenset[str] = frozenset({"account", "subaccount", "ledger", "private"})
+_PROV_TARGET_KINDS: frozenset[str] = frozenset({"web", "android", "desktop", "mobile", "api"})
+
+_WIDENING_SAFE_PROVENANCE_KEYS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "runner",
+        "target_kind",
+        "provider",
+        "channel",
+        "artifact_id",
+        "artifact",
+        "doc_type",
+        "kind",
+        "category",
+        "period_locked",
+        "family_locked",
+        "content_addressed",
+        "flex_window",
+        "scope",
+        "placement_scope",
+        "extraction_backend",
+        "extraction_fallback",
+        "statement_issue_date",
+        "decode_stamped_catalog_id",
+    }
+)
+_WIDENING_SAFE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "provider",
+        "channel",
+        "artifact_id",
+        "artifact",
+        "doc_type",
+        "kind",
+        "category",
+        "currency",
+        "scope",
+        "placement_scope",
+    }
+)
+_PARENT_PROVENANCE_KEYS: frozenset[str] = frozenset(
+    {"parent_document_id", "parent_sha256", "zip_member_path"}
+)
+_SAFE_QUARANTINE_REASONS: frozenset[str] = frozenset(
+    {"unmatched", "ambiguous", "restricted", "no_matching_rule", "unmapped"}
+)
+
+
+def validate_provenance_scalar(
+    key: str,
+    value: Any,
+    *,
+    is_private_triage: bool = False,
+) -> tuple[bool, Any]:
+    """Validate type and permitted value for a single allowlisted provenance field.
+
+    Rejects nested objects/arrays and unexpected types so private metadata cannot ride
+    inside permitted provenance keys.
+    """
+    if isinstance(value, (dict, list, tuple, set)):
+        return False, None
+    if key in _PROV_BOOL_KEYS:
+        return (True, value) if isinstance(value, bool) else (False, None)
+    if not isinstance(value, str):
+        return False, None
+    s = value.strip()
+    if not s or any(ord(ch) < 32 for ch in s):
+        return False, None
+    if key in ("tool", "runner", "provider", "flex_window", "extraction_backend", "extraction_fallback"):
+        return (True, s) if _PROV_SLUG_RE.match(s.lower()) else (False, None)
+    if key == "target_kind":
+        low = s.lower()
+        return (True, low) if low in _PROV_TARGET_KINDS else (False, None)
+    if key == "channel":
+        return (True, s) if _PROV_CHANNEL_RE.match(s.lower()) else (False, None)
+    if key in ("artifact_id", "artifact", "decode_stamped_catalog_id"):
+        return (True, s) if _PROV_ARTIFACT_RE.match(s) else (False, None)
+    if key in ("doc_type", "kind", "category"):
+        return (True, s) if _PROV_KIND_RE.match(s) else (False, None)
+    if key == "currency":
+        return (True, s.upper()) if _PROV_CURRENCY_RE.match(s) else (False, None)
+    if key in ("scope", "placement_scope"):
+        low = s.lower()
+        return (True, low) if low in _PROV_SCOPES else (False, None)
+    if key == "statement_issue_date":
+        return (True, s) if _PROV_ISO_DATE_RE.match(s) else (False, None)
+    if key == "period":
+        norm_p = _normalize_period_scalar(s)
+        return (True, norm_p) if norm_p is not None else (False, None)
+    if key == "quarantine_reason":
+        low = s.lower()
+        return (True, low) if low in _SAFE_QUARANTINE_REASONS else (False, None)
+    if key == "parent_document_id":
+        return (True, s) if _PROV_DOC_ID_RE.match(s) else (False, None)
+    if key == "parent_sha256":
+        return (True, s.lower()) if _PROV_SHA256_RE.match(s) else (False, None)
+    if key == "zip_member_path":
+        return (True, s) if len(s) <= 512 else (False, None)
+    if key in ("rel", "owner"):
+        return (True, s) if (is_private_triage and len(s) <= 256) else (False, None)
+    return False, None
+
+
+def sanitize_period_repair_history(raw_prh: Any) -> list[dict[str, Any]]:
+    """Sanitize period_repair_history to strictly validated ISO dates/periods and timestamps."""
+    if not isinstance(raw_prh, list):
+        return []
+
+    def _valid_date_or_none(v: Any) -> tuple[bool, Any]:
+        if v is None:
+            return True, None
+        if isinstance(v, str) and _PROV_ISO_DATE_RE.match(v.strip()):
+            return True, v.strip()
+        return False, None
+
+    def _valid_period_or_empty(v: Any) -> tuple[bool, Any]:
+        if v is None:
+            return True, None
+        if isinstance(v, str):
+            s = v.strip()
+            if s == "":
+                return True, ""
+            norm_p = _normalize_period_scalar(s)
+            if norm_p is not None:
+                return True, norm_p
+        return False, None
+
+    safe_prh: list[dict[str, Any]] = []
+    for entry in raw_prh:
+        if not isinstance(entry, dict):
+            continue
+        clean_entry: dict[str, Any] = {}
+        raw_at = entry.get("at")
+        if isinstance(raw_at, str) and _PROV_ISO_TS_RE.match(raw_at.strip()):
+            clean_entry["at"] = raw_at.strip()
+        for dk in ("old_start", "old_end", "new_start", "new_end"):
+            if dk in entry:
+                ok, val = _valid_date_or_none(entry[dk])
+                if ok:
+                    clean_entry[dk] = val
+        for lk in ("old_label", "new_label"):
+            if lk in entry:
+                ok, val = _valid_period_or_empty(entry[lk])
+                if ok:
+                    clean_entry[lk] = val
+        raw_changes = entry.get("changes")
+        if isinstance(raw_changes, dict):
+            safe_changes: dict[str, Any] = {}
+            for ck in ("period_start", "period_end", "period_label"):
+                if ck not in raw_changes:
+                    continue
+                validator = _valid_period_or_empty if ck == "period_label" else _valid_date_or_none
+                cv = raw_changes[ck]
+                if isinstance(cv, dict):
+                    pair: dict[str, Any] = {}
+                    for side in ("old", "new"):
+                        if side in cv:
+                            ok, val = validator(cv[side])
+                            if ok:
+                                pair[side] = val
+                    if pair:
+                        safe_changes[ck] = pair
+                else:
+                    ok, val = validator(cv)
+                    if ok:
+                        safe_changes[ck] = val
+            if safe_changes:
+                clean_entry["changes"] = safe_changes
+        if any(k != "at" for k in clean_entry):
+            safe_prh.append(clean_entry)
+    return safe_prh
+
+
+def _filter_provenance_for_widening(
+    prov: dict[str, Any],
+    *,
+    keep_parent: bool = False,
+    keep_quarantine_reason: bool = False,
+) -> dict[str, Any]:
+    """Allowlist and type-validate structural provenance retained across visibility/workspace changes."""
+    allowed = set(_WIDENING_SAFE_PROVENANCE_KEYS)
+    if keep_parent:
+        allowed.update(_PARENT_PROVENANCE_KEYS)
+    if keep_quarantine_reason:
+        allowed.add("quarantine_reason")
+    cleaned: dict[str, Any] = {}
+    for k, v in prov.items():
+        if k not in allowed:
+            continue
+        ok, clean_v = validate_provenance_scalar(k, v)
+        if ok:
+            cleaned[k] = clean_v
+    raw_meta = prov.get("meta")
+    if isinstance(raw_meta, dict):
+        meta_allowed = set(_WIDENING_SAFE_META_KEYS)
+        if keep_parent:
+            meta_allowed.update(_PARENT_PROVENANCE_KEYS)
+        cleaned_meta: dict[str, Any] = {}
+        for mk, mv in raw_meta.items():
+            if mk not in meta_allowed:
+                continue
+            ok, clean_mv = validate_provenance_scalar(mk, mv)
+            if ok:
+                cleaned_meta[mk] = clean_mv
+        if cleaned_meta:
+            cleaned["meta"] = cleaned_meta
+    return cleaned
 
 
 def _merge_provenance(existing_raw: str | None, incoming: dict[str, Any] | None) -> str:
@@ -560,6 +1111,55 @@ CREATE TABLE IF NOT EXISTS section_translations (
 CREATE INDEX IF NOT EXISTS idx_section_translations_status ON section_translations(status);
 -- English full-text index; rowid = sections.id. Rows are visible only through a 'translated' row.
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_english USING fts5(body, tokenize='porter unicode61');
+-- Multi-user ledger membership, one-time share invites, and per-ledger encrypted Synci feeds.
+CREATE TABLE IF NOT EXISTS ledger_members (
+    ledger_id TEXT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
+    granted_by TEXT NOT NULL DEFAULT '',
+    granted_at TEXT NOT NULL,
+    PRIMARY KEY (ledger_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_members_person ON ledger_members(person_id);
+CREATE TABLE IF NOT EXISTS ledger_invites (
+    token_hash TEXT PRIMARY KEY,
+    ledger_id TEXT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    redeemed_by TEXT NOT NULL DEFAULT '',
+    redeemed_at TEXT NOT NULL DEFAULT '',
+    revoked_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_invites_ledger ON ledger_invites(ledger_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS ledger_synci_connections (
+    connection_id TEXT PRIMARY KEY,
+    ledger_id TEXT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL DEFAULT 'Synci',
+    token_enc BLOB NOT NULL,
+    token_hint TEXT NOT NULL DEFAULT '',
+    min_interval_hours REAL NOT NULL DEFAULT 12.0,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'disabled')),
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_synci_connections_ledger ON ledger_synci_connections(ledger_id);
+CREATE TABLE IF NOT EXISTS ledger_synci_routes (
+    connection_id TEXT NOT NULL REFERENCES ledger_synci_connections(connection_id) ON DELETE CASCADE,
+    ledger_id TEXT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+    stream_key TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    owner_scope TEXT NOT NULL DEFAULT 'ledger' CHECK(owner_scope IN ('ledger', 'private')),
+    active INTEGER NOT NULL DEFAULT 1,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (connection_id, stream_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_synci_routes_ledger ON ledger_synci_routes(ledger_id);
 """
 
 _SCHEMA_SQL = """
@@ -1225,6 +1825,7 @@ class LibraryStore:
         self.db_path = self.data_dir / "library.db"
         self.cas = ContentAddressedStore(self.data_dir / "cas")
         self._catalog_export_lock = threading.Lock()
+        self._local = threading.local()
         self.external_extractor_configured = (
             bool(external_extractor_configured)
             if external_extractor_configured is not None
@@ -1245,11 +1846,19 @@ class LibraryStore:
 
     @contextmanager
     def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._local, "snapshot_conn", None)
+        if active is not None:
+            yield active
+            return
         with closing(self._connect()) as conn:
             yield conn
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._local, "snapshot_conn", None)
+        if active is not None:
+            yield active
+            return
         with closing(self._connect(autocommit=True)) as conn:
             conn.execute("BEGIN DEFERRED")
             try:
@@ -1257,6 +1866,63 @@ class LibraryStore:
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Share a single deferred SQLite read snapshot across nested store reads on this thread."""
+        active = getattr(self._local, "snapshot_conn", None)
+        if active is not None:
+            yield active
+            return
+        with self._read_snapshot() as conn:
+            self._local.snapshot_conn = conn
+            try:
+                yield conn
+            finally:
+                self._local.snapshot_conn = None
+
+    def _assert_ledger_access_conn(
+        self,
+        conn: sqlite3.Connection,
+        ledger_id: str,
+        person: str,
+        viewer_groups: Iterable[str] | None = None,
+        *,
+        require_ledger_groups: bool = False,
+        min_role: str = "viewer",
+    ) -> dict[str, Any]:
+        lrow = self._get_ledger_row(conn, ledger_id)
+        group_set = {g.strip() for g in viewer_groups if g and g.strip()} if viewer_groups is not None else None
+        return self._evaluate_ledger_access_conn(
+            conn,
+            lrow,
+            person,
+            group_set,
+            require_groups=require_ledger_groups,
+            min_role=min_role,
+        )
+
+    def assert_ledger_access_in_snapshot(
+        self,
+        person: str,
+        ledger_id: str,
+        viewer_groups: Iterable[str] | None = None,
+        *,
+        require_groups: bool = False,
+        min_role: str = "viewer",
+    ) -> dict[str, Any]:
+        """Validate ledger access inside the active (or new) read snapshot."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        with self.read_snapshot() as conn:
+            return self._assert_ledger_access_conn(
+                conn,
+                lid,
+                who,
+                viewer_groups,
+                require_ledger_groups=require_groups,
+                min_role=min_role,
+            )
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -1269,6 +1935,39 @@ class LibraryStore:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+
+    @contextmanager
+    def _tx_or_conn(self, conn: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+            return
+        with self._tx() as tx_conn:
+            yield tx_conn
+
+    @contextmanager
+    def atomic_write(
+        self,
+        *,
+        actor: str | None = None,
+        ledger_id: str | None = None,
+        authorize_background_actor: bool = False,
+        min_role: str = "editor",
+    ) -> Iterator[sqlite3.Connection]:
+        """Run multiple store writes in a single BEGIN IMMEDIATE transaction with one authorization check."""
+        with self._tx() as conn:
+            if authorize_background_actor and actor is not None and ledger_id is not None:
+                clean_actor, is_system = _normalize_ingest_actor(actor)
+                if not is_system:
+                    try:
+                        self._authorize_background_commit_conn(
+                            conn,
+                            clean_actor,
+                            ledger_id.strip().lower(),
+                            min_role=min_role,
+                        )
+                    except (PermissionError, KeyError, ValueError) as exc:
+                        raise PermissionError(f"forbidden_ledger: {exc}") from exc
+            yield conn
 
     def _init_db(self) -> None:
         with closing(self._connect(autocommit=True)) as conn:
@@ -1329,6 +2028,7 @@ class LibraryStore:
             conn.executescript(_ADDITIVE_SCHEMA_SQL)
             self._ensure_subaccount_coverage_columns(conn)
             self._ensure_document_reading_column(conn)
+            self._ensure_multiuser_columns(conn)
             self._seed_subaccounts_from_legs_once(conn)
             self._scrub_event_account_counts(conn)
             self._backfill_capture_event_accounts(conn)
@@ -1344,7 +2044,7 @@ class LibraryStore:
                     DEFAULT_LEDGER_ID,
                     "Financial",
                     json.dumps(["ledger", "private", "restricted"]),
-                    default_oidc_required_group(),
+                    default_financial_ledger_group(),
                     json.dumps(default_consumers()),
                     now,
                 ),
@@ -1381,25 +2081,333 @@ class LibraryStore:
             f"OR ({alias}.owner_scope = 'private' AND CASE WHEN {alias}.owner_person != '' THEN {alias}.owner_person ELSE {alias}.created_by END = ?))"
         )
 
-    def upsert_user(self, person_id: str, *, sub: str = "", display_name: str = "") -> None:
+    def upsert_user(
+        self,
+        person_id: str,
+        *,
+        sub: str = "",
+        issuer: str = "",
+        display_name: str = "",
+    ) -> None:
         who = _normalize_person(person_id)
         now = utc_now_iso()
+        clean_sub = (sub or "").strip()
+        clean_issuer = (issuer or "").strip()
+        clean_name = (display_name or "").strip()
         with self._tx() as conn:
             conn.execute(
                 """
-                INSERT INTO users (person_id, sub, display_name, last_seen_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                VALUES (?, ?, ?, ?, 'active', '', ?)
                 ON CONFLICT(person_id) DO UPDATE SET
-                    sub = CASE WHEN excluded.sub != '' THEN excluded.sub ELSE users.sub END,
+                    sub = CASE WHEN excluded.sub != '' AND users.sub = '' THEN excluded.sub ELSE users.sub END,
+                    issuer = CASE WHEN excluded.issuer != '' AND users.issuer = '' THEN excluded.issuer ELSE users.issuer END,
                     display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE users.display_name END,
                     last_seen_at = excluded.last_seen_at
                 """,
-                (who, (sub or "").strip(), (display_name or "").strip(), now),
+                (who, clean_sub, clean_issuer, clean_name, now),
             )
 
-    def list_user_labels(self) -> dict[str, str]:
+    def get_user(self, person_id: str) -> dict[str, Any] | None:
+        who = _normalize_person(person_id)
         with self._read_conn() as conn:
-            rows = conn.execute("SELECT person_id, display_name FROM users WHERE display_name != ''").fetchall()
+            row = conn.execute(
+                "SELECT person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at "
+                "FROM users WHERE person_id = ?",
+                (who,),
+            ).fetchone()
+            if row is None:
+                return None
+            return dict(row)
+
+    def set_user_status(self, person_id: str, status: str) -> bool:
+        who = _normalize_person(person_id)
+        clean_status = (status or "").strip().lower()
+        if clean_status not in ("active", "suspended"):
+            raise ValueError(f"Invalid user status: {status!r}")
+        now = utc_now_iso()
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                VALUES (?, '', '', '', ?, '', ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    status = excluded.status,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (who, clean_status, now),
+            )
+            return cur.rowcount > 0
+
+    def resolve_identity(
+        self,
+        *,
+        issuer: str = "",
+        sub: str = "",
+        claimed_person_id: str = "",
+        display_name: str = "",
+        allowed_persons: frozenset[str] | None = None,
+        enroll: bool = True,
+    ) -> dict[str, Any] | None:
+        """Resolve an authenticated caller to a canonical `users` record.
+
+        Precedence:
+        1. Exact immutable ``(issuer, sub)`` binding (falling back to bare ``sub`` for rows
+           recorded before ``issuer`` existed, upgrading ``issuer`` in place).
+        2. Validated ``claimed_person_id`` when no conflicting ``(issuer, sub)`` is bound on
+           that person row (preserves legacy person slugs like ``alice`` / ``bob`` on upgrade).
+        3. Deterministic opaque slug ``u_<sha256(issuer\\nsub)[:16]>`` for invited OIDC users
+           that carry only ``sub`` and no ``person_id`` claim.
+
+        Returns ``None`` (fail closed) if suspended, conflicting, or disallowed by ``allowed_persons``.
+        """
+        clean_issuer = (issuer or "").strip().rstrip("/")
+        clean_sub = (sub or "").strip()
+        clean_claimed = (claimed_person_id or "").strip().lower()
+        if clean_claimed:
+            if (
+                clean_claimed in _RESERVED_PERSONS
+                or clean_claimed.startswith("collector:")
+                or not re.fullmatch(r"^[a-z0-9][a-z0-9._-]{0,63}$", clean_claimed)
+            ):
+                clean_claimed = ""
+        clean_name = (display_name or "").strip()
+        now = utc_now_iso()
+
+        # When neither sub nor claimed_person_id is present, fail closed.
+        if not clean_sub and not clean_claimed:
+            return None
+
+        # Read-only fast path: skip taking SQLite's BEGIN IMMEDIATE write lock on every
+        # authenticated request when the active user row already matches and last_seen_at is fresh.
+        if clean_sub and clean_issuer:
+            with self._read_conn() as rconn:
+                fast_row = rconn.execute(
+                    "SELECT * FROM users WHERE issuer = ? AND sub = ?",
+                    (clean_issuer, clean_sub),
+                ).fetchone()
+            if fast_row is not None:
+                person = str(fast_row["person_id"])
+                if str(fast_row["status"] or "active").lower() != "active":
+                    return None
+                if allowed_persons is not None and person not in allowed_persons:
+                    return None
+                name_unchanged = (not clean_name) or (clean_name == str(fast_row["display_name"] or ""))
+                if name_unchanged and _iso_age_seconds(str(fast_row["last_seen_at"] or ""), now) < _LAST_SEEN_THROTTLE_SECONDS:
+                    return {
+                        "person_id": person,
+                        "sub": clean_sub,
+                        "issuer": clean_issuer,
+                        "name": clean_name or str(fast_row["display_name"] or "") or person,
+                        "default_ledger_id": str(fast_row["default_ledger_id"] or ""),
+                    }
+
+        with self._tx() as conn:
+            row: sqlite3.Row | None = None
+            if clean_sub:
+                if clean_issuer:
+                    row = conn.execute(
+                        "SELECT * FROM users WHERE issuer = ? AND sub = ?",
+                        (clean_issuer, clean_sub),
+                    ).fetchone()
+                if row is None:
+                    # Upgrade legacy row that stored sub without issuer.
+                    row = conn.execute(
+                        "SELECT * FROM users WHERE sub = ? AND (issuer = '' OR ? = '')",
+                        (clean_sub, clean_issuer),
+                    ).fetchone()
+                    if row is not None and clean_issuer and not row["issuer"]:
+                        conn.execute(
+                            "UPDATE users SET issuer = ?, last_seen_at = ? WHERE person_id = ?",
+                            (clean_issuer, now, row["person_id"]),
+                        )
+
+            if row is not None:
+                person = str(row["person_id"])
+                if str(row["status"] or "active").lower() != "active":
+                    return None
+                if allowed_persons is not None and person not in allowed_persons:
+                    return None
+                if clean_name and clean_name != str(row["display_name"] or ""):
+                    conn.execute(
+                        "UPDATE users SET display_name = ?, last_seen_at = ? WHERE person_id = ?",
+                        (clean_name, now, person),
+                    )
+                else:
+                    conn.execute("UPDATE users SET last_seen_at = ? WHERE person_id = ?", (now, person))
+                return {
+                    "person_id": person,
+                    "sub": clean_sub or str(row["sub"] or ""),
+                    "issuer": clean_issuer or str(row["issuer"] or ""),
+                    "name": clean_name or str(row["display_name"] or "") or person,
+                    "default_ledger_id": str(row["default_ledger_id"] or ""),
+                }
+
+            # No existing (issuer, sub) row: resolve via claimed_person_id or derive opaque slug.
+            if clean_claimed:
+                existing = conn.execute(
+                    "SELECT * FROM users WHERE person_id = ?",
+                    (clean_claimed,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["status"] or "active").lower() != "active":
+                        return None
+                    if allowed_persons is not None and clean_claimed not in allowed_persons:
+                        return None
+                    existing_sub = str(existing["sub"] or "").strip()
+                    existing_iss = str(existing["issuer"] or "").strip().rstrip("/")
+                    if clean_sub:
+                        if existing_sub and existing_sub != clean_sub:
+                            return None
+                        if existing_sub and existing_iss and clean_issuer and existing_iss != clean_issuer:
+                            return None
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET sub = CASE WHEN sub = '' THEN ? ELSE sub END,
+                                issuer = CASE WHEN issuer = '' THEN ? ELSE issuer END,
+                                display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                                last_seen_at = ?
+                            WHERE person_id = ?
+                            """,
+                            (clean_sub, clean_issuer, clean_name, clean_name, now, clean_claimed),
+                        )
+                    elif clean_name and clean_name != str(existing["display_name"] or ""):
+                        conn.execute(
+                            "UPDATE users SET display_name = ?, last_seen_at = ? WHERE person_id = ?",
+                            (clean_name, now, clean_claimed),
+                        )
+                    return {
+                        "person_id": clean_claimed,
+                        "sub": clean_sub or existing_sub,
+                        "issuer": clean_issuer or existing_iss,
+                        "name": clean_name or str(existing["display_name"] or "") or clean_claimed,
+                        "default_ledger_id": str(existing["default_ledger_id"] or ""),
+                    }
+                if allowed_persons is not None and clean_claimed not in allowed_persons:
+                    return None
+                if not enroll:
+                    return {
+                        "person_id": clean_claimed,
+                        "sub": clean_sub,
+                        "issuer": clean_issuer,
+                        "name": clean_name or clean_claimed,
+                        "default_ledger_id": "",
+                    }
+                conn.execute(
+                    """
+                    INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                    VALUES (?, ?, ?, ?, 'active', '', ?)
+                    """,
+                    (clean_claimed, clean_sub, clean_issuer, clean_name, now),
+                )
+                return {
+                    "person_id": clean_claimed,
+                    "sub": clean_sub,
+                    "issuer": clean_issuer,
+                    "name": clean_name or clean_claimed,
+                    "default_ledger_id": "",
+                }
+
+            # Pure (issuer, sub) enrollment without a person_id claim.
+            if not clean_sub:
+                return None
+            derived = "u_" + hashlib.sha256(f"{clean_issuer}\n{clean_sub}".encode()).hexdigest()[:16]
+            if allowed_persons is not None and derived not in allowed_persons:
+                return None
+            if not enroll:
+                return None
+            existing_derived = conn.execute("SELECT * FROM users WHERE person_id = ?", (derived,)).fetchone()
+            if existing_derived is not None:
+                if str(existing_derived["sub"] or "") != clean_sub or (
+                    existing_derived["issuer"] and clean_issuer and str(existing_derived["issuer"]) != clean_issuer
+                ):
+                    return None
+                if str(existing_derived["status"] or "active").lower() != "active":
+                    return None
+                return {
+                    "person_id": derived,
+                    "sub": clean_sub,
+                    "issuer": clean_issuer,
+                    "name": clean_name or str(existing_derived["display_name"] or "") or derived,
+                    "default_ledger_id": str(existing_derived["default_ledger_id"] or ""),
+                }
+            conn.execute(
+                """
+                INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                VALUES (?, ?, ?, ?, 'active', '', ?)
+                """,
+                (derived, clean_sub, clean_issuer, clean_name, now),
+            )
+            return {
+                "person_id": derived,
+                "sub": clean_sub,
+                "issuer": clean_issuer,
+                "name": clean_name or derived,
+                "default_ledger_id": "",
+            }
+
+    def list_user_labels(self, *, ledger_id: str | None = None) -> dict[str, str]:
+        """Return display names scoped to ``ledger_id`` (never leaking isolated tenants' names)."""
+        with self._read_conn() as conn:
+            if ledger_id is None:
+                rows = conn.execute(
+                    "SELECT person_id, display_name FROM users WHERE display_name != ''"
+                ).fetchall()
+                return {str(r["person_id"]): str(r["display_name"]) for r in rows}
+            lid = ledger_id.strip().lower()
+            lrow = conn.execute("SELECT required_group FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+            has_members = (
+                conn.execute("SELECT 1 FROM ledger_members WHERE ledger_id = ? LIMIT 1", (lid,)).fetchone()
+                is not None
+            )
+            is_acl = (lrow is not None and str(lrow["required_group"] or "") == ACL_REQUIRED_GROUP_SENTINEL) or has_members
+            if is_acl:
+                rows = conn.execute(
+                    """
+                    SELECT u.person_id, u.display_name
+                    FROM users u
+                    JOIN ledger_members m ON m.person_id = u.person_id
+                    WHERE m.ledger_id = ? AND u.display_name != ''
+                    """,
+                    (lid,),
+                ).fetchall()
+            else:
+                # Legacy group-gated ledger without explicit member rows: include users who have
+                # activity in this ledger or are not auto-provisioned isolated-only tenants, so
+                # household members who also join an ACL workspace stay visible while isolated
+                # tenants' names never leak into household ledgers.
+                rows = conn.execute(
+                    """
+                    SELECT u.person_id, u.display_name
+                    FROM users u
+                    WHERE u.display_name != ''
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM documents d
+                              WHERE d.ledger_id = ?
+                                AND d.uploaded_by = u.person_id
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM accounts a
+                              WHERE a.ledger_id = ?
+                                AND (a.owner_person = u.person_id OR a.created_by = u.person_id)
+                          )
+                          OR (
+                              (u.default_ledger_id = '' OR u.default_ledger_id = ?)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM ledger_members m
+                                  JOIN ledgers l ON l.ledger_id = m.ledger_id
+                                  WHERE m.person_id = u.person_id
+                                    AND m.role = 'owner'
+                                    AND m.granted_by = 'system'
+                                    AND l.required_group = ?
+                              )
+                          )
+                      )
+                    """,
+                    (lid, lid, lid, ACL_REQUIRED_GROUP_SENTINEL),
+                ).fetchall()
             return {str(r["person_id"]): str(r["display_name"]) for r in rows}
 
     def _get_ledger_row(self, conn: sqlite3.Connection, ledger_id: str) -> sqlite3.Row:
@@ -1557,6 +2565,7 @@ class LibraryStore:
                         created_by="system",
                         currency=acct.currency,
                         provider=acct.provider,
+                        fetch_profile=({"options": dict(acct.fetch_options)} if acct.fetch_options else None),
                         now=now,
                     )
                 for acct in catalog.accounts.values():
@@ -1828,6 +2837,7 @@ class LibraryStore:
                     between_statements=str(ar["between_statements"] or "carry"),
                     currency=str(ar["currency"] or ""),
                     provider=str(ar["provider"] or ""),
+                    fetch_options=extract_fetch_options(ar["fetch_profile_json"]),
                     consumers=filtered_consumers,
                     routing_rules=rules_by_acct.get(acct_id, []),
                 )
@@ -1896,6 +2906,8 @@ class LibraryStore:
                 entry["owner_person"] = acct.owner_person
             if acct.secondary_channel:
                 entry["secondary_channel"] = acct.secondary_channel
+            if acct.fetch_options:
+                entry["fetch_options"] = dict(acct.fetch_options)
             payload["accounts"].append(entry)
 
         rendered = "# AUTO-GENERATED FROM library.db\n" + yaml.safe_dump(
@@ -2032,7 +3044,7 @@ class LibraryStore:
             target_provider = str(acct_row["provider"] or "").strip().lower()
             if ledger_id is not None and eff_ledger != ledger_id.strip().lower():
                 raise PermissionError(
-                    f"Account {acct_id!r} belongs to ledger {eff_ledger!r}, not {ledger_id!r}."
+                    f"Account {acct_id!r} does not belong to ledger {ledger_id.strip().lower()!r}."
                 )
             other_rows = conn.execute(
                 """
@@ -2075,6 +3087,9 @@ class LibraryStore:
         *,
         created_by: str = "system",
         ledger_id: str | None = None,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
         """Validate, check cross-account conflicts in the same ledger, insert rule, and mirror YAML."""
         from accounts_library.catalog import RoutingRule as _RoutingRule
@@ -2090,20 +3105,42 @@ class LibraryStore:
         rule_json = json.dumps(rule_dict, sort_keys=True)
 
         with self._tx() as conn:
+            if authorize_actor_ledger and ledger_id is not None:
+                self._require_ledger_editor_conn(
+                    conn,
+                    clean_actor,
+                    ledger_id,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             acct_row = conn.execute(
-                "SELECT ledger_id, owner_scope, owner_person, created_by, provider FROM accounts WHERE account_id = ?",
+                "SELECT account_id, ledger_id, owner_scope, owner_person, created_by, provider FROM accounts WHERE account_id = ?",
                 (acct_id,),
             ).fetchone()
             if acct_row is None:
+                if authorize_actor_ledger:
+                    raise KeyError(acct_id)
                 raise ValueError(f"Target account not found: {acct_id!r}")
             eff_ledger = str(acct_row["ledger_id"])
+            if ledger_id is not None and eff_ledger != ledger_id.strip().lower():
+                if authorize_actor_ledger:
+                    raise KeyError(acct_id)
+                raise PermissionError(
+                    f"Account {acct_id!r} does not belong to ledger {ledger_id.strip().lower()!r}."
+                )
+            if authorize_actor_ledger:
+                if ledger_id is None:
+                    self._require_ledger_editor_conn(
+                        conn,
+                        clean_actor,
+                        eff_ledger,
+                        actor_groups=actor_groups,
+                        require_groups=require_ledger_groups,
+                    )
+                self._require_account_writable_conn(acct_row, clean_actor)
             target_scope = str(acct_row["owner_scope"])
             target_owner = str(acct_row["owner_person"] or acct_row["created_by"] or "").strip().lower()
             target_provider = str(acct_row["provider"] or "").strip().lower()
-            if ledger_id is not None and eff_ledger != ledger_id.strip().lower():
-                raise PermissionError(
-                    f"Account {acct_id!r} belongs to ledger {eff_ledger!r}, not {ledger_id!r}."
-                )
             if parsed_rule.owner_scope is not None:
                 if not scope_is_subset(parsed_rule.owner_scope, target_scope):
                     raise PermissionError(
@@ -2191,10 +3228,43 @@ class LibraryStore:
         rule_id: str,
         *,
         ledger_id: str | None = None,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> bool:
         acct_id = account_id.strip()
         rid = rule_id.strip()
         with self._tx() as conn:
+            if actor is not None:
+                if ledger_id is not None:
+                    self._require_ledger_editor_conn(
+                        conn,
+                        actor,
+                        ledger_id,
+                        actor_groups=actor_groups,
+                        require_groups=require_ledger_groups,
+                    )
+                acct_row = conn.execute(
+                    "SELECT account_id, ledger_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ?",
+                    (acct_id,),
+                ).fetchone()
+                if acct_row is None:
+                    return False
+                eff_lid = str(acct_row["ledger_id"] or "").strip().lower()
+                if ledger_id is not None and eff_lid != ledger_id.strip().lower():
+                    return False
+                if ledger_id is None:
+                    self._require_ledger_editor_conn(
+                        conn,
+                        actor,
+                        eff_lid,
+                        actor_groups=actor_groups,
+                        require_groups=require_ledger_groups,
+                    )
+                try:
+                    self._require_account_writable_conn(acct_row, actor)
+                except KeyError:
+                    return False
             if ledger_id is not None:
                 cur = conn.execute(
                     "DELETE FROM routing_rules WHERE rule_id = ? AND account_id = ? AND ledger_id = ?",
@@ -2577,6 +3647,7 @@ class LibraryStore:
         fetch_profile: dict[str, Any] | None = None,
         last_synced_at: str | None = None,
         now: str | None = None,
+        insert_only: bool = False,
     ) -> AccountRecord:
         ts = now or utc_now_iso()
         lid = ledger_id.strip().lower()
@@ -2586,6 +3657,7 @@ class LibraryStore:
         clean_owner_person = (owner_person or "").strip().lower()
         opened_on_clear = isinstance(opened_on, str) and not opened_on.strip()
         clean_opened_on = opened_on.strip() if isinstance(opened_on, str) and opened_on.strip() else None
+        fetch_profile_explicit = fetch_profile is not None
         profile_json = json.dumps(fetch_profile or {}, sort_keys=True)
         ledger_row = self._get_ledger_row(conn, lid)
         ledger_scopes = set(json.loads(ledger_row["allowed_scopes_json"]))
@@ -2604,9 +3676,11 @@ class LibraryStore:
                     f"Account consumers {disallowed!r} not allowed in ledger {lid!r}."
                 )
         prev_acct = conn.execute(
-            "SELECT ledger_id, consumers_json FROM accounts WHERE account_id = ?",
+            "SELECT * FROM accounts WHERE account_id = ?",
             (account_id,),
         ).fetchone()
+        if insert_only and prev_acct is not None:
+            raise AccountExistsError(account_id, existing=dict(prev_acct))
         dropped_consumers: set[str] = set()
         prev_lid = lid
         if prev_acct is not None:
@@ -2646,7 +3720,7 @@ class LibraryStore:
                 consumers_json = excluded.consumers_json,
                 currency = excluded.currency,
                 provider = excluded.provider,
-                fetch_profile_json = excluded.fetch_profile_json,
+                fetch_profile_json = CASE WHEN ? THEN excluded.fetch_profile_json ELSE accounts.fetch_profile_json END,
                 last_synced_at = COALESCE(excluded.last_synced_at, accounts.last_synced_at),
                 updated_at = excluded.updated_at
             """,
@@ -2676,6 +3750,7 @@ class LibraryStore:
                 ts,
                 1 if opened_on_clear else 0,
                 1 if owner_person_explicit else 0,
+                1 if fetch_profile_explicit else 0,
             ),
         )
         if dropped_consumers:
@@ -2767,17 +3842,40 @@ class LibraryStore:
         last_synced_at: str | None = None,
         force_reason: str | None = None,
         actor: str = "system",
+        insert_only: bool = False,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> AccountRecord:
         now = utc_now_iso()
         lid = ledger_id.strip().lower()
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    actor,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             guarded_ledgers = {lid}
             prev_row = conn.execute(
-                "SELECT ledger_id FROM accounts WHERE account_id = ?",
+                "SELECT * FROM accounts WHERE account_id = ?",
                 (account_id,),
             ).fetchone()
+            if insert_only and prev_row is not None:
+                raise AccountExistsError(account_id, existing=dict(prev_row))
             if prev_row is not None and prev_row["ledger_id"]:
-                guarded_ledgers.add(str(prev_row["ledger_id"]).strip().lower())
+                prev_lid = str(prev_row["ledger_id"]).strip().lower()
+                guarded_ledgers.add(prev_lid)
+                if authorize_actor_ledger and prev_lid != lid:
+                    self._require_ledger_editor_conn(
+                        conn,
+                        actor,
+                        prev_lid,
+                        actor_groups=actor_groups,
+                        require_groups=require_ledger_groups,
+                    )
             with self._guard_consumer_pins_conn(
                 conn,
                 ledger_ids=guarded_ledgers,
@@ -2811,6 +3909,7 @@ class LibraryStore:
                     fetch_profile=fetch_profile,
                     last_synced_at=last_synced_at,
                     now=now,
+                    insert_only=insert_only,
                 )
 
     def ingest_bytes(
@@ -2840,6 +3939,15 @@ class LibraryStore:
         allowed_consumers: Iterable[str] | None = None,
         source_allowed_scopes: Iterable[str] | None = None,
         unpack_zip: bool = True,
+        require_active_synci_connection_id: str | None = None,
+        require_active_synci_token_sha256: str | None = None,
+        require_active_synci_stream_key: str | None = None,
+        require_active_synci_item_conn_id: str | None = None,
+        authorize_actor_ledger: bool = False,
+        authorize_background_actor: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        require_existing_writable_account: bool = False,
     ) -> tuple[DocumentRecord, bool]:
         """Store raw bytes immutably in CAS, enforce ledger/account/scope invariants, and index."""
         uploader, is_system = _normalize_ingest_actor(uploaded_by)
@@ -2932,6 +4040,67 @@ class LibraryStore:
             )
 
         with self._tx() as conn:
+            if not is_system and authorize_actor_ledger:
+                auth_ledger_row = self._get_ledger_row(conn, lid)
+                actor_group_set = (
+                    {g.strip() for g in actor_groups if g and g.strip()} if actor_groups is not None else None
+                )
+                try:
+                    self._evaluate_ledger_access_conn(
+                        conn,
+                        auth_ledger_row,
+                        uploader,
+                        actor_group_set,
+                        require_groups=require_ledger_groups,
+                        min_role="editor",
+                    )
+                except PermissionError as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
+            if not is_system and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, uploader, lid, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
+            if not is_system and require_existing_writable_account:
+                if account_id.lower().startswith("unmapped:"):
+                    raise KeyError(account_id)
+                req_acct_row = conn.execute(
+                    "SELECT account_id, ledger_id, owner_scope, owner_person, created_by "
+                    "FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                    (account_id, lid),
+                ).fetchone()
+                if req_acct_row is None:
+                    raise KeyError(account_id)
+                self._require_account_writable_conn(req_acct_row, uploader)
+                if not scope_is_subset(scope, str(req_acct_row["owner_scope"] or "")):
+                    raise PermissionError(
+                        f"forbidden_scope: Scope {scope!r} widens account {account_id!r} "
+                        f"scope {req_acct_row['owner_scope']!r}."
+                    )
+            if require_active_synci_connection_id:
+                if not self._is_synci_connection_active_conn(
+                    conn,
+                    require_active_synci_connection_id,
+                    lid,
+                    expected_token_enc_sha256=require_active_synci_token_sha256,
+                ):
+                    raise SynciTokenRevokedError(
+                        f"Synci connection {require_active_synci_connection_id!r} is inactive or revoked."
+                    )
+                if require_active_synci_stream_key:
+                    if not self._is_synci_route_active_conn(
+                        conn,
+                        require_active_synci_connection_id,
+                        lid,
+                        require_active_synci_stream_key,
+                        expected_account_id=account_id,
+                        expected_owner_scope=scope,
+                        synci_item_conn_id=require_active_synci_item_conn_id,
+                    ):
+                        raise SynciRouteObsoleteError(
+                            f"Synci route {require_active_synci_stream_key!r} on connection "
+                            f"{require_active_synci_connection_id!r} is no longer active for account {account_id!r}."
+                        )
             effective_ingest_run_id = ingest_run_id
             if ensure_ingest_run and ingest_run_id:
                 effective_ingest_run_id = self._ensure_ingest_run_conn(
@@ -2942,6 +4111,7 @@ class LibraryStore:
                     ledger_id=lid,
                     provider=provider,
                 )
+            pending_cas_writes: list[tuple[str, bytes]] = []
             superseded_parent_ids: list[str] = []
             parent_doc, parent_created, parent_inserted = self._ingest_prepared_conn(
                 conn,
@@ -2961,8 +4131,12 @@ class LibraryStore:
                 ingest_run_id=effective_ingest_run_id,
                 allowed_consumers=allowed_consumers,
                 superseded_doc_ids_out=superseded_parent_ids,
+                deferred_cas_writes=pending_cas_writes,
             )
             if not parent_inserted:
+                for blob_sha, blob_bytes in pending_cas_writes:
+                    if not self.cas.has(blob_sha):
+                        self.cas.put_bytes(blob_bytes)
                 return parent_doc, parent_created
 
             reused_or_new_child_ids: set[str] = set()
@@ -2986,6 +4160,7 @@ class LibraryStore:
                     parent_sha256=parent_doc.source_sha256,
                     ingest_run_id=effective_ingest_run_id,
                     allowed_consumers=allowed_consumers,
+                    deferred_cas_writes=pending_cas_writes,
                 )
                 reused_or_new_child_ids.add(child_doc.document_id)
                 if not child_inserted and superseded_parent_ids and child_doc.parent_document_id in superseded_parent_ids:
@@ -3034,6 +4209,12 @@ class LibraryStore:
                                     (parent_doc.document_id, cascade_ts, cb["binding_id"]),
                                 )
 
+            # Persist durable CAS blobs only after all transactional authorization, route, trash, and
+            # consumer-pin checks succeed, while still holding BEGIN IMMEDIATE so concurrent GC cannot race.
+            for blob_sha, blob_bytes in pending_cas_writes:
+                if not self.cas.has(blob_sha):
+                    self.cas.put_bytes(blob_bytes)
+
         return parent_doc, True
 
     def _prepare_ingest_payload(
@@ -3051,8 +4232,8 @@ class LibraryStore:
         provenance: dict[str, Any] | None,
         unpack_zip: bool,
     ) -> dict[str, Any]:
-        """Write raw bytes to CAS and perform structured extraction / ZIP unpacking outside SQLite."""
-        sha256 = self.cas.put_bytes(data)
+        """Hash raw bytes and perform structured extraction / ZIP unpacking outside SQLite."""
+        sha256 = hashlib.sha256(data).hexdigest()
         resolved_mime = mime or guess_mime(filename, data)
         prov_dict = dict(provenance or {})
         doc_title = (title or Path(filename).stem).strip() or filename
@@ -3156,6 +4337,7 @@ class LibraryStore:
         ingest_run_id: str | None,
         allowed_consumers: Iterable[str] | None,
         superseded_doc_ids_out: list[str] | None = None,
+        deferred_cas_writes: list[tuple[str, bytes]] | None = None,
     ) -> tuple[DocumentRecord, bool, bool]:
         """Insert or deduplicate a single pre-extracted payload inside an active SQLite transaction."""
         data: bytes = prepared["data"]
@@ -3183,13 +4365,13 @@ class LibraryStore:
                 )
 
             acct_row = conn.execute(
-                "SELECT ledger_id, owner_scope, owner_person, created_by, consumers_json FROM accounts WHERE account_id = ?",
+                "SELECT ledger_id, owner_scope, owner_person, created_by, consumers_json, provider FROM accounts WHERE account_id = ?",
                 (account_id,),
             ).fetchone()
             if acct_row is not None:
                 if acct_row["ledger_id"] != lid:
                     raise PermissionError(
-                        f"Account {account_id!r} belongs to ledger {acct_row['ledger_id']!r}, not {lid!r}."
+                        f"Account {account_id!r} does not belong to ledger {lid!r}."
                     )
                 acct_scope = acct_row["owner_scope"]
                 acct_creator = acct_row["created_by"]
@@ -3221,10 +4403,8 @@ class LibraryStore:
             else:
                 eff_consumers = list(acct_consumers)
 
-            # Re-verify CAS presence inside BEGIN IMMEDIATE so a concurrent GC batch cannot unlink a live blob.
-            if not self.cas.has(sha256):
-                self.cas.put_bytes(data)
-
+            # Defer durable CAS writes until after trash/authorization/pin checks succeed (flushed
+            # inside the same BEGIN IMMEDIATE transaction before commit so concurrent GC cannot race).
             conn.execute(
                 """
                 INSERT OR IGNORE INTO cas_blobs (sha256, byte_size, mime, first_seen_at)
@@ -3305,6 +4485,10 @@ class LibraryStore:
                     if channel.strip().lower() == "upload" and not is_system and parent_document_id is None:
                         raise DocumentInTrashError(str(trashed["document_id"]))
                     return self._row_to_doc(trashed), False, False
+            if deferred_cas_writes is not None:
+                deferred_cas_writes.append((sha256, data))
+            elif not self.cas.has(sha256):
+                self.cas.put_bytes(data)
             if existing is not None:
                 if acct_row is not None and not account_id.lower().startswith("unmapped:"):
                     conn.execute(
@@ -3528,6 +4712,99 @@ class LibraryStore:
                             "UPDATE accounts SET last_synced_at = ?, updated_at = ? WHERE account_id = ?",
                             (now, now, account_id),
                         )
+                    q_scope = str(quarantined["owner_scope"] or "").strip().lower()
+                    q_widening = q_scope != "ledger" and scope == "ledger"
+                    q_parent_doc_id = quarantined["parent_document_id"]
+                    q_parent_sha256 = quarantined["parent_sha256"]
+                    clear_q_parent = False
+                    if q_parent_doc_id:
+                        q_parent_row = conn.execute(
+                            """
+                            SELECT ledger_id, owner_scope, uploaded_by
+                            FROM document_bindings
+                            WHERE document_id = ? AND is_active = 1
+                            ORDER BY updated_at DESC, rowid DESC
+                            LIMIT 1
+                            """,
+                            (q_parent_doc_id,),
+                        ).fetchone()
+                        if q_parent_row is None or str(q_parent_row["ledger_id"] or "").strip().lower() != lid:
+                            clear_q_parent = True
+                        else:
+                            qp_scope = str(q_parent_row["owner_scope"] or "").strip().lower()
+                            qp_up = str(q_parent_row["uploaded_by"] or "").strip().lower()
+                            if qp_scope == "restricted" or scope == "ledger" and qp_scope != "ledger" or scope == "private" and qp_scope != "ledger" and qp_up != uploader:
+                                clear_q_parent = True
+                    else:
+                        clear_q_parent = True
+                    if clear_q_parent:
+                        q_parent_doc_id = None
+                        q_parent_sha256 = None
+                    try:
+                        q_prov_base = json.loads(quarantined["provenance_json"] or "{}")
+                    except ValueError:
+                        q_prov_base = {}
+                    if not isinstance(q_prov_base, dict):
+                        q_prov_base = {}
+                    if q_widening:
+                        q_prov_base = _filter_provenance_for_widening(
+                            q_prov_base,
+                            keep_parent=not clear_q_parent,
+                            keep_quarantine_reason=True,
+                        )
+                    else:
+                        q_strip_keys: list[str] = ["quarantine_candidates"]
+                        if clear_q_parent:
+                            q_strip_keys.extend(["parent_document_id", "parent_sha256", "zip_member_path"])
+                        for q_container in (
+                            q_prov_base,
+                            q_prov_base.get("meta") if isinstance(q_prov_base.get("meta"), dict) else None,
+                        ):
+                            if not isinstance(q_container, dict):
+                                continue
+                            for qk in q_strip_keys:
+                                q_container.pop(qk, None)
+                    promoted_filename = filename or str(quarantined["filename"] or "")
+                    promoted_title = doc_title if q_widening else (doc_title or str(quarantined["title"] or ""))
+                    clean_in_provider = str(provider or "").strip().lower()
+                    acct_provider = str(acct_row["provider"] or "").strip().lower() if acct_row is not None else ""
+                    if q_widening:
+                        ok_in_p, clean_ok_in_p = validate_provenance_scalar("provider", clean_in_provider)
+                        if ok_in_p:
+                            promoted_provider = clean_ok_in_p.lower()
+                        else:
+                            ok_ap, clean_ok_ap = validate_provenance_scalar("provider", acct_provider)
+                            promoted_provider = clean_ok_ap.lower() if ok_ap else ""
+                        promoted_channel = (channel or "").strip() or str(quarantined["channel"] or "")
+                    else:
+                        promoted_provider = clean_in_provider or str(quarantined["provider"] or "")
+                        promoted_channel = str(quarantined["channel"] or "")
+                    incoming_has_period = bool(resolved_period_start or resolved_period_end or period_label)
+                    if incoming_has_period:
+                        promoted_period_start = resolved_period_start
+                        promoted_period_end = resolved_period_end
+                        promoted_period_label = period_label
+                    else:
+                        promoted_period_start = quarantined["period_start"]
+                        promoted_period_end = quarantined["period_end"]
+                        raw_q_pl = str(quarantined["period_label"] or "").strip()
+                        if q_widening:
+                            ok_q_pl, clean_q_pl = validate_provenance_scalar("period", raw_q_pl)
+                            promoted_period_label = clean_q_pl if ok_q_pl else ""
+                        else:
+                            promoted_period_label = raw_q_pl
+                    if (
+                        promoted_period_start
+                        and promoted_period_end
+                        and str(promoted_period_start) > str(promoted_period_end)
+                    ):
+                        raise ValueError(
+                            f"Invalid period bounds: period_start ({promoted_period_start}) > period_end ({promoted_period_end})"
+                        )
+                    promoted_ingest_run_id = ingest_run_id if q_widening else (ingest_run_id or quarantined["ingest_run_id"])
+                    promoted_legacy_vault_path = (
+                        (legacy_vault_path or "") if q_widening else (legacy_vault_path or quarantined["legacy_vault_path"])
+                    )
                     with self._guard_consumer_pins_conn(
                         conn,
                         sha256s=[sha256],
@@ -3558,20 +4835,41 @@ class LibraryStore:
                                 uploader,
                                 role,
                                 json.dumps(eff_consumers),
-                                ingest_run_id or quarantined["ingest_run_id"],
+                                promoted_ingest_run_id,
                                 now,
                                 now,
                             ),
                         )
-                        merged_q_prov = _merge_provenance(quarantined["provenance_json"], prov_dict)
+                        merged_q_prov = _merge_provenance(json.dumps(q_prov_base, sort_keys=True), prov_dict)
                         conn.execute(
                             """
                             UPDATE documents
                             SET account_id = ?, owner_scope = ?, accounting_role = ?, artifact_family = ?,
-                                provenance_json = ?
+                                provider = ?, channel = ?,
+                                filename = ?, title = ?, period_start = ?, period_end = ?, period_label = ?,
+                                provenance_json = ?, legacy_vault_path = ?, ingest_run_id = ?,
+                                parent_document_id = ?, parent_sha256 = ?
                             WHERE document_id = ?
                             """,
-                            (account_id, scope, role, artifact_family, merged_q_prov, q_doc_id),
+                            (
+                                account_id,
+                                scope,
+                                role,
+                                artifact_family,
+                                promoted_provider,
+                                promoted_channel,
+                                promoted_filename,
+                                promoted_title,
+                                promoted_period_start,
+                                promoted_period_end,
+                                promoted_period_label,
+                                merged_q_prov,
+                                promoted_legacy_vault_path,
+                                promoted_ingest_run_id,
+                                q_parent_doc_id,
+                                q_parent_sha256,
+                                q_doc_id,
+                            ),
                         )
                     if legacy_vault_path:
                         self._upsert_path_alias_conn(
@@ -3587,22 +4885,33 @@ class LibraryStore:
                         "SELECT locator, title, markdown, ocr_used FROM sections WHERE document_id = ? ORDER BY ordinal",
                         (q_doc_id,),
                     ).fetchall()
+                    old_q_fn = str(quarantined["filename"] or "")
+                    old_q_title = str(quarantined["title"] or "")
                     if q_sections:
-                        q_parts = [
-                            ExtractedPart(
-                                locator=s["locator"],
-                                title=s["title"],
-                                markdown=s["markdown"],
-                                ocr_used=bool(s["ocr_used"]),
+                        q_parts = []
+                        for s in q_sections:
+                            s_title = str(s["title"] or "")
+                            if old_q_fn and promoted_filename and old_q_fn != promoted_filename:
+                                if s_title == old_q_fn:
+                                    s_title = promoted_filename
+                                elif old_q_fn in s_title:
+                                    s_title = s_title.replace(old_q_fn, promoted_filename)
+                            if old_q_title and old_q_title != promoted_title and s_title == old_q_title:
+                                s_title = promoted_title or promoted_filename
+                            q_parts.append(
+                                ExtractedPart(
+                                    locator=s["locator"],
+                                    title=s_title,
+                                    markdown=s["markdown"],
+                                    ocr_used=bool(s["ocr_used"]),
+                                )
                             )
-                            for s in q_sections
-                        ]
                         self._write_sections_conn(
-                            conn, q_doc_id, account_id, quarantined["title"], quarantined["filename"], q_parts
+                            conn, q_doc_id, account_id, promoted_title, promoted_filename, q_parts
                         )
                     else:
                         self._write_metadata_fts_conn(
-                            conn, q_doc_id, account_id, quarantined["title"], quarantined["filename"]
+                            conn, q_doc_id, account_id, promoted_title, promoted_filename
                         )
                     promoted_row = conn.execute("SELECT * FROM documents WHERE document_id = ?", (q_doc_id,)).fetchone()
                     return self._row_to_doc(promoted_row), True, False
@@ -4081,6 +5390,34 @@ class LibraryStore:
             ).fetchall()
             return [self._row_to_doc(r) for r in rows]
 
+    def visible_document_ids(
+        self,
+        person: str,
+        document_ids: Iterable[str],
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+    ) -> set[str]:
+        """Return the subset of ``document_ids`` with an active binding visible to ``person`` in ``ledger_id``."""
+        clean_ids = sorted({str(d).strip() for d in document_ids if str(d or "").strip()})
+        if not clean_ids:
+            return set()
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT b.document_id
+                FROM document_bindings b
+                WHERE b.is_active = 1
+                  AND b.ledger_id = ?
+                  AND b.document_id IN ({placeholders})
+                  AND {self._binding_scope_sql('b')}
+                """,
+                [lid, *clean_ids, who],
+            ).fetchall()
+        return {str(r["document_id"]) for r in rows}
+
     def get_archive_view(self, person: str, doc: DocumentRecord) -> dict[str, Any] | None:
         """The ZIP ``doc`` is, or was unpacked from, with the files inside it, for folder-style browsing.
 
@@ -4104,7 +5441,8 @@ class LibraryStore:
             except ValueError:
                 prov = {}
             raw_path = prov.get("zip_member_path") if isinstance(prov, dict) else None
-            member_path = str(raw_path or child.filename)
+            ok_path, clean_path = validate_provenance_scalar("zip_member_path", raw_path)
+            member_path = clean_path if ok_path else str(child.filename)
             known_names.update(part.lower() for part in member_path.split("/"))
             known_names.add(child.filename.lower())
             members.append(
@@ -4187,17 +5525,34 @@ class LibraryStore:
         provider: str | None = None,
         period_start: str | None = _UNSET,
         period_end: str | None = _UNSET,
-        period_label: str | None = None,
+        period_label: Any = _UNSET,
         allowed_consumers: Iterable[str] | None = None,
         actor: str | None = None,
+        actor_role: str | None = None,
         allow_scope_widen: bool = False,
         force_reason: str | None = None,
         placement_scope: Any = _UNSET,
         subaccount_ids: Any = _UNSET,
+        record_move_audit_channel: str | None = None,
+        enforce_cross_ledger_share_confirm: bool = False,
+        expected_source_ledger_id: str | None = None,
+        expected_source_account_id: str | None = None,
+        require_unmapped_source: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> tuple[DocumentRecord, bool]:
         """Reclassify a document's binding, merging into an existing canonical target if same SHA already exists."""
         now = utc_now_iso()
         clean_actor = (actor or "").strip().lower()
+        actor_group_set = (
+            {g.strip() for g in actor_groups if g and g.strip()} if actor_groups is not None else None
+        )
+        expected_src_lid = expected_source_ledger_id.strip().lower() if expected_source_ledger_id is not None else None
+        expected_src_acct = (
+            expected_source_account_id.strip()
+            if expected_source_account_id is not None and expected_source_account_id.strip()
+            else None
+        )
         with self._tx() as conn:
             doc_row = conn.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,)).fetchone()
             if doc_row is None:
@@ -4206,6 +5561,40 @@ class LibraryStore:
                 f"SELECT 1 {_LIVE_TRASH_FROM_SQL} AND t.document_id = ? LIMIT 1", (document_id,)
             ).fetchone() is not None:
                 raise FileNotFoundError(f"Document is in Trash: {document_id}")
+            live_binding = conn.execute(
+                """
+                SELECT binding_id, ledger_id, account_id, is_active
+                FROM document_bindings
+                WHERE document_id = ? AND (is_active = 1 OR superseded_by IS NOT NULL)
+                ORDER BY is_active DESC, updated_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (document_id,),
+            ).fetchone()
+            if live_binding is None:
+                raise FileNotFoundError(f"Document has no active binding: {document_id}")
+            if require_unmapped_source:
+                if int(live_binding["is_active"] or 0) != 1:
+                    raise PermissionError(
+                        f"forbidden_move: Document {document_id!r} no longer has an active binding."
+                    )
+                if not str(live_binding["account_id"] or "").strip().lower().startswith("unmapped:"):
+                    raise PermissionError(
+                        f"forbidden_move: Document {document_id!r} is no longer unmapped."
+                    )
+                if expected_src_lid is not None and str(live_binding["ledger_id"] or "").strip().lower() != expected_src_lid:
+                    raise PermissionError(
+                        f"forbidden_ledger: Document {document_id!r} moved out of ledger {expected_src_lid!r}."
+                    )
+            if expected_src_acct is not None:
+                if (
+                    int(live_binding["is_active"] or 0) != 1
+                    or str(live_binding["account_id"] or "").strip() != expected_src_acct
+                    or str(doc_row["account_id"] or "").strip() != expected_src_acct
+                ):
+                    raise PermissionError(
+                        f"forbidden_move: Document {document_id!r} moved out of account {expected_src_acct!r}."
+                    )
 
             new_ledger = (ledger_id or doc_row["ledger_id"]).strip().lower()
             new_account = (account_id or doc_row["account_id"]).strip()
@@ -4239,20 +5628,22 @@ class LibraryStore:
                 raise PermissionError(f"Scope {new_scope!r} not allowed in ledger {new_ledger!r}.")
 
             acct_row = conn.execute(
-                "SELECT ledger_id, owner_scope, owner_person, created_by, consumers_json FROM accounts WHERE account_id = ?",
+                "SELECT ledger_id, owner_scope, owner_person, created_by, consumers_json, provider FROM accounts WHERE account_id = ?",
                 (new_account,),
             ).fetchone()
             if acct_row is None:
                 raise ValueError(f"Target account not found: {new_account!r}")
             if acct_row["ledger_id"] != new_ledger:
                 raise PermissionError(
-                    f"Target account {new_account!r} belongs to ledger {acct_row['ledger_id']!r}, not {new_ledger!r}."
+                    f"Target account {new_account!r} does not belong to ledger {new_ledger!r}."
                 )
             if not scope_is_subset(new_scope, acct_row["owner_scope"]):
                 raise PermissionError(
                     f"New scope {new_scope!r} widens target account {new_account!r} scope {acct_row['owner_scope']!r}."
                 )
             cur_scope = str(doc_row["owner_scope"] or "").strip().lower()
+            cur_ledger = str(doc_row["ledger_id"] or DEFAULT_LEDGER_ID).strip().lower()
+            doc_uploader = str(doc_row["uploaded_by"] or "").strip().lower()
             if cur_scope == "restricted" and new_scope != "restricted":
                 raise PermissionError(
                     f"Cannot widen restricted document {document_id!r} to scope {new_scope!r}."
@@ -4262,6 +5653,83 @@ class LibraryStore:
                 if not (allow_scope_widen or is_unmapped_source):
                     raise PermissionError(
                         f"Widening document {document_id!r} from {cur_scope!r} to {new_scope!r} requires allow_scope_widen=True."
+                    )
+
+            # Revalidate live actor status, workspace roles, group eligibility, and provenance
+            # inside the write transaction using the exact same access rules as
+            # authorize_ledger_access so concurrent demotions, removals, group changes, or
+            # ledger moves cannot race past pre-transaction authorization checks.
+            if expected_src_lid is not None and cur_ledger != expected_src_lid:
+                raise PermissionError(
+                    f"forbidden_ledger: Document {document_id!r} moved out of ledger {expected_src_lid!r}."
+                )
+            if require_unmapped_source and not str(doc_row["account_id"] or "").strip().lower().startswith("unmapped:"):
+                raise PermissionError(
+                    f"forbidden_move: Document {document_id!r} is no longer unmapped."
+                )
+            live_src_role = (actor_role or "").strip().lower()
+            if clean_actor and clean_actor != "system":
+                src_ledger_row = (
+                    ledger_row if new_ledger == cur_ledger else self._get_ledger_row(conn, cur_ledger)
+                )
+                try:
+                    src_access = self._evaluate_ledger_access_conn(
+                        conn,
+                        src_ledger_row,
+                        clean_actor,
+                        actor_group_set,
+                        require_groups=require_ledger_groups,
+                        min_role="editor",
+                    )
+                except PermissionError as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
+                live_src_role = str(src_access["role"])
+                if new_ledger != cur_ledger:
+                    try:
+                        dst_access = self._evaluate_ledger_access_conn(
+                            conn,
+                            ledger_row,
+                            clean_actor,
+                            actor_group_set,
+                            require_groups=require_ledger_groups,
+                            min_role="editor",
+                        )
+                    except PermissionError as exc:
+                        raise PermissionError(f"forbidden_ledger: {exc}") from exc
+                    dst_is_acl = bool(dst_access["acl_managed"])
+                    if (
+                        new_scope == "ledger"
+                        and not allow_scope_widen
+                        and (dst_is_acl or enforce_cross_ledger_share_confirm)
+                        and self._ledger_has_other_members_conn(conn, new_ledger, clean_actor)
+                    ):
+                        raise PermissionError(
+                            "confirm_share_required: Moving a document into a shared workspace requires explicit confirmation."
+                        )
+                if cur_scope == "private" and doc_uploader and doc_uploader != clean_actor:
+                    raise PermissionError("forbidden_scope: Cannot modify another member's private document.")
+                if str(acct_row["owner_scope"] or "").strip().lower() == "private":
+                    target_acct_owner = (
+                        str(acct_row["owner_person"] or acct_row["created_by"] or "").strip().lower()
+                    )
+                    if target_acct_owner and target_acct_owner != clean_actor:
+                        raise PermissionError(
+                            "forbidden_account: Cannot reclassify into another member's private account."
+                        )
+                if cur_scope == "ledger" and new_scope == "private":
+                    if live_src_role != "owner" and doc_uploader != clean_actor:
+                        raise PermissionError(
+                            "forbidden_scope: Only a workspace owner or the original uploader can make a shared document private."
+                        )
+                if (
+                    new_ledger != cur_ledger
+                    and cur_scope == "ledger"
+                    and self._ledger_has_other_members_conn(conn, cur_ledger, clean_actor)
+                    and live_src_role != "owner"
+                    and doc_uploader != clean_actor
+                ):
+                    raise PermissionError(
+                        "forbidden_move: Only a workspace owner or the original uploader can move a shared document out of a shared workspace."
                     )
 
             if new_scope == "private":
@@ -4323,8 +5791,59 @@ class LibraryStore:
                 ).fetchone()
 
             sha = str(doc_row["source_sha256"])
+            should_audit_move = bool(
+                record_move_audit_channel
+                and new_ledger != cur_ledger
+                and cur_scope == "ledger"
+                and self._ledger_has_other_members_conn(conn, cur_ledger, clean_actor or "system")
+            )
             if canonical is not None:
                 canonical_id = str(canonical["document_id"])
+                canon_uploader = str(canonical["uploaded_by"] or "").strip().lower()
+                if cur_scope == "ledger" and doc_uploader != canon_uploader:
+                    if live_src_role and live_src_role != "owner" and doc_uploader != clean_actor:
+                        raise PermissionError(
+                            "Only a workspace owner or the original uploader can merge a shared document "
+                            "into a duplicate uploaded by another member."
+                        )
+                canon_period_end = (
+                    ((str(period_end).strip() or None) if period_end is not None else None)
+                    if period_end is not _UNSET
+                    else canonical["period_end"]
+                )
+                if period_start is not _UNSET:
+                    canon_period_start = (str(period_start).strip() or None) if period_start is not None else None
+                elif period_end is not _UNSET and canon_period_end != canonical["period_end"]:
+                    canon_period_start = None
+                else:
+                    canon_period_start = canonical["period_start"]
+                if canon_period_start and canon_period_end and str(canon_period_start) > str(canon_period_end):
+                    raise ValueError(
+                        f"Invalid period bounds: period_start ({canon_period_start}) > period_end ({canon_period_end})"
+                    )
+                crossing_workspace_merge = new_ledger != cur_ledger
+                widening_visibility_merge = cur_scope != "ledger" and new_scope == "ledger"
+                has_explicit_period_label = isinstance(period_label, str) and bool(period_label.strip())
+                if has_explicit_period_label:
+                    canon_period_label = period_label.strip()
+                    if crossing_workspace_merge or widening_visibility_merge:
+                        ok_pl, clean_pl = validate_provenance_scalar("period", canon_period_label)
+                        canon_period_label = clean_pl if ok_pl else ""
+                elif period_end is not _UNSET:
+                    canon_period_label = str(canon_period_end)[:7] if canon_period_end else ""
+                    if crossing_workspace_merge or widening_visibility_merge:
+                        ok_pl, clean_pl = validate_provenance_scalar("period", canon_period_label)
+                        canon_period_label = clean_pl if ok_pl else ""
+                else:
+                    canon_period_label = canonical["period_label"]
+                canon_period_changed = (
+                    (period_start is not _UNSET and canon_period_start != canonical["period_start"])
+                    or (period_end is not _UNSET and canon_period_end != canonical["period_end"])
+                    or (
+                        (has_explicit_period_label or period_end is not _UNSET)
+                        and canon_period_label != canonical["period_label"]
+                    )
+                )
                 with self._guard_consumer_pins_conn(
                     conn,
                     sha256s=[sha],
@@ -4333,6 +5852,53 @@ class LibraryStore:
                     actor=clean_actor or "system",
                     now=now,
                 ):
+                    if (
+                        new_ledger == cur_ledger
+                        and cur_scope == "ledger"
+                        and new_scope == "ledger"
+                        and doc_uploader != canon_uploader
+                        and live_src_role == "owner"
+                        and clean_actor
+                    ):
+                        # Only within the SAME workspace: preserve owner provenance on the surviving
+                        # canonical copy so a non-owner editor who uploaded the duplicate cannot
+                        # subsequently privatize it. Across workspaces, preserve destination provenance.
+                        conn.execute(
+                            "UPDATE documents SET uploaded_by = ? WHERE document_id = ?",
+                            (clean_actor, canonical_id),
+                        )
+                        conn.execute(
+                            "UPDATE document_bindings SET uploaded_by = ? WHERE document_id = ? AND is_active = 1",
+                            (clean_actor, canonical_id),
+                        )
+                    if canon_period_changed:
+                        try:
+                            canon_prov = json.loads(canonical["provenance_json"] or "{}")
+                        except ValueError:
+                            canon_prov = {}
+                        if not isinstance(canon_prov, dict):
+                            canon_prov = {}
+                        canon_prov["period_locked"] = True
+                        canon_prov.pop("period", None)
+                        canon_meta = canon_prov.get("meta") if isinstance(canon_prov.get("meta"), dict) else None
+                        if canon_meta is not None:
+                            canon_meta.pop("period", None)
+                            if not canon_meta:
+                                canon_prov.pop("meta", None)
+                        conn.execute(
+                            """
+                            UPDATE documents
+                            SET period_start = ?, period_end = ?, period_label = ?, provenance_json = ?
+                            WHERE document_id = ?
+                            """,
+                            (
+                                canon_period_start,
+                                canon_period_end,
+                                canon_period_label,
+                                json.dumps(canon_prov, sort_keys=True),
+                                canonical_id,
+                            ),
+                        )
                     conn.execute(
                         "UPDATE OR IGNORE path_aliases SET document_id = ?, ledger_id = ? WHERE document_id = ?",
                         (canonical_id, new_ledger, document_id),
@@ -4353,6 +5919,16 @@ class LibraryStore:
                         placement_scope=placement_scope,
                         subaccount_ids=subaccount_ids,
                         source="manual",
+                        now=now,
+                    )
+                if should_audit_move:
+                    self._insert_moved_out_event_conn(
+                        conn,
+                        cur_ledger=cur_ledger,
+                        new_ledger=new_ledger,
+                        doc_row=doc_row,
+                        channel=str(record_move_audit_channel),
+                        actor=clean_actor or "system",
                         now=now,
                     )
                 refreshed = conn.execute("SELECT * FROM documents WHERE document_id = ?", (canonical_id,)).fetchone()
@@ -4378,43 +5954,127 @@ class LibraryStore:
                 raise ValueError(
                     f"Invalid period bounds: period_start ({new_period_start}) > period_end ({new_period_end})"
                 )
-            new_period_label = (
-                period_label.strip() if isinstance(period_label, str) and period_label.strip() else doc_row["period_label"]
-            )
+            has_explicit_period_label = isinstance(period_label, str) and bool(period_label.strip())
+            if has_explicit_period_label:
+                new_period_label = period_label.strip()
+            elif period_end is not _UNSET:
+                new_period_label = str(new_period_end)[:7] if new_period_end else ""
+            else:
+                new_period_label = doc_row["period_label"]
             try:
                 prov_obj = json.loads(doc_row["provenance_json"] or "{}")
             except ValueError:
                 prov_obj = {}
             if not isinstance(prov_obj, dict):
                 prov_obj = {}
+            moving_from_unmapped = str(doc_row["account_id"] or "").strip().lower().startswith("unmapped:")
+            crossing_workspace = new_ledger != cur_ledger
+            widening_visibility = cur_scope != "ledger" and new_scope == "ledger"
+            widening_non_quarantine = (not moving_from_unmapped) and widening_visibility
+            new_legacy_vault_path = doc_row["legacy_vault_path"]
+            new_ingest_run_id = doc_row["ingest_run_id"]
+            new_parent_doc_id = doc_row["parent_document_id"]
+            new_parent_sha256 = doc_row["parent_sha256"]
+            clear_parent_link = False
+            if new_parent_doc_id:
+                parent_row = conn.execute(
+                    """
+                    SELECT ledger_id, owner_scope, uploaded_by
+                    FROM document_bindings
+                    WHERE document_id = ? AND is_active = 1
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (new_parent_doc_id,),
+                ).fetchone()
+                if parent_row is None or str(parent_row["ledger_id"] or "").strip().lower() != new_ledger:
+                    clear_parent_link = True
+                else:
+                    p_scope = str(parent_row["owner_scope"] or "").strip().lower()
+                    p_up = str(parent_row["uploaded_by"] or "").strip().lower()
+                    if p_scope == "restricted" or new_scope == "ledger" and p_scope != "ledger" or new_scope == "private" and p_scope != "ledger" and p_up != str(new_uploaded_by or "").strip().lower():
+                        clear_parent_link = True
+            else:
+                # No active parent document (e.g. parent ZIP was purged and ON DELETE SET NULL
+                # cleared parent_document_id): never retain orphaned parent_sha256 or archive provenance.
+                clear_parent_link = True
+            if clear_parent_link:
+                new_parent_doc_id = None
+                new_parent_sha256 = None
+            if crossing_workspace or widening_visibility:
+                new_legacy_vault_path = ""
+                new_ingest_run_id = None
+                prov_obj = _filter_provenance_for_widening(
+                    prov_obj,
+                    keep_parent=not clear_parent_link,
+                    keep_quarantine_reason=False,
+                )
+                ok_p, clean_p = validate_provenance_scalar("provider", new_provider)
+                if not ok_p:
+                    acct_prov = str(acct_row["provider"] or "").strip().lower()
+                    ok_ap, clean_ap = validate_provenance_scalar("provider", acct_prov)
+                    new_provider = clean_ap.lower() if ok_ap else ""
+                else:
+                    new_provider = clean_p.lower()
+                ok_pl, clean_pl = validate_provenance_scalar("period", new_period_label)
+                new_period_label = clean_pl if ok_pl else ""
             period_changed = (
                 (period_start is not _UNSET and new_period_start != doc_row["period_start"])
                 or (period_end is not _UNSET and new_period_end != doc_row["period_end"])
-                or (isinstance(period_label, str) and period_label.strip() and new_period_label != doc_row["period_label"])
+                or (
+                    (has_explicit_period_label or period_end is not _UNSET)
+                    and new_period_label != doc_row["period_label"]
+                )
             )
             if period_changed:
                 prov_obj["period_locked"] = True
-                hist = prov_obj.get("period_repair_history")
-                if not isinstance(hist, list):
-                    hist = []
-                hist.append(
-                    {
-                        "at": now,
-                        "actor": clean_actor or "system",
-                        "old_start": doc_row["period_start"],
-                        "old_end": doc_row["period_end"],
-                        "old_label": doc_row["period_label"],
-                        "new_start": new_period_start,
-                        "new_end": new_period_end,
-                        "new_label": new_period_label,
-                    }
-                )
-                prov_obj["period_repair_history"] = hist[-20:]
+                # Remove stale provenance period labels whenever period changes.
+                prov_obj.pop("period", None)
+                meta_per = prov_obj.get("meta") if isinstance(prov_obj.get("meta"), dict) else None
+                if meta_per is not None:
+                    meta_per.pop("period", None)
+                    if not meta_per:
+                        prov_obj.pop("meta", None)
+                if not (crossing_workspace or widening_visibility):
+                    hist = prov_obj.get("period_repair_history")
+                    if not isinstance(hist, list):
+                        hist = []
+                    hist.append(
+                        {
+                            "at": now,
+                            "actor": clean_actor or "system",
+                            "old_start": doc_row["period_start"],
+                            "old_end": doc_row["period_end"],
+                            "old_label": doc_row["period_label"],
+                            "new_start": new_period_start,
+                            "new_end": new_period_end,
+                            "new_label": new_period_label,
+                        }
+                    )
+                    prov_obj["period_repair_history"] = hist[-20:]
             if isinstance(artifact_family, str) and artifact_family.strip():
                 prov_obj["family_locked"] = True
-            if new_account != doc_row["account_id"]:
+            if crossing_workspace or widening_non_quarantine:
+                prov_obj.pop("reclassified_from", None)
+                meta_rec = prov_obj.get("meta") if isinstance(prov_obj.get("meta"), dict) else None
+                if meta_rec is not None:
+                    meta_rec.pop("reclassified_from", None)
+            elif new_account != doc_row["account_id"]:
                 prov_obj.setdefault("reclassified_from", doc_row["account_id"])
-            moving_from_unmapped = str(doc_row["account_id"] or "").strip().lower().startswith("unmapped:")
+            if clear_parent_link:
+                for p_key in ("parent_document_id", "parent_sha256", "zip_member_path"):
+                    prov_obj.pop(p_key, None)
+                meta_p = prov_obj.get("meta") if isinstance(prov_obj.get("meta"), dict) else None
+                if meta_p is not None:
+                    for p_key in ("parent_document_id", "parent_sha256", "zip_member_path"):
+                        meta_p.pop(p_key, None)
+            if not new_account.lower().startswith("unmapped:"):
+                for q_key in ("quarantine_candidates", "quarantine_reason"):
+                    prov_obj.pop(q_key, None)
+                meta_q = prov_obj.get("meta") if isinstance(prov_obj.get("meta"), dict) else None
+                if meta_q is not None:
+                    for q_key in ("quarantine_candidates", "quarantine_reason"):
+                        meta_q.pop(q_key, None)
             if new_account != doc_row["account_id"] or new_ledger != doc_row["ledger_id"]:
                 conn.execute(
                     "DELETE FROM document_subaccounts WHERE ledger_id = ? AND document_id = ?",
@@ -4479,7 +6139,7 @@ class LibraryStore:
                         new_uploaded_by,
                         new_role,
                         json.dumps(eff_consumers),
-                        doc_row["ingest_run_id"],
+                        new_ingest_run_id,
                         now,
                         now,
                     ),
@@ -4488,7 +6148,8 @@ class LibraryStore:
                     """
                     UPDATE documents
                     SET ledger_id = ?, account_id = ?, owner_scope = ?, uploaded_by = ?, accounting_role = ?,
-                        artifact_family = ?, provider = ?, period_start = ?, period_end = ?, period_label = ?, provenance_json = ?
+                        artifact_family = ?, provider = ?, period_start = ?, period_end = ?, period_label = ?,
+                        provenance_json = ?, legacy_vault_path = ?, ingest_run_id = ?, parent_document_id = ?, parent_sha256 = ?
                     WHERE document_id = ?
                     """,
                     (
@@ -4503,6 +6164,10 @@ class LibraryStore:
                         new_period_end,
                         new_period_label,
                         new_prov_json,
+                        new_legacy_vault_path,
+                        new_ingest_run_id,
+                        new_parent_doc_id,
+                        new_parent_sha256,
                         document_id,
                     ),
                 )
@@ -4540,6 +6205,16 @@ class LibraryStore:
                     source="manual",
                     now=now,
                 )
+            if should_audit_move:
+                self._insert_moved_out_event_conn(
+                    conn,
+                    cur_ledger=cur_ledger,
+                    new_ledger=new_ledger,
+                    doc_row=doc_row,
+                    channel=str(record_move_audit_channel),
+                    actor=clean_actor or "system",
+                    now=now,
+                )
             updated = conn.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,)).fetchone()
             return self._row_to_doc(updated), False
 
@@ -4564,17 +6239,15 @@ class LibraryStore:
                   SELECT 1 FROM document_bindings b
                   WHERE b.document_id = d.document_id AND b.is_active = 1
               )
+            ORDER BY d.captured_at ASC, d.document_id ASC
         """
         params: list[Any] = [lid]
-        if clean_provider is not None:
-            sql += " AND LOWER(d.provider) = ?"
-            params.append(clean_provider)
-        sql += " ORDER BY d.captured_at ASC, d.document_id ASC"
 
         with self._read_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
         docs = [self._row_to_doc(r) for r in rows]
 
+        scanned = 0
         matched = 0
         reclassified = 0
         merged_count = 0
@@ -4583,27 +6256,32 @@ class LibraryStore:
         errors: list[dict[str, str]] = []
         items: list[dict[str, Any]] = []
 
+        from accounts_library.ingest import extract_document_routing_inputs
+
         for doc in docs:
-            clean_uploader = (doc.uploaded_by or "").strip()
-            if not clean_uploader:
-                still_unmapped += 1
-                continue
             try:
                 parsed_prov = json.loads(doc.provenance_json or "{}")
                 prov = parsed_prov if isinstance(parsed_prov, dict) else {}
             except ValueError:
                 prov = {}
-            rel_path = doc.legacy_vault_path or str(prov.get("relative_path") or "") or doc.filename
-            doc_provider = doc.provider or str(prov.get("provider") or "")
+            routing = extract_document_routing_inputs(doc, prov)
+            doc_provider = routing["provider"]
+            if clean_provider is not None and doc_provider.lower() != clean_provider:
+                continue
+            scanned += 1
+            clean_uploader = (doc.uploaded_by or "").strip()
+            if not clean_uploader:
+                still_unmapped += 1
+                continue
             res = catalog.match_file(
-                rel_path=rel_path,
-                filename=doc.filename,
+                rel_path=routing["rel_path"],
+                filename=routing["filename"],
                 provider=doc_provider,
-                rel=str(prov.get("rel") or ""),
-                artifact=str(prov.get("artifact_id") or prov.get("artifact") or ""),
-                kind=str(prov.get("kind") or ""),
-                doc_type=str(prov.get("doc_type") or ""),
-                owner=str(prov.get("owner") or ""),
+                rel=routing["rel"],
+                artifact=routing["artifact"],
+                kind=routing["kind"],
+                doc_type=routing["doc_type"],
+                owner=routing["owner"],
                 channel=doc.channel,
                 ledger_id=lid,
                 actor=doc.uploaded_by,
@@ -4644,6 +6322,8 @@ class LibraryStore:
                         provider=target_provider,
                         allowed_consumers=list(catalog.effective_consumers(acct)),
                         actor=doc.uploaded_by,
+                        expected_source_ledger_id=lid,
+                        require_unmapped_source=True,
                     )
                     reclassified += 1
                     if was_merged:
@@ -4659,7 +6339,7 @@ class LibraryStore:
             "dry_run": dry_run,
             "ledger_id": lid,
             "provider": clean_provider,
-            "scanned": len(docs),
+            "scanned": scanned,
             "matched": matched,
             "reclassified": reclassified,
             "merged": merged_count,
@@ -4692,11 +6372,43 @@ class LibraryStore:
                 force_reason=force_reason,
                 actor=actor,
             ):
+                self._clear_orphaned_parent_links_conn(conn, document_id)
                 cur = conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
                 if cur.rowcount == 0:
                     return False
                 conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (document_id,))
             return True
+
+    @staticmethod
+    def _clear_orphaned_parent_links_conn(conn: sqlite3.Connection, parent_document_id: str) -> None:
+        """Clear parent_sha256 and archive-parent provenance on children before deleting a parent document."""
+        children = conn.execute(
+            "SELECT document_id, provenance_json FROM documents WHERE parent_document_id = ?",
+            (parent_document_id,),
+        ).fetchall()
+        for ch in children:
+            raw_prov = ch["provenance_json"]
+            new_prov_json = raw_prov
+            if isinstance(raw_prov, str) and raw_prov.strip():
+                try:
+                    p_obj = json.loads(raw_prov)
+                except ValueError:
+                    p_obj = None
+                if isinstance(p_obj, dict):
+                    changed = False
+                    for container in (p_obj, p_obj.get("meta") if isinstance(p_obj.get("meta"), dict) else None):
+                        if not isinstance(container, dict):
+                            continue
+                        for p_key in ("parent_document_id", "parent_sha256", "zip_member_path"):
+                            if p_key in container:
+                                container.pop(p_key, None)
+                                changed = True
+                    if changed:
+                        new_prov_json = json.dumps(p_obj, sort_keys=True)
+            conn.execute(
+                "UPDATE documents SET parent_document_id = NULL, parent_sha256 = NULL, provenance_json = ? WHERE document_id = ?",
+                (new_prov_json, str(ch["document_id"])),
+            )
 
     # ------------------------------------------------------------------
     # Trash: reversible soft delete with a 30-day retention window
@@ -4726,12 +6438,23 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
         """Move a visible, mapped document into Trash by deactivating its binding (bytes and text are kept)."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         now = utc_now_iso()
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    who,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = conn.execute(
                 f"""
                 SELECT d.document_id, b.binding_id, b.ledger_id, b.account_id, b.source_sha256,
@@ -4747,6 +6470,17 @@ class LibraryStore:
                 raise FileNotFoundError(f"Document not found: {document_id}")
             if str(row["account_id"] or "").lower().startswith("unmapped:"):
                 raise PermissionError("Quarantined triage documents are discarded from Triage, not moved to Trash.")
+            if authorize_actor_ledger:
+                acct_row = conn.execute(
+                    "SELECT account_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                    (str(row["account_id"]), lid),
+                ).fetchone()
+                if acct_row is None:
+                    raise FileNotFoundError(f"Document not found: {document_id}")
+                try:
+                    self._require_account_writable_conn(acct_row, who)
+                except KeyError as exc:
+                    raise FileNotFoundError(f"Document not found: {document_id}") from exc
             if self._active_children_conn(conn, document_id) > 0:
                 raise PermissionError("Move the files inside this archive to Trash first.")
             # Trashing makes the document unreadable to internal consumers: a consumer pin blocks it.
@@ -4835,6 +6569,9 @@ class LibraryStore:
         ledger_id: str = DEFAULT_LEDGER_ID,
         account_id: str | None = None,
         limit: int = 200,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> list[tuple[DocumentRecord, dict[str, Any]]]:
         """List the caller-visible documents currently in Trash, most recently trashed first."""
         who = _normalize_person(person)
@@ -4846,7 +6583,16 @@ class LibraryStore:
             params.append(account_id)
         params.append(max(1, min(int(limit), 1000)))
         now = datetime.now(tz=UTC)
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
             rows = conn.execute(
                 f"""
                 SELECT d.*, t.trashed_at, t.trashed_by
@@ -4884,15 +6630,37 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> DocumentRecord:
         """Restore a caller-visible trashed document by reactivating the binding it was trashed from."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         now = utc_now_iso()
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    who,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = self._live_trash_row_conn(conn, who, document_id, lid)
             if row is None:
                 raise FileNotFoundError(f"Document not in Trash: {document_id}")
+            if authorize_actor_ledger:
+                acct_row = conn.execute(
+                    "SELECT account_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                    (str(row["trash_account_id"]), lid),
+                ).fetchone()
+                if acct_row is None:
+                    raise FileNotFoundError(f"Document not in Trash: {document_id}")
+                try:
+                    self._require_account_writable_conn(acct_row, who)
+                except KeyError as exc:
+                    raise FileNotFoundError(f"Document not in Trash: {document_id}") from exc
             clash = conn.execute(
                 """
                 SELECT document_id FROM document_bindings
@@ -4926,6 +6694,7 @@ class LibraryStore:
             conn.execute("DELETE FROM document_requirement_assignments WHERE document_id = ?", (document_id,))
             conn.execute("DELETE FROM document_subaccounts WHERE document_id = ?", (document_id,))
             conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
+            self._clear_orphaned_parent_links_conn(conn, document_id)
             conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
         # Bytes stay while any document, binding, alias or consumer pin still refers to them.
         still_referenced = conn.execute(
@@ -4952,14 +6721,36 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
         """Delete a caller-visible trashed document forever (refuses documents that are not in Trash)."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    who,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = self._live_trash_row_conn(conn, who, document_id, lid)
             if row is None:
                 raise FileNotFoundError(f"Document not in Trash: {document_id}")
+            if authorize_actor_ledger:
+                acct_row = conn.execute(
+                    "SELECT account_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                    (str(row["trash_account_id"]), lid),
+                ).fetchone()
+                if acct_row is None:
+                    raise FileNotFoundError(f"Document not in Trash: {document_id}")
+                try:
+                    self._require_account_writable_conn(acct_row, who)
+                except KeyError as exc:
+                    raise FileNotFoundError(f"Document not in Trash: {document_id}") from exc
             if self._active_children_conn(conn, document_id) > 0:
                 raise PermissionError("Files from this archive are back in the library; trash them first.")
             return self._purge_document_conn(conn, document_id)
@@ -5486,14 +7277,21 @@ class LibraryStore:
         period_label: str = "",
         document_count: int = 0,
         details: dict[str, Any] | None = None,
+        authorize_background_actor: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> CaptureEventRecord:
         now = utc_now_iso()
-        clean_actor, _ = _normalize_ingest_actor(actor)
+        clean_actor, is_system = _normalize_ingest_actor(actor)
         scope = _normalize_scope(owner_scope)
         lid = ledger_id.strip().lower()
         details_json = json.dumps(details or {}, sort_keys=True)
-        with self._tx() as conn:
+        with self._tx_or_conn(_conn) as conn:
             self._get_ledger_row(conn, lid)
+            if not is_system and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, clean_actor, lid, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
             cur = conn.execute(
                 """
                 INSERT INTO capture_events (
@@ -5539,6 +7337,9 @@ class LibraryStore:
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
         document_ids: Iterable[str] | None = None,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
         """Actor- and ledger-scoped requeue of failed WHX1 extraction jobs."""
         who = _normalize_person(person)
@@ -5549,6 +7350,14 @@ class LibraryStore:
             return {"requeued": 0, "document_ids": []}
         requeued_ids: list[str] = []
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    who,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             clauses = [
                 "j.kind = 'extract'",
                 "j.status = 'failed'",
@@ -5592,12 +7401,23 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        authorize_actor_ledger: bool = False,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
         """Custody-safe discard for caller-owned private unmapped:* triage documents with zero aliases/hints."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         now = utc_now_iso()
         with self._tx() as conn:
+            if authorize_actor_ledger:
+                self._require_ledger_editor_conn(
+                    conn,
+                    who,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = conn.execute(
                 f"""
                 SELECT d.document_id, d.source_sha256, d.provenance_json, b.binding_id, b.ledger_id,
@@ -6563,6 +8383,19 @@ class LibraryStore:
                     if isinstance(details, dict):
                         details.pop("checkpoint", None)
                         details.pop("prior_checkpoint", None)
+                        details.pop("source_root", None)
+                        if isinstance(details.get("error"), str) and details["error"].strip():
+                            details["error"] = _sanitize_shared_sync_error(details["error"])
+                        if isinstance(details.get("errors"), list):
+                            details["errors"] = [
+                                _sanitize_shared_sync_error(str(e))
+                                for e in details["errors"]
+                                if str(e or "").strip()
+                            ]
+                        elif isinstance(details.get("errors"), str) and details["errors"].strip():
+                            details["errors"] = _sanitize_shared_sync_error(details["errors"])
+                        if isinstance(details.get("reason"), str) and details["reason"].strip():
+                            details["reason"] = _sanitize_shared_sync_error(details["reason"])
                     item["details"] = details if isinstance(details, dict) else {}
                 except ValueError:
                     item["details"] = {}
@@ -6588,6 +8421,9 @@ class LibraryStore:
         period: str | None = None,
         covers: str | None = None,
         today: date | None = None,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> dict[str, Any] | None:
         """Return per-month document coverage, artifact family counts, and structured preview for one account.
 
@@ -6599,7 +8435,16 @@ class LibraryStore:
 
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
             acct = conn.execute(
                 f"SELECT * FROM accounts a WHERE a.account_id = ? AND a.ledger_id = ? AND {self._acct_scope_sql('a')}",
                 (account_id, lid, who),
@@ -6955,45 +8800,124 @@ class LibraryStore:
         account_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
-        cadence: str,
-        lag_months: int = 0,
+        cadence: str | None = None,
+        lag_months: int | None = None,
+        fetch_options: dict[str, Any] | None = None,
+        display_name: str | None = None,
+        institution: str | None = None,
+        channel: str | None = None,
+        status: str | None = None,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
-        """Update ONLY schedule fields (`close_cadence`, `lag_months`, `updated_at`) without clobbering other metadata."""
+        """Update schedule fields (`close_cadence`, `lag_months`) and optionally `fetch_options` and metadata without clobbering other fields."""
         clean_id = (account_id or "").strip()
         lid = ledger_id.strip().lower()
-        raw_cad = (cadence or "").strip().lower()
-        if raw_cad in ("ad_hoc", "none"):
-            norm_cad = "on_demand"
-        elif raw_cad in ("monthly", "quarterly", "annual", "on_demand"):
-            norm_cad = raw_cad
-        else:
-            raise ValueError(f"Invalid schedule cadence: {cadence!r}")
-        if isinstance(lag_months, bool) or not isinstance(lag_months, int) or not (0 <= lag_months <= 36):
-            raise ValueError(f"lag_months must be an integer between 0 and 36, got {lag_months!r}")
-        eff_lag = 0 if norm_cad == "on_demand" else lag_months
+        norm_cad: str | None = None
+        if cadence is not None:
+            raw_cad = (cadence or "").strip().lower()
+            if raw_cad in ("ad_hoc", "none"):
+                norm_cad = "on_demand"
+            elif raw_cad in ("monthly", "quarterly", "annual", "on_demand"):
+                norm_cad = raw_cad
+            else:
+                raise ValueError(f"Invalid schedule cadence: {cadence!r}")
+        if lag_months is not None:
+            if isinstance(lag_months, bool) or not isinstance(lag_months, int) or not (0 <= lag_months <= 36):
+                raise ValueError(f"lag_months must be an integer between 0 and 36, got {lag_months!r}")
+        clean_opts = sanitize_fetch_options(fetch_options) if fetch_options is not None else None
+        extra_sets: list[str] = []
+        extra_params: list[Any] = []
+        if display_name is not None:
+            clean_name = display_name.strip()
+            if not clean_name:
+                raise ValueError("display_name must not be empty.")
+            extra_sets.append("display_name = ?")
+            extra_params.append(clean_name)
+        if institution is not None:
+            clean_inst = institution.strip()
+            if not clean_inst:
+                raise ValueError("institution must not be empty.")
+            extra_sets.append("institution = ?")
+            extra_params.append(clean_inst)
+        if channel is not None:
+            clean_channel = validate_channel(channel)
+            extra_sets.append("channel = ?")
+            extra_params.append(clean_channel)
+        clean_status: str | None = None
+        if status is not None:
+            clean_status = status.strip().lower()
+            if clean_status not in VALID_ACCOUNT_STATUSES:
+                raise ValueError(
+                    f"Invalid account status: {status!r}; expected one of {sorted(VALID_ACCOUNT_STATUSES)}."
+                )
         now = utc_now_iso()
         with self._tx() as conn:
+            if actor is not None:
+                self._require_ledger_editor_conn(
+                    conn,
+                    actor,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = conn.execute(
-                "SELECT acquisition_cadence FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                "SELECT account_id, owner_scope, owner_person, created_by, close_cadence, lag_months, acquisition_cadence, fetch_profile_json, closed_on "
+                "FROM accounts WHERE account_id = ? AND ledger_id = ?",
                 (clean_id, lid),
             ).fetchone()
             if row is None:
                 raise KeyError(clean_id)
-            cur_acq = str(row["acquisition_cadence"] or "").strip().lower()
-            new_acq = cur_acq if cur_acq in ("daily", "archive_only") else norm_cad
+            if actor is not None:
+                self._require_account_writable_conn(row, actor)
+            set_clauses: list[str] = []
+            params: list[Any] = []
+            if norm_cad is not None:
+                eff_lag = 0 if norm_cad == "on_demand" else (
+                    lag_months if lag_months is not None else int(row["lag_months"] or 0)
+                )
+                cur_acq = str(row["acquisition_cadence"] or "").strip().lower()
+                new_acq = cur_acq if cur_acq in ("daily", "archive_only") else norm_cad
+                set_clauses.extend(["close_cadence = ?", "acquisition_cadence = ?", "lag_months = ?"])
+                params.extend([norm_cad, new_acq, eff_lag])
+            elif lag_months is not None:
+                live_raw_cad = str(row["close_cadence"] or "monthly").strip().lower()
+                eff_lag = 0 if live_raw_cad in ("on_demand", "ad_hoc", "none") else lag_months
+                set_clauses.append("lag_months = ?")
+                params.append(eff_lag)
+            if clean_opts is not None:
+                new_profile_json = merge_fetch_profile_options(
+                    str(row["fetch_profile_json"] or "{}"), clean_opts
+                )
+                set_clauses.append("fetch_profile_json = ?")
+                params.append(new_profile_json)
+            if extra_sets:
+                set_clauses.extend(extra_sets)
+                params.extend(extra_params)
+            if clean_status is not None:
+                set_clauses.append("status = ?")
+                params.append(clean_status)
+                if clean_status == "active":
+                    set_clauses.append("closed_on = NULL")
+                elif clean_status == "closed" and not row["closed_on"]:
+                    set_clauses.append("closed_on = ?")
+                    params.append(date.today().isoformat())
+            set_clauses.append("updated_at = ?")
+            params.extend([now, clean_id, lid])
             conn.execute(
-                """
-                UPDATE accounts
-                SET close_cadence = ?, acquisition_cadence = ?, lag_months = ?, updated_at = ?
-                WHERE account_id = ? AND ledger_id = ?
-                """,
-                (norm_cad, new_acq, eff_lag, now, clean_id, lid),
+                f"UPDATE accounts SET {', '.join(set_clauses)} WHERE account_id = ? AND ledger_id = ?",
+                params,
             )
             updated = conn.execute(
                 "SELECT * FROM accounts WHERE account_id = ? AND ledger_id = ?",
                 (clean_id, lid),
             ).fetchone()
-        return dict(updated) if updated is not None else {}
+        if updated is None:
+            return {}
+        out = dict(updated)
+        out["fetch_options"] = extract_fetch_options(out.get("fetch_profile_json"))
+        return out
 
     def update_account_metadata(
         self,
@@ -7002,9 +8926,13 @@ class LibraryStore:
         ledger_id: str = DEFAULT_LEDGER_ID,
         display_name: str | None = None,
         institution: str | None = None,
+        channel: str | None = None,
         status: str | None = None,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> dict[str, Any]:
-        """Update selected account metadata fields (`display_name`, `institution`, `status`) without clobbering others."""
+        """Update selected account metadata fields (`display_name`, `institution`, `channel`, `status`) without clobbering others."""
         clean_id = (account_id or "").strip()
         lid = ledger_id.strip().lower()
         updates: list[str] = []
@@ -7021,24 +8949,43 @@ class LibraryStore:
                 raise ValueError("institution must not be empty.")
             updates.append("institution = ?")
             params.append(clean_inst)
+        if channel is not None:
+            clean_channel = validate_channel(channel)
+            updates.append("channel = ?")
+            params.append(clean_channel)
+        clean_status: str | None = None
         if status is not None:
             clean_status = status.strip().lower()
             if clean_status not in VALID_ACCOUNT_STATUSES:
                 raise ValueError(
                     f"Invalid account status: {status!r}; expected one of {sorted(VALID_ACCOUNT_STATUSES)}."
                 )
-            updates.append("status = ?")
-            params.append(clean_status)
-            if clean_status == "active":
-                updates.append("closed_on = NULL")
         now = utc_now_iso()
         with self._tx() as conn:
+            if actor is not None:
+                self._require_ledger_editor_conn(
+                    conn,
+                    actor,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
             row = conn.execute(
                 "SELECT * FROM accounts WHERE account_id = ? AND ledger_id = ?",
                 (clean_id, lid),
             ).fetchone()
             if row is None:
                 raise KeyError(clean_id)
+            if actor is not None:
+                self._require_account_writable_conn(row, actor)
+            if clean_status is not None:
+                updates.append("status = ?")
+                params.append(clean_status)
+                if clean_status == "active":
+                    updates.append("closed_on = NULL")
+                elif clean_status == "closed" and not row["closed_on"]:
+                    updates.append("closed_on = ?")
+                    params.append(date.today().isoformat())
             if updates:
                 updates.append("updated_at = ?")
                 params.extend([now, clean_id, lid])
@@ -7053,17 +9000,143 @@ class LibraryStore:
                 return dict(updated) if updated is not None else {}
             return dict(row)
 
+    def delete_empty_account(
+        self,
+        account_id: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+    ) -> dict[str, Any]:
+        """Delete an account only when it has 0 documents, 0 trash, 0 active bindings, 0 pins, and 0 active Synci routes."""
+        clean_id = (account_id or "").strip()
+        lid = ledger_id.strip().lower()
+        if not clean_id or clean_id.lower().startswith("unmapped:"):
+            raise ValueError("Invalid account_id.")
+        with self._tx() as conn:
+            if actor is not None:
+                self._require_ledger_editor_conn(
+                    conn,
+                    actor,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                )
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                (clean_id, lid),
+            ).fetchone()
+            if row is None:
+                raise KeyError(clean_id)
+            if actor is not None:
+                self._require_account_writable_conn(row, actor)
+            active_bindings = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM document_bindings WHERE ledger_id = ? AND account_id = ? AND is_active = 1",
+                    (lid, clean_id),
+                ).fetchone()[0]
+            )
+            if active_bindings > 0:
+                raise AccountNotEmptyError(
+                    f"Cannot delete account: it still contains {active_bindings} document(s)."
+                )
+            trash_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM document_trash WHERE ledger_id = ? AND account_id = ?",
+                    (lid, clean_id),
+                ).fetchone()[0]
+            )
+            if trash_count > 0:
+                raise AccountNotEmptyError(
+                    f"Cannot delete account: it still has {trash_count} document(s) in Trash."
+                )
+            doc_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE ledger_id = ? AND account_id = ?",
+                    (lid, clean_id),
+                ).fetchone()[0]
+            )
+            if doc_count > 0:
+                raise AccountNotEmptyError(
+                    f"Cannot delete account: it still contains {doc_count} document(s)."
+                )
+            pin_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM document_bindings b
+                    JOIN consumer_pins p
+                      ON p.ledger_id = b.ledger_id AND p.source_sha256 = b.source_sha256
+                    WHERE b.ledger_id = ? AND b.account_id = ?
+                    """,
+                    (lid, clean_id),
+                ).fetchone()[0]
+            )
+            if pin_count > 0:
+                raise AccountNotEmptyError(
+                    f"Cannot delete account: it still has {pin_count} consumer pin(s)."
+                )
+            active_synci = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM ledger_synci_routes WHERE ledger_id = ? AND account_id = ? AND active = 1",
+                    (lid, clean_id),
+                ).fetchone()[0]
+            )
+            if active_synci > 0:
+                raise AccountNotEmptyError(
+                    "Cannot delete account: it is mapped to an active Synci bank route "
+                    "(remap or ignore it in Synci Open Banking → Map Banks first)."
+                )
+            # Preserve intentionally ignored (active=0) Synci routes while detaching the deleted account_id.
+            conn.execute(
+                "UPDATE ledger_synci_routes SET account_id = '' WHERE ledger_id = ? AND account_id = ? AND active = 0",
+                (lid, clean_id),
+            )
+            conn.execute(
+                "DELETE FROM document_bindings WHERE ledger_id = ? AND account_id = ? AND is_active = 0",
+                (lid, clean_id),
+            )
+            conn.execute("DELETE FROM routing_rules WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM account_legs WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM account_requirements WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute(
+                "DELETE FROM account_requirement_settings WHERE ledger_id = ? AND account_id = ?", (lid, clean_id)
+            )
+            conn.execute(
+                "DELETE FROM document_requirement_assignments WHERE ledger_id = ? AND account_id = ?", (lid, clean_id)
+            )
+            conn.execute("DELETE FROM account_subaccounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM document_subaccounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM coverage_marks WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM provider_sync_state WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            conn.execute("DELETE FROM accounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+        return {"deleted": True, "account_id": clean_id, "ledger_id": lid}
+
     def list_accounts(
         self,
         person: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
         as_of: date | None = None,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+        account_override: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         today_iso = (as_of or date.today()).isoformat()
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
             acct_rows = conn.execute(
                 f"""
                 SELECT a.*
@@ -7090,8 +9163,12 @@ class LibraryStore:
         accounts: list[dict[str, Any]] = []
         acct_by_id: dict[str, dict[str, Any]] = {}
         synci_close_ok: dict[str, bool] = {}
-        for r in acct_rows:
-            acct = dict(r)
+        base_accounts = [dict(r) for r in acct_rows]
+        if account_override is not None:
+            base_accounts = account_override(base_accounts)
+        for acct in base_accounts:
+            acct = dict(acct)
+            acct["fetch_options"] = extract_fetch_options(acct.get("fetch_profile_json"))
             aid = str(acct["account_id"])
             acct["document_count"] = 0
             acct["synci_count"] = 0
@@ -7221,6 +9298,22 @@ class LibraryStore:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
         if "reading_json" not in cols:
             conn.execute("ALTER TABLE documents ADD COLUMN reading_json TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _ensure_multiuser_columns(conn: sqlite3.Connection) -> None:
+        """Idempotently add multi-user identity columns on ``users`` (additive; ignored by older builds)."""
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        additions = (
+            ("issuer", "TEXT NOT NULL DEFAULT ''"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("default_ledger_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_ddl in additions:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_ddl}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_issuer_sub ON users(issuer, sub) WHERE sub != ''"
+        )
 
     @staticmethod
     def _scrub_event_account_counts(conn: sqlite3.Connection) -> None:
@@ -7691,6 +9784,18 @@ class LibraryStore:
                 f"SELECT 1 {_LIVE_TRASH_FROM_SQL} AND t.document_id = ? LIMIT 1", (document_id,)
             ).fetchone() is not None:
                 raise FileNotFoundError(f"Document is in Trash: {document_id}")
+            active_binding = conn.execute(
+                """
+                SELECT binding_id, ledger_id, account_id
+                FROM document_bindings
+                WHERE document_id = ? AND is_active = 1
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (document_id,),
+            ).fetchone()
+            if active_binding is None:
+                raise FileNotFoundError(f"Document has no active binding: {document_id}")
             row = conn.execute(
                 """
                 SELECT d.provenance_json
@@ -7853,13 +9958,72 @@ class LibraryStore:
         placement_scope: Any = _UNSET,
         subaccount_ids: Any = _UNSET,
         source: str = "manual",
-    ) -> None:
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+    ) -> DocumentRecord | None:
         """Atomically update a document's placement scope and/or sub-account assignments."""
         now = utc_now_iso()
+        lid = ledger_id.strip().lower()
+        clean_actor = (actor or "").strip().lower()
+        actor_group_set = (
+            {g.strip() for g in actor_groups if g and g.strip()} if actor_groups is not None else None
+        )
         with self._tx() as conn:
+            if clean_actor and clean_actor != "system":
+                ledger_row = self._get_ledger_row(conn, lid)
+                try:
+                    self._evaluate_ledger_access_conn(
+                        conn,
+                        ledger_row,
+                        clean_actor,
+                        actor_group_set,
+                        require_groups=require_ledger_groups,
+                        min_role="editor",
+                    )
+                except PermissionError as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
+                doc_row = conn.execute(
+                    "SELECT document_id, ledger_id, account_id, owner_scope, uploaded_by FROM documents WHERE document_id = ?",
+                    (document_id,),
+                ).fetchone()
+                if doc_row is None:
+                    raise FileNotFoundError(f"Document not found: {document_id}")
+                if conn.execute(
+                    f"SELECT 1 {_LIVE_TRASH_FROM_SQL} AND t.document_id = ? LIMIT 1", (document_id,)
+                ).fetchone() is not None:
+                    raise FileNotFoundError(f"Document is in Trash: {document_id}")
+                cur_lid = str(doc_row["ledger_id"] or DEFAULT_LEDGER_ID).strip().lower()
+                cur_acct = str(doc_row["account_id"] or "").strip()
+                if cur_lid != lid:
+                    raise PermissionError(
+                        f"forbidden_ledger: Document {document_id!r} moved out of ledger {lid!r}."
+                    )
+                if cur_acct != account_id:
+                    raise FileNotFoundError(
+                        f"Document {document_id!r} is no longer in account {account_id!r}."
+                    )
+                cur_scope = str(doc_row["owner_scope"] or "").strip().lower()
+                doc_uploader = str(doc_row["uploaded_by"] or "").strip().lower()
+                if cur_scope == "restricted":
+                    raise PermissionError("forbidden_scope: Cannot modify restricted document.")
+                if cur_scope == "private" and doc_uploader and doc_uploader != clean_actor:
+                    raise PermissionError("forbidden_scope: Cannot modify another member's private document.")
+                acct_row = conn.execute(
+                    "SELECT ledger_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if acct_row is None or str(acct_row["ledger_id"] or "").strip().lower() != lid:
+                    raise PermissionError(f"forbidden_account: Account {account_id!r} is not in ledger {lid!r}.")
+                if str(acct_row["owner_scope"] or "").strip().lower() == "private":
+                    acct_owner = str(acct_row["owner_person"] or acct_row["created_by"] or "").strip().lower()
+                    if acct_owner and acct_owner != clean_actor:
+                        raise PermissionError(
+                            "forbidden_account: Cannot modify another member's private account."
+                        )
             self._apply_document_placement_conn(
                 conn,
-                ledger_id=ledger_id,
+                ledger_id=lid,
                 account_id=account_id,
                 document_id=document_id,
                 placement_scope=placement_scope,
@@ -7867,6 +10031,11 @@ class LibraryStore:
                 source=source,
                 now=now,
             )
+            updated_row = conn.execute(
+                "SELECT * FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            return self._row_to_doc(updated_row) if updated_row is not None else None
 
     def document_subaccount_ids(
         self,
@@ -8776,6 +10945,9 @@ class LibraryStore:
         offset: int = 0,
         sort: str = "period",
         hide_archive_containers: bool = False,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> list[DocumentRecord]:
         """List bound documents, newest period first; ``sort="arrived"`` orders by when each was added.
 
@@ -8784,129 +10956,138 @@ class LibraryStore:
         """
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
-        params: list[Any] = [lid, who]
-        if hide_archive_containers:
-            clauses.append(f"NOT {self._visible_archive_container_sql()}")
-            params.append(who)
-        if leg_id is not None:
-            if not account_id:
-                return []
-            subs, placements = self.account_document_placement(who, account_id, ledger_id=lid)
-            want = leg_id.strip().lower()
-            unassigned = want in ("none", "shared")
-            ids: list[str] | None = None
-            if subs:
-                known_sub_ids = {s["subaccount_id"] for s in subs}
-                if unassigned:
-                    ids = [doc_id for doc_id, p in placements.items() if p["scope"] == "none"]
-                elif want.startswith("kind:"):
-                    want_kind = want[len("kind:") :].strip()
-                    kind_sub_ids = {
-                        s["subaccount_id"] for s in subs if str(s.get("kind") or "").strip().lower() == want_kind
-                    }
-                    if not want_kind or not kind_sub_ids:
-                        return []
-                    ids = [
-                        doc_id
-                        for doc_id, p in placements.items()
-                        if p["scope"] == "account" or any(sid in kind_sub_ids for sid in p["subaccount_ids"])
-                    ]
-                elif want not in known_sub_ids:
-                    return []
-                else:
-                    ids = [
-                        doc_id
-                        for doc_id, p in placements.items()
-                        if want in p["subaccount_ids"] or p["scope"] == "account"
-                    ]
-            else:
-                tags, doc_tags = self.account_document_tags(who, account_id, ledger_id=lid)
-                if tags:
-                    ids = [doc_id for doc_id, tag in doc_tags.items() if (tag or "") == ("" if unassigned else want)]
-                elif not unassigned:
-                    return []
-            if ids is not None:
-                if not ids:
-                    return []
-                if len(ids) <= _SQLITE_IN_CHUNK:
-                    clauses.append(f"d.document_id IN ({', '.join('?' for _ in ids)})")
-                    params.extend(ids)
-                else:
-                    chunk_clauses: list[str] = []
-                    for i in range(0, len(ids), _SQLITE_IN_CHUNK):
-                        chunk = ids[i : i + _SQLITE_IN_CHUNK]
-                        chunk_clauses.append(f"d.document_id IN ({', '.join('?' for _ in chunk)})")
-                        params.extend(chunk)
-                    clauses.append(f"({' OR '.join(chunk_clauses)})")
-        if scope_filter in ("ledger", "joint", "shared"):
-            clauses.append("b.owner_scope = 'ledger'")
-        elif scope_filter in ("private", "solo"):
-            clauses.append("b.owner_scope = 'private'")
-        if triage_only:
-            clauses.append("b.account_id LIKE 'unmapped:%'")
-        if failed_ocr_only:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.document_id AND j.kind = 'extract' AND j.status = 'failed')"
-            )
-        if account_id:
-            clauses.append("b.account_id = ?")
-            params.append(account_id)
-        if provider:
-            clauses.append("d.provider = ?")
-            params.append(provider)
-        if channel:
-            ch_norm = channel.strip().lower()
-            legacy_sf_push_sql = (
-                "(LOWER(d.channel) = 'push'"
-                " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.tool'), '')) = 'statement-fetch'"
-                " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.runner'), '')) NOT IN ('laptop', 'android')"
-                " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.target_kind'), '')) != 'android')"
-            )
-            android_acct_sql = (
-                "EXISTS (SELECT 1 FROM accounts a"
-                " WHERE a.account_id = b.account_id AND a.ledger_id = b.ledger_id"
-                " AND (LOWER(COALESCE(a.secondary_channel, '')) = 'android' OR LOWER(COALESCE(a.channel, '')) = 'android'))"
-            )
-            if ch_norm == "feeds":
-                clauses.append("LOWER(d.channel) != 'upload'")
-            elif ch_norm == "portal":
-                clauses.append("LOWER(d.channel) != 'synci' AND LOWER(d.artifact_family) != 'synci_capture'")
-            elif ch_norm == "android":
-                clauses.append(f"(LOWER(d.channel) = 'android' OR ({legacy_sf_push_sql} AND {android_acct_sql}))")
-            elif ch_norm in ("vnc", "statement-fetch"):
-                clauses.append(
-                    f"(LOWER(d.channel) IN ('vnc', 'statement-fetch') OR ({legacy_sf_push_sql} AND NOT {android_acct_sql}))"
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
                 )
-            elif ch_norm == "push":
-                clauses.append(f"(LOWER(d.channel) = 'push' AND NOT {legacy_sf_push_sql})")
-            else:
-                clauses.append("LOWER(d.channel) = ?")
-                params.append(ch_norm)
-        if artifact_family:
-            clauses.append("d.artifact_family = ?")
-            params.append(artifact_family)
-        if exclude_family:
-            clauses.append("d.artifact_family != ?")
-            params.append(exclude_family)
-        if period:
-            escaped = _escape_like(period) + "%"
-            clauses.append("(d.period_label LIKE ? ESCAPE '\\' OR d.period_end LIKE ? ESCAPE '\\')")
-            params.extend([escaped, escaped])
-        if covers is not None:
-            if not is_month_key(covers):
-                return []
-            clauses.append(_COVERS_MONTH_SQL)
-            params.extend([covers, covers, covers])
-        safe_limit = max(1, min(int(limit), 1000))
-        safe_offset = max(0, int(offset))
-        params.extend([safe_limit, safe_offset])
-        order_sql = (
-            "d.captured_at DESC, d.document_id DESC"
-            if sort == "arrived"
-            else "(d.period_end IS NULL OR d.period_end = '') ASC, d.period_end DESC, d.captured_at DESC, d.document_id DESC"
-        )
-        with self._read_conn() as conn:
+            clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
+            params: list[Any] = [lid, who]
+            if hide_archive_containers:
+                clauses.append(f"NOT {self._visible_archive_container_sql()}")
+                params.append(who)
+            if leg_id is not None:
+                if not account_id:
+                    return []
+                subs, placements = self.account_document_placement(who, account_id, ledger_id=lid)
+                want = leg_id.strip().lower()
+                unassigned = want in ("none", "shared")
+                ids: list[str] | None = None
+                if subs:
+                    known_sub_ids = {s["subaccount_id"] for s in subs}
+                    if unassigned:
+                        ids = [doc_id for doc_id, p in placements.items() if p["scope"] == "none"]
+                    elif want.startswith("kind:"):
+                        want_kind = want[len("kind:") :].strip()
+                        kind_sub_ids = {
+                            s["subaccount_id"] for s in subs if str(s.get("kind") or "").strip().lower() == want_kind
+                        }
+                        if not want_kind or not kind_sub_ids:
+                            return []
+                        ids = [
+                            doc_id
+                            for doc_id, p in placements.items()
+                            if p["scope"] == "account" or any(sid in kind_sub_ids for sid in p["subaccount_ids"])
+                        ]
+                    elif want not in known_sub_ids:
+                        return []
+                    else:
+                        ids = [
+                            doc_id
+                            for doc_id, p in placements.items()
+                            if want in p["subaccount_ids"] or p["scope"] == "account"
+                        ]
+                else:
+                    tags, doc_tags = self.account_document_tags(who, account_id, ledger_id=lid)
+                    if tags:
+                        ids = [doc_id for doc_id, tag in doc_tags.items() if (tag or "") == ("" if unassigned else want)]
+                    elif not unassigned:
+                        return []
+                if ids is not None:
+                    if not ids:
+                        return []
+                    if len(ids) <= _SQLITE_IN_CHUNK:
+                        clauses.append(f"d.document_id IN ({', '.join('?' for _ in ids)})")
+                        params.extend(ids)
+                    else:
+                        chunk_clauses: list[str] = []
+                        for i in range(0, len(ids), _SQLITE_IN_CHUNK):
+                            chunk = ids[i : i + _SQLITE_IN_CHUNK]
+                            chunk_clauses.append(f"d.document_id IN ({', '.join('?' for _ in chunk)})")
+                            params.extend(chunk)
+                        clauses.append(f"({' OR '.join(chunk_clauses)})")
+            if scope_filter in ("ledger", "joint", "shared"):
+                clauses.append("b.owner_scope = 'ledger'")
+            elif scope_filter in ("private", "solo"):
+                clauses.append("b.owner_scope = 'private'")
+            if triage_only:
+                clauses.append("b.account_id LIKE 'unmapped:%'")
+            if failed_ocr_only:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.document_id AND j.kind = 'extract' AND j.status = 'failed')"
+                )
+            if account_id:
+                clauses.append("b.account_id = ?")
+                params.append(account_id)
+            if provider:
+                clauses.append("d.provider = ?")
+                params.append(provider)
+            if channel:
+                ch_norm = channel.strip().lower()
+                legacy_sf_push_sql = (
+                    "(LOWER(d.channel) = 'push'"
+                    " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.tool'), '')) = 'statement-fetch'"
+                    " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.runner'), '')) NOT IN ('laptop', 'android')"
+                    " AND LOWER(COALESCE(json_extract(d.provenance_json, '$.target_kind'), '')) != 'android')"
+                )
+                android_acct_sql = (
+                    "EXISTS (SELECT 1 FROM accounts a"
+                    " WHERE a.account_id = b.account_id AND a.ledger_id = b.ledger_id"
+                    " AND (LOWER(COALESCE(a.secondary_channel, '')) = 'android' OR LOWER(COALESCE(a.channel, '')) = 'android'))"
+                )
+                if ch_norm == "feeds":
+                    clauses.append("LOWER(d.channel) != 'upload'")
+                elif ch_norm == "portal":
+                    clauses.append("LOWER(d.channel) != 'synci' AND LOWER(d.artifact_family) != 'synci_capture'")
+                elif ch_norm == "android":
+                    clauses.append(f"(LOWER(d.channel) = 'android' OR ({legacy_sf_push_sql} AND {android_acct_sql}))")
+                elif ch_norm in ("vnc", "statement-fetch"):
+                    clauses.append(
+                        f"(LOWER(d.channel) IN ('vnc', 'statement-fetch') OR ({legacy_sf_push_sql} AND NOT {android_acct_sql}))"
+                    )
+                elif ch_norm == "push":
+                    clauses.append(f"(LOWER(d.channel) = 'push' AND NOT {legacy_sf_push_sql})")
+                else:
+                    clauses.append("LOWER(d.channel) = ?")
+                    params.append(ch_norm)
+            if artifact_family:
+                clauses.append("d.artifact_family = ?")
+                params.append(artifact_family)
+            if exclude_family:
+                clauses.append("d.artifact_family != ?")
+                params.append(exclude_family)
+            if period:
+                escaped = _escape_like(period) + "%"
+                clauses.append("(d.period_label LIKE ? ESCAPE '\\' OR d.period_end LIKE ? ESCAPE '\\')")
+                params.extend([escaped, escaped])
+            if covers is not None:
+                if not is_month_key(covers):
+                    return []
+                clauses.append(_COVERS_MONTH_SQL)
+                params.extend([covers, covers, covers])
+            safe_limit = max(1, min(int(limit), 1000))
+            safe_offset = max(0, int(offset))
+            params.extend([safe_limit, safe_offset])
+            order_sql = (
+                "d.captured_at DESC, d.document_id DESC"
+                if sort == "arrived"
+                else "(d.period_end IS NULL OR d.period_end = '') ASC, d.period_end DESC, d.captured_at DESC, d.document_id DESC"
+            )
             rows = conn.execute(
                 f"""
                 SELECT d.* FROM documents d
@@ -8925,14 +11106,28 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str | None = None,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> DocumentRecord | None:
         who = _normalize_person(person)
         clauses = ["d.document_id = ?", self._binding_scope_sql("b")]
         params: list[Any] = [document_id, who]
+        lid: str | None = None
         if ledger_id is not None:
+            lid = ledger_id.strip().lower()
             clauses.append("b.ledger_id = ?")
-            params.append(ledger_id.strip().lower())
-        with self._read_conn() as conn:
+            params.append(lid)
+        with self.read_snapshot() as conn:
+            if lid is not None and (enforce_ledger_access or viewer_groups is not None or require_ledger_groups):
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
             row = conn.execute(
                 f"""
                 SELECT d.* FROM documents d
@@ -9004,9 +11199,19 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str | None = None,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> tuple[DocumentRecord, bytes] | None:
         """Authorize raw byte read strictly through the document's active binding (never by bare SHA)."""
-        doc = self.get_document(person, document_id, ledger_id=ledger_id)
+        doc = self.get_document(
+            person,
+            document_id,
+            ledger_id=ledger_id,
+            viewer_groups=viewer_groups,
+            require_ledger_groups=require_ledger_groups,
+            enforce_ledger_access=enforce_ledger_access,
+        )
         if doc is None:
             return None
         return doc, self.cas.get_bytes(doc.source_sha256)
@@ -9074,71 +11279,83 @@ class LibraryStore:
         highlight_start: str = "[",
         highlight_end: str = "]",
         hide_archive_containers: bool = False,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> list[SearchHit]:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         fts_expr = build_fts_query(query)
-        if not fts_expr:
-            return []
-        # Both indexes share one filter list; __LOC__ is the matched section's locator column.
-        clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
-        filter_params: list[Any] = [lid, who]
-        if hide_archive_containers:
-            clauses.append(f"NOT {self._visible_archive_container_sql()}")
-            filter_params.append(who)
-        if account_id:
-            clauses.append("b.account_id = ?")
-            filter_params.append(account_id)
-        if provider:
-            clauses.append("d.provider = ?")
-            filter_params.append(provider)
-        if artifact_family:
-            clauses.append("d.artifact_family = ?")
-            filter_params.append(artifact_family)
-        if covers is not None:
-            if not is_month_key(covers):
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
+            if not fts_expr:
                 return []
-            clauses.append(_COVERS_MONTH_SQL)
-            filter_params.extend([covers, covers, covers])
-        if exclude_synci:
-            clauses.append("d.artifact_family != 'synci_capture'")
-        else:
-            clauses.append(
-                f"""(
-                    d.artifact_family != 'synci_capture'
-                    OR __LOC__ != 'accounts'
-                    OR d.document_id = (
-                        SELECT d2.document_id
-                        FROM documents d2
-                        JOIN document_bindings b2 ON b2.document_id = d2.document_id AND b2.is_active = 1
-                        WHERE b2.ledger_id = b.ledger_id
-                          AND b2.account_id = b.account_id
-                          AND d2.artifact_family = 'synci_capture'
-                          AND {self._binding_scope_sql('b2')}
-                        ORDER BY (d2.period_end IS NULL OR d2.period_end = '') ASC,
-                                 d2.period_end DESC, d2.captured_at DESC, d2.document_id DESC
-                        LIMIT 1
-                    )
-                )"""
-            )
-            filter_params.append(who)
-        where = " AND ".join(clauses)
-        original_where = where.replace("__LOC__", "fts_chunks.locator")
-        english_where = where.replace("__LOC__", "s.locator")
-        # 101 lets a 100-hit caller detect that more matches exist.
-        safe_limit = max(1, min(int(limit), 101))
-        params: list[Any] = [
-            highlight_start,
-            highlight_end,
-            fts_expr,
-            *filter_params,
-            highlight_start,
-            highlight_end,
-            fts_expr,
-            *filter_params,
-            safe_limit,
-        ]
-        with self._read_conn() as conn:
+            # Both indexes share one filter list; __LOC__ is the matched section's locator column.
+            clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
+            filter_params: list[Any] = [lid, who]
+            if hide_archive_containers:
+                clauses.append(f"NOT {self._visible_archive_container_sql()}")
+                filter_params.append(who)
+            if account_id:
+                clauses.append("b.account_id = ?")
+                filter_params.append(account_id)
+            if provider:
+                clauses.append("d.provider = ?")
+                filter_params.append(provider)
+            if artifact_family:
+                clauses.append("d.artifact_family = ?")
+                filter_params.append(artifact_family)
+            if covers is not None:
+                if not is_month_key(covers):
+                    return []
+                clauses.append(_COVERS_MONTH_SQL)
+                filter_params.extend([covers, covers, covers])
+            if exclude_synci:
+                clauses.append("d.artifact_family != 'synci_capture'")
+            else:
+                clauses.append(
+                    f"""(
+                        d.artifact_family != 'synci_capture'
+                        OR __LOC__ != 'accounts'
+                        OR d.document_id = (
+                            SELECT d2.document_id
+                            FROM documents d2
+                            JOIN document_bindings b2 ON b2.document_id = d2.document_id AND b2.is_active = 1
+                            WHERE b2.ledger_id = b.ledger_id
+                              AND b2.account_id = b.account_id
+                              AND d2.artifact_family = 'synci_capture'
+                              AND {self._binding_scope_sql('b2')}
+                            ORDER BY (d2.period_end IS NULL OR d2.period_end = '') ASC,
+                                     d2.period_end DESC, d2.captured_at DESC, d2.document_id DESC
+                            LIMIT 1
+                        )
+                    )"""
+                )
+                filter_params.append(who)
+            where = " AND ".join(clauses)
+            original_where = where.replace("__LOC__", "fts_chunks.locator")
+            english_where = where.replace("__LOC__", "s.locator")
+            # 101 lets a 100-hit caller detect that more matches exist.
+            safe_limit = max(1, min(int(limit), 101))
+            params: list[Any] = [
+                highlight_start,
+                highlight_end,
+                fts_expr,
+                *filter_params,
+                highlight_start,
+                highlight_end,
+                fts_expr,
+                *filter_params,
+                safe_limit,
+            ]
             # The English index (machine translations of foreign sections) is searched with the same
             # query and filters; a section matching in both counts once with its best bm25. English
             # made for a different audience (the binding changed since) is not shown.
@@ -9340,6 +11557,9 @@ class LibraryStore:
         provider: str | None = None,
         account_id: str | None = None,
         limit: int = 50,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
     ) -> list[CaptureEventRecord]:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
@@ -9361,7 +11581,20 @@ class LibraryStore:
                 "))"
             )
             params.extend([clean_acct, clean_acct])
-        with self._read_conn() as conn:
+        with self._read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                lrow = self._get_ledger_row(conn, lid)
+                group_set = (
+                    {g.strip() for g in viewer_groups if g and g.strip()} if viewer_groups is not None else None
+                )
+                self._evaluate_ledger_access_conn(
+                    conn,
+                    lrow,
+                    who,
+                    group_set,
+                    require_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
             acct_meta: dict[str, tuple[str, str, str]] = {}
             for arow in conn.execute(
                 "SELECT account_id, ledger_id, owner_scope, owner_person, created_by FROM accounts"
@@ -9411,6 +11644,71 @@ class LibraryStore:
             if clean_acct and not _is_account_visible(clean_acct):
                 return []
 
+            synci_routes_by_conn: dict[str, dict[str, tuple[bool, str, str]]] = {}
+            for sr in conn.execute(
+                "SELECT connection_id, stream_key, active, owner_scope, account_id FROM ledger_synci_routes WHERE ledger_id = ?",
+                (lid,),
+            ).fetchall():
+                c_id = str(sr["connection_id"] or "").strip().lower()
+                sk = str(sr["stream_key"] or "").strip().lower()
+                if c_id and sk:
+                    synci_routes_by_conn.setdefault(c_id, {})[sk] = (
+                        bool(sr["active"]),
+                        str(sr["owner_scope"] or "").strip().lower(),
+                        str(sr["account_id"] or "").strip(),
+                    )
+            synci_slug_cids_by_conn: dict[str, dict[str, set[str]]] = {}
+            for cp_r in conn.execute(
+                "SELECT source_name, checkpoint_json FROM source_checkpoints WHERE ledger_id = ? AND source_name LIKE 'synci-conn:%'",
+                (lid,),
+            ).fetchall():
+                c_id = str(cp_r["source_name"] or "")[len("synci-conn:"):].strip().lower()
+                if not c_id:
+                    continue
+                try:
+                    live_cp = json.loads(cp_r["checkpoint_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(live_cp, dict):
+                    continue
+                slug_map = synci_slug_cids_by_conn.setdefault(c_id, {})
+                live_cs = live_cp.get("conn_slugs")
+                if isinstance(live_cs, dict):
+                    for k_cid, k_slug in live_cs.items():
+                        kc_l = str(k_cid or "").strip().lower()
+                        ks_l = str(k_slug or "").strip().lower()
+                        if kc_l and ks_l:
+                            slug_map.setdefault(ks_l, set()).add(kc_l)
+                live_hist = live_cp.get("slug_history")
+                if isinstance(live_hist, dict):
+                    for h_slug, h_cids in live_hist.items():
+                        hs_l = str(h_slug or "").strip().lower()
+                        if hs_l and isinstance(h_cids, list):
+                            for hc in h_cids:
+                                hc_l = str(hc or "").strip().lower()
+                                if hc_l:
+                                    slug_map.setdefault(hs_l, set()).add(hc_l)
+
+            def _synci_finding_allowed_for_conn(conn_id: str, f_slug: str, f_cid: str) -> bool:
+                conn_routes = synci_routes_by_conn.get(conn_id, {})
+                candidates = {c for c in (f_slug, f_cid) if c}
+                matched_keys = [k for k in candidates if k in conn_routes]
+                if len(matched_keys) != 1:
+                    return False
+                matched_key = matched_keys[0]
+                r_active, r_scope, r_aid = conn_routes[matched_key]
+                if (not r_active) or r_scope != "ledger" or (r_aid and not _is_account_visible(r_aid)):
+                    return False
+                # Match _is_synci_route_active_conn identity history check when matched via legacy slug.
+                if matched_key != f_cid:
+                    known_cids = synci_slug_cids_by_conn.get(conn_id, {}).get(matched_key, set())
+                    if f_cid:
+                        if known_cids - {f_cid}:
+                            return False
+                    elif len(known_cids) > 1:
+                        return False
+                return True
+
             cur = conn.execute(
                 f"SELECT * FROM capture_events WHERE {' AND '.join(clauses)} ORDER BY created_at DESC, id DESC",
                 params,
@@ -9433,10 +11731,127 @@ class LibraryStore:
                 details_json = r["details_json"]
                 reason = r["reason"]
                 row_acct = str(r["account_id"] or "").strip()
+                row_scope = str(r["owner_scope"] or "").strip().lower()
+                row_status = str(r["status"] or "").strip().lower()
+                row_actor = str(r["actor"] or "").strip().lower()
                 try:
                     parsed = json.loads(details_json or "{}")
                 except ValueError:
                     parsed = None
+                out_account_id = r["account_id"]
+                if row_scope == "ledger":
+                    # Redact legacy persisted unmapped alerts, moved_out audit events,
+                    # inactive/private Synci connection errors, and raw sync errors on read.
+                    ev_kind = str(parsed.get("kind") or "").strip().lower() if isinstance(parsed, dict) else ""
+                    if row_status == "unmapped_warning" or ev_kind == "synci_unmapped_stream":
+                        generic_unmapped = (
+                            "New Synci bank is not mapped yet — open Synci Open Banking → Map Banks to map or ignore it."
+                        )
+                        reason = generic_unmapped
+                        if isinstance(parsed, dict):
+                            for k in (
+                                "stream_key",
+                                "capture_id",
+                                "filename",
+                                "connection_id",
+                                "connection_slug",
+                                "synci_connection_id",
+                            ):
+                                parsed.pop(k, None)
+                            if "reason" in parsed:
+                                parsed["reason"] = generic_unmapped
+                            details_json = json.dumps(parsed, sort_keys=True)
+                        if str(out_account_id or "").strip().lower().startswith("unmapped:synci:"):
+                            out_account_id = str(r["provider"] or "synci")
+                    elif row_status == "moved_out":
+                        if isinstance(parsed, dict) and "target_ledger_id" in parsed:
+                            parsed.pop("target_ledger_id", None)
+                            details_json = json.dumps(parsed, sort_keys=True)
+                        if isinstance(reason, str) and " to workspace " in reason:
+                            reason = re.sub(r" to workspace \S+$", " to another workspace", reason)
+                    if ev_kind.startswith("synci_") and ev_kind != "synci_unmapped_stream" and isinstance(parsed, dict):
+                        if not bool(parsed.get("token_error")) and row_actor != who:
+                            f_slug = str(parsed.get("connection_slug") or parsed.get("stream_key") or "").strip().lower()
+                            f_cid = str(parsed.get("connection_id") or "").strip().lower()
+                            row_prov = str(r["provider"] or "").strip().lower()
+                            origin_cid = ""
+                            for cand in (row_actor, row_acct.lower(), row_prov):
+                                if cand.startswith("collector:synci-conn:"):
+                                    origin_cid = cand[len("collector:synci-conn:"):].strip().lower()
+                                    break
+                                if cand.startswith("synci-conn:"):
+                                    origin_cid = cand[len("synci-conn:"):].strip().lower()
+                                    break
+                            if re.fullmatch(r"token-\d+", f_slug):
+                                continue
+                            candidates = {c for c in (f_slug, f_cid) if c}
+                            if origin_cid:
+                                if not _synci_finding_allowed_for_conn(origin_cid, f_slug, f_cid):
+                                    continue
+                            elif not row_actor.startswith("collector:"):
+                                # Legacy/non-collector self-service findings without a connection ID:
+                                # require an active ledger-scoped visible route whose checkpoint identity
+                                # history agrees with f_cid, and never allow an inactive/private/ambiguous
+                                # match on any connection to leak through.
+                                matched_cids = [
+                                    c_id
+                                    for c_id, routes_map in synci_routes_by_conn.items()
+                                    if any(k in routes_map for k in candidates)
+                                ]
+                                if not matched_cids or any(
+                                    not _synci_finding_allowed_for_conn(c_id, f_slug, f_cid)
+                                    for c_id in matched_cids
+                                ):
+                                    continue
+                    if isinstance(parsed, dict):
+                        p_drop = False
+                        for drop_dk in ("source_root", "checkpoint", "prior_checkpoint"):
+                            if drop_dk in parsed:
+                                parsed.pop(drop_dk, None)
+                                p_drop = True
+                        if p_drop:
+                            details_json = json.dumps(parsed, sort_keys=True)
+                    if (
+                        row_status in ("error", "partial", "failed")
+                        and row_status != "unmapped_warning"
+                        and ev_kind != "synci_unmapped_stream"
+                        and (
+                            str(r["channel"] or "").strip().lower() in ("synci", "feed")
+                            or row_acct.startswith("synci-conn:")
+                            or ev_kind.startswith("synci_")
+                            or (isinstance(parsed, dict) and "run_id" in parsed)
+                        )
+                    ):
+                        if isinstance(parsed, dict):
+                            p_changed = False
+                            if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+                                safe_e = _sanitize_shared_sync_error(parsed["error"])
+                                if safe_e != parsed["error"]:
+                                    parsed["error"] = safe_e
+                                    p_changed = True
+                            if isinstance(parsed.get("errors"), list):
+                                safe_list = [
+                                    _sanitize_shared_sync_error(str(e))
+                                    for e in parsed["errors"]
+                                    if str(e or "").strip()
+                                ]
+                                if safe_list != parsed["errors"]:
+                                    parsed["errors"] = safe_list
+                                    p_changed = True
+                            elif isinstance(parsed.get("errors"), str) and parsed["errors"].strip():
+                                safe_es = _sanitize_shared_sync_error(parsed["errors"])
+                                if safe_es != parsed["errors"]:
+                                    parsed["errors"] = safe_es
+                                    p_changed = True
+                            if isinstance(parsed.get("reason"), str) and parsed["reason"].strip():
+                                safe_pr = _sanitize_shared_event_reason(parsed["reason"])
+                                if safe_pr != parsed["reason"]:
+                                    parsed["reason"] = safe_pr
+                                    p_changed = True
+                            if p_changed:
+                                details_json = json.dumps(parsed, sort_keys=True)
+                        if isinstance(reason, str) and reason.strip():
+                            reason = _sanitize_shared_event_reason(reason)
                 referenced_accounts = self._extract_event_account_ids(
                     row_acct, parsed if isinstance(parsed, dict) else None, acct_meta
                 )
@@ -9447,7 +11862,6 @@ class LibraryStore:
                     for k in _ACCOUNT_CHECK_KEYS:
                         parsed.pop(k, None)
                     details_json = json.dumps(parsed, sort_keys=True)
-                out_account_id = r["account_id"]
                 if clean_acct:
                     orig_accounts = (
                         parsed.get("accounts")
@@ -9645,7 +12059,17 @@ class LibraryStore:
                                     if isinstance(d, dict) and d.get("account_id")
                                 )
                             )
-                            out_account_id = doc_accts[0] if len(doc_accts) == 1 else f"unmapped:{r['provider']}:{who}"
+                            from accounts_library.catalog import quarantine_account_id
+
+                            out_account_id = (
+                                doc_accts[0]
+                                if len(doc_accts) == 1
+                                else quarantine_account_id(
+                                    str(r["provider"]),
+                                    who,
+                                    ledger_id=str(r["ledger_id"] or DEFAULT_LEDGER_ID),
+                                )
+                            )
                 out.append(
                     CaptureEventRecord(
                         id=int(r["id"]),
@@ -10658,6 +13082,136 @@ class LibraryStore:
                 classes.add(cls_slug)
         return channels, classes
 
+    @staticmethod
+    def _ledger_member_info(
+        conn: sqlite3.Connection,
+        ledger_id: str,
+        person: str,
+    ) -> tuple[bool, str | None, int]:
+        """Return ``(has_explicit_members, person_role_or_none, member_count)``."""
+        count_row = conn.execute(
+            "SELECT COUNT(*) AS n FROM ledger_members WHERE ledger_id = ?",
+            (ledger_id,),
+        ).fetchone()
+        member_count = int(count_row["n"]) if count_row is not None else 0
+        if member_count == 0:
+            return False, None, 0
+        role_row = conn.execute(
+            "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+            (ledger_id, person),
+        ).fetchone()
+        return True, (str(role_row["role"]) if role_row is not None else None), member_count
+
+    @staticmethod
+    def _is_user_suspended_conn(conn: sqlite3.Connection, person: str) -> bool:
+        row = conn.execute("SELECT status FROM users WHERE person_id = ?", (person,)).fetchone()
+        return row is not None and str(row["status"] or "active").lower() != "active"
+
+    def _evaluate_ledger_access_conn(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        person: str,
+        group_set: set[str] | None,
+        *,
+        require_groups: bool = True,
+        min_role: str = "viewer",
+    ) -> dict[str, Any]:
+        lid = str(row["ledger_id"])
+        clean_min_role = (min_role or "viewer").strip().lower()
+        if clean_min_role not in LEDGER_ROLE_RANK:
+            raise ValueError(f"Invalid min_role: {min_role!r}")
+        if self._is_user_suspended_conn(conn, person):
+            raise PermissionError(f"User {person!r} is suspended.")
+        if clean_min_role != "viewer" and str(row["status"] or "").strip().lower() != "active":
+            raise PermissionError(f"Ledger {lid!r} is not active.")
+        allowed_scopes = set(json.loads(row["allowed_scopes_json"]))
+        if not (allowed_scopes & ACCOUNT_OWNER_SCOPES):
+            raise PermissionError(f"Ledger {lid!r} does not permit human-readable scopes.")
+        required_group = str(row["required_group"] or "").strip()
+        is_acl_sentinel = required_group == ACL_REQUIRED_GROUP_SENTINEL
+        has_members, member_role, member_count = self._ledger_member_info(conn, lid, person)
+
+        if is_acl_sentinel or has_members:
+            if member_role is None:
+                raise PermissionError(f"Ledger {lid!r} is not accessible to {person!r}.")
+            if LEDGER_ROLE_RANK.get(member_role, 0) < LEDGER_ROLE_RANK[clean_min_role]:
+                raise PermissionError(f"Ledger {lid!r} requires role {clean_min_role!r}.")
+            # Optional Pocket ID group ceiling still applies on top of explicit membership.
+            if not is_acl_sentinel and required_group:
+                enforce_group = require_groups or (lid != DEFAULT_LEDGER_ID) or (group_set is not None)
+                if enforce_group and (group_set is None or required_group not in group_set):
+                    raise PermissionError(f"Ledger {lid!r} requires group {required_group!r}.")
+            effective_role = member_role
+        else:
+            enforce_group = require_groups or (lid != DEFAULT_LEDGER_ID) or (group_set is not None)
+            if enforce_group and required_group:
+                if group_set is None or required_group not in group_set:
+                    raise PermissionError(f"Ledger {lid!r} requires group {required_group!r}.")
+            effective_role = "owner"
+
+        return {
+            "ledger_id": lid,
+            "display_name": row["display_name"],
+            "allowed_scopes": sorted(allowed_scopes),
+            "required_group": required_group,
+            "consumers": json.loads(row["consumers_json"]),
+            "status": row["status"],
+            "role": effective_role,
+            "member_count": member_count,
+            "acl_managed": bool(is_acl_sentinel or has_members),
+        }
+
+    def _require_ledger_editor_conn(
+        self,
+        conn: sqlite3.Connection,
+        actor: str,
+        ledger_id: str,
+        *,
+        actor_groups: Iterable[str] | None = None,
+        require_groups: bool = False,
+        min_role: str = "editor",
+    ) -> dict[str, Any]:
+        """Transactionally re-verify human ledger editor access inside ``with self._tx()``."""
+        who = _normalize_person(actor)
+        lid = ledger_id.strip().lower()
+        row = conn.execute(
+            "SELECT * FROM ledgers WHERE ledger_id = ?",
+            (lid,),
+        ).fetchone()
+        if row is None or str(row["status"] or "") != "active":
+            raise PermissionError(f"forbidden_ledger: Ledger {lid!r} is not accessible to {who!r}.")
+        group_set = (
+            {str(g).strip() for g in actor_groups if str(g).strip()}
+            if actor_groups is not None
+            else None
+        )
+        try:
+            return self._evaluate_ledger_access_conn(
+                conn,
+                row,
+                who,
+                group_set,
+                require_groups=require_groups,
+                min_role=min_role,
+            )
+        except PermissionError as exc:
+            raise PermissionError(f"forbidden_ledger: {exc}") from exc
+
+    @staticmethod
+    def _require_account_writable_conn(acct_row: sqlite3.Row | dict[str, Any], actor: str) -> None:
+        """Transactionally re-verify that ``actor`` may view and mutate ``acct_row``."""
+        who = _normalize_person(actor)
+        scope = str(acct_row["owner_scope"] or "").strip().lower()
+        if scope == "ledger":
+            return
+        if scope == "private":
+            owner = str(acct_row["owner_person"] or acct_row["created_by"] or "").strip().lower()
+            if owner and owner == who:
+                return
+        # Fail closed with KeyError (404 not_found) so private/restricted account existence is never leaked.
+        raise KeyError(str(acct_row["account_id"]))
+
     def authorize_ledger_access(
         self,
         person: str,
@@ -10665,36 +13219,94 @@ class LibraryStore:
         groups: Iterable[str] | None = None,
         *,
         require_groups: bool = True,
+        min_role: str = "viewer",
     ) -> dict[str, Any]:
-        """Verify ``person`` (and ``groups``) may access ``ledger_id``.
+        """Verify ``person`` (and ``groups``) may access ``ledger_id`` with at least ``min_role``.
 
-        - Requires ``required_group in groups`` fail-closed whenever ``require_groups=True``
+        - Enforces ``ledger_members`` unconditionally for ACL-managed ledgers (``__al_acl__``
+          or any ledger with explicit member rows), even when ``require_groups=False``.
+        - Enforces Pocket ID ``required_group`` ceiling fail-closed whenever ``require_groups=True``
           (default), for any non-default ledger, or whenever ``groups`` is non-None.
         - Requires ``ledger`` or ``private`` in ``ledger.allowed_scopes``.
         """
-        _normalize_person(person)
+        who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        group_set = {g.strip() for g in groups if g and g.strip()} if groups is not None else None
+        with self.read_snapshot() as conn:
             row = self._get_ledger_row(conn, lid)
-            allowed_scopes = set(json.loads(row["allowed_scopes_json"]))
-            if not (allowed_scopes & ACCOUNT_OWNER_SCOPES):
-                raise PermissionError(f"Ledger {lid!r} does not permit human-readable scopes.")
-            required_group = str(row["required_group"] or "").strip()
-            enforce = require_groups or (lid != DEFAULT_LEDGER_ID) or (groups is not None)
-            if enforce and required_group:
-                group_set = {g.strip() for g in (groups or ()) if g and g.strip()}
-                if required_group not in group_set:
-                    raise PermissionError(
-                        f"Ledger {lid!r} requires group {required_group!r}."
-                    )
-            return {
-                "ledger_id": row["ledger_id"],
-                "display_name": row["display_name"],
-                "allowed_scopes": sorted(allowed_scopes),
-                "required_group": required_group,
-                "consumers": json.loads(row["consumers_json"]),
-                "status": row["status"],
-            }
+            return self._evaluate_ledger_access_conn(
+                conn,
+                row,
+                who,
+                group_set,
+                require_groups=require_groups,
+                min_role=min_role,
+            )
+
+    def _authorize_background_commit_conn(
+        self,
+        conn: sqlite3.Connection,
+        person: str,
+        ledger_id: str,
+        *,
+        min_role: str = "editor",
+    ) -> dict[str, Any]:
+        """Connection-scoped background write authorization check for use inside transactions."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        clean_min_role = (min_role or "editor").strip().lower()
+        if clean_min_role not in LEDGER_ROLE_RANK:
+            raise ValueError(f"Invalid min_role: {min_role!r}")
+        if self._is_user_suspended_conn(conn, who):
+            raise PermissionError(f"User {who!r} is suspended.")
+        row = self._get_ledger_row(conn, lid)
+        if clean_min_role != "viewer" and str(row["status"] or "").strip().lower() != "active":
+            raise PermissionError(f"Ledger {lid!r} is not active.")
+        allowed_scopes = set(json.loads(row["allowed_scopes_json"]))
+        if not (allowed_scopes & ACCOUNT_OWNER_SCOPES):
+            raise PermissionError(f"Ledger {lid!r} does not permit human-readable scopes.")
+        required_group = str(row["required_group"] or "").strip()
+        is_acl_sentinel = required_group == ACL_REQUIRED_GROUP_SENTINEL
+        has_members, member_role, member_count = self._ledger_member_info(conn, lid, who)
+        if is_acl_sentinel or has_members:
+            if member_role is None:
+                raise PermissionError(f"Ledger {lid!r} is not accessible to {who!r}.")
+            if LEDGER_ROLE_RANK.get(member_role, 0) < LEDGER_ROLE_RANK[clean_min_role]:
+                raise PermissionError(f"Ledger {lid!r} requires role {clean_min_role!r}.")
+            effective_role = member_role
+        else:
+            effective_role = "owner"
+        return {
+            "ledger_id": lid,
+            "display_name": row["display_name"],
+            "allowed_scopes": sorted(allowed_scopes),
+            "required_group": required_group,
+            "consumers": json.loads(row["consumers_json"]),
+            "status": row["status"],
+            "role": effective_role,
+            "member_count": member_count,
+            "acl_managed": bool(is_acl_sentinel or has_members),
+        }
+
+    def authorize_background_commit(
+        self,
+        person: str,
+        ledger_id: str,
+        *,
+        min_role: str = "editor",
+    ) -> dict[str, Any]:
+        """Re-check ledger write authorization in background callbacks without live OIDC groups.
+
+        - Fails closed if ``person`` is suspended or ``ledger_id`` does not exist / lacks
+          human-readable scopes.
+        - Enforces ``ledger_members`` role >= ``min_role`` for ACL-managed ledgers so
+          member removal or demotion to ``viewer`` immediately revokes in-flight VNC commits
+          and startup recovery.
+        - For group-managed ledgers (e.g. ``financial``, ``insurance``), relies on the OIDC
+          group check performed when the session started while still enforcing user suspension.
+        """
+        with self._read_conn() as conn:
+            return self._authorize_background_commit_conn(conn, person, ledger_id, min_role=min_role)
 
     def list_ledgers(
         self,
@@ -10703,34 +13315,1879 @@ class LibraryStore:
         *,
         require_groups: bool = True,
     ) -> list[dict[str, Any]]:
-        """Return ledgers visible to ``person`` given their ``groups``."""
-        _normalize_person(person)
-        group_set = {g.strip() for g in (groups or ()) if g and g.strip()} if groups is not None else None
+        """Return ledgers visible to ``person`` given their ``groups`` and memberships."""
+        who = _normalize_person(person)
+        group_set = {g.strip() for g in groups if g and g.strip()} if groups is not None else None
         out: list[dict[str, Any]] = []
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            if self._is_user_suspended_conn(conn, who):
+                return []
             rows = conn.execute(
                 "SELECT * FROM ledgers ORDER BY CASE WHEN ledger_id = 'financial' THEN 0 ELSE 1 END, ledger_id"
             ).fetchall()
             for row in rows:
-                lid = str(row["ledger_id"])
-                allowed_scopes = set(json.loads(row["allowed_scopes_json"]))
-                if not (allowed_scopes & ACCOUNT_OWNER_SCOPES):
+                try:
+                    item = self._evaluate_ledger_access_conn(
+                        conn,
+                        row,
+                        who,
+                        group_set,
+                        require_groups=require_groups,
+                        min_role="viewer",
+                    )
+                except PermissionError:
                     continue
-                required_group = str(row["required_group"] or "").strip()
-                enforce = require_groups or (lid != DEFAULT_LEDGER_ID) or (group_set is not None)
-                if enforce and required_group and (group_set is None or required_group not in group_set):
+                out.append(item)
+        return out
+
+    def ensure_personal_ledger(
+        self,
+        person: str,
+        *,
+        display_name: str = "Personal",
+    ) -> dict[str, Any]:
+        """Idempotently provision an isolated personal ledger for ``person``.
+
+        Uses ``ACL_REQUIRED_GROUP_SENTINEL`` (``__al_acl__``) as ``required_group`` so older
+        binaries fail closed on rollback, and sets ``consumers=[]`` so internal household
+        consumers can never read personal ledgers.
+        """
+        who = _normalize_person(person)
+        now = utc_now_iso()
+        with self._tx() as conn:
+            if self._is_user_suspended_conn(conn, who):
+                raise PermissionError(f"User {who!r} is suspended.")
+            urow = conn.execute(
+                "SELECT default_ledger_id FROM users WHERE person_id = ?",
+                (who,),
+            ).fetchone()
+            existing_default = str(urow["default_ledger_id"] or "").strip().lower() if urow is not None else ""
+            if existing_default:
+                lrow = conn.execute("SELECT * FROM ledgers WHERE ledger_id = ?", (existing_default,)).fetchone()
+                mrow = conn.execute(
+                    "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                    (existing_default, who),
+                ).fetchone()
+                if lrow is not None and mrow is not None:
+                    return self._evaluate_ledger_access_conn(
+                        conn, lrow, who, None, require_groups=False, min_role="viewer"
+                    )
+
+            # Check if the user already owns an ACL-managed ledger.
+            owned = conn.execute(
+                """
+                SELECT l.*
+                FROM ledgers l
+                JOIN ledger_members m ON m.ledger_id = l.ledger_id
+                WHERE m.person_id = ? AND m.role = 'owner' AND l.required_group = ?
+                ORDER BY l.ledger_id
+                LIMIT 1
+                """,
+                (who, ACL_REQUIRED_GROUP_SENTINEL),
+            ).fetchone()
+            if owned is not None:
+                lid = str(owned["ledger_id"])
+                conn.execute(
+                    """
+                    INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                    VALUES (?, '', '', '', 'active', ?, ?)
+                    ON CONFLICT(person_id) DO UPDATE SET
+                        default_ledger_id = CASE WHEN users.default_ledger_id = '' THEN excluded.default_ledger_id ELSE users.default_ledger_id END,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (who, lid, now),
+                )
+                return self._evaluate_ledger_access_conn(
+                    conn, owned, who, None, require_groups=False, min_role="viewer"
+                )
+
+            slug_base = re.sub(r"[^a-z0-9_-]+", "-", who).strip("-_") or "user"
+            candidate = f"personal-{slug_base}"[:56].rstrip("-_")
+            lid = candidate
+            suffix = 1
+            while conn.execute("SELECT 1 FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone() is not None:
+                lid = f"{candidate[:48]}-{suffix}"
+                suffix += 1
+
+            clean_name = (display_name or "Personal").strip()[:80] or "Personal"
+            self._upsert_ledger_conn(
+                conn,
+                ledger_id=lid,
+                display_name=clean_name,
+                allowed_scopes=("ledger", "private"),
+                required_group=ACL_REQUIRED_GROUP_SENTINEL,
+                consumers=(),
+                status="active",
+                now=now,
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
+                VALUES (?, ?, 'owner', 'system', ?)
+                """,
+                (lid, who, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                VALUES (?, '', '', '', 'active', ?, ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    default_ledger_id = excluded.default_ledger_id,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (who, lid, now),
+            )
+            created_row = self._get_ledger_row(conn, lid)
+            return self._evaluate_ledger_access_conn(
+                conn, created_row, who, None, require_groups=False, min_role="viewer"
+            )
+
+    def resolve_default_ledger(
+        self,
+        person: str,
+        groups: Iterable[str] | None = None,
+        *,
+        require_groups: bool = True,
+        auto_provision: bool = False,
+    ) -> str | None:
+        """Return the caller's best default ledger ID, optionally provisioning a personal ledger."""
+        ledgers = self.list_ledgers(person, groups, require_groups=require_groups)
+        if not ledgers and auto_provision:
+            created = self.ensure_personal_ledger(person)
+            return str(created["ledger_id"])
+        if not ledgers:
+            return None
+        who = _normalize_person(person)
+        user_row = self.get_user(who)
+        preferred = str((user_row or {}).get("default_ledger_id") or "").strip().lower()
+        visible_ids = [str(item["ledger_id"]) for item in ledgers]
+        if preferred and preferred in visible_ids:
+            return preferred
+        if DEFAULT_LEDGER_ID in visible_ids:
+            return DEFAULT_LEDGER_ID
+        return visible_ids[0]
+
+    def set_default_ledger(
+        self,
+        person: str,
+        ledger_id: str,
+        groups: Iterable[str] | None = None,
+        *,
+        require_groups: bool = True,
+    ) -> dict[str, Any]:
+        """Set ``person``'s preferred default ledger after verifying read access."""
+        who = _normalize_person(person)
+        lid = (ledger_id or "").strip().lower()
+        info = self.authorize_ledger_access(
+            who, lid, groups, require_groups=require_groups, min_role="viewer"
+        )
+        now = utc_now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (person_id, sub, issuer, display_name, status, default_ledger_id, last_seen_at)
+                VALUES (?, '', '', '', 'active', ?, ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    default_ledger_id = excluded.default_ledger_id,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (who, lid, now),
+            )
+        return info
+
+    def create_personal_ledger(
+        self,
+        person: str,
+        *,
+        display_name: str,
+        ledger_id: str | None = None,
+        max_owned: int = 10,
+    ) -> dict[str, Any]:
+        """Create a new ACL-managed ledger owned by ``person`` (never granted to internal consumers)."""
+        who = _normalize_person(person)
+        clean_name = (display_name or "").strip()
+        if not clean_name or len(clean_name) > 80:
+            raise ValueError("display_name must be 1..80 characters.")
+        now = utc_now_iso()
+        with self._tx() as conn:
+            if self._is_user_suspended_conn(conn, who):
+                raise PermissionError(f"User {who!r} is suspended.")
+            owned_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM ledger_members WHERE person_id = ? AND role = 'owner'",
+                    (who,),
+                ).fetchone()[0]
+            )
+            if owned_count >= max_owned:
+                raise PermissionError(f"Ledger limit ({max_owned}) reached.")
+
+            if ledger_id is not None and ledger_id.strip():
+                lid = ledger_id.strip().lower()
+                if not re.fullmatch(r"^[a-z0-9][a-z0-9_-]{0,63}$", lid):
+                    raise ValueError("Invalid ledger_id slug.")
+                if lid in (DEFAULT_LEDGER_ID, "default", "all", "system"):
+                    raise ValueError("Reserved ledger_id.")
+                if conn.execute("SELECT 1 FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone() is not None:
+                    raise PermissionError("ledger_unavailable")
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-") or "workspace"
+                base = f"{re.sub(r'[^a-z0-9]+', '-', who).strip('-')[:20]}-{slug}"[:52].rstrip("-")
+                lid = base
+                suffix = 1
+                while conn.execute("SELECT 1 FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone() is not None:
+                    lid = f"{base[:44]}-{suffix}"
+                    suffix += 1
+
+            self._upsert_ledger_conn(
+                conn,
+                ledger_id=lid,
+                display_name=clean_name,
+                allowed_scopes=("ledger", "private"),
+                required_group=ACL_REQUIRED_GROUP_SENTINEL,
+                consumers=(),
+                status="active",
+                now=now,
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
+                VALUES (?, ?, 'owner', ?, ?)
+                """,
+                (lid, who, who, now),
+            )
+            row = self._get_ledger_row(conn, lid)
+            return self._evaluate_ledger_access_conn(
+                conn, row, who, None, require_groups=False, min_role="viewer"
+            )
+
+    def update_ledger_display_name(
+        self,
+        ledger_id: str,
+        display_name: str,
+        *,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+    ) -> dict[str, Any]:
+        lid = ledger_id.strip().lower()
+        clean_name = (display_name or "").strip()
+        if not clean_name or len(clean_name) > 80:
+            raise ValueError("display_name must be 1..80 characters.")
+        now = utc_now_iso()
+        with self._tx() as conn:
+            if actor is not None:
+                self._require_ledger_editor_conn(
+                    conn,
+                    actor,
+                    lid,
+                    actor_groups=actor_groups,
+                    require_groups=require_ledger_groups,
+                    min_role="owner",
+                )
+            self._get_ledger_row(conn, lid)
+            conn.execute(
+                "UPDATE ledgers SET display_name = ?, updated_at = ? WHERE ledger_id = ?",
+                (clean_name, now, lid),
+            )
+            row = self._get_ledger_row(conn, lid)
+            return {
+                "ledger_id": str(row["ledger_id"]),
+                "display_name": str(row["display_name"]),
+                "status": str(row["status"]),
+            }
+
+    @staticmethod
+    def _is_personal_deletable_ledger_row(row: sqlite3.Row) -> bool:
+        lid = str(row["ledger_id"] or "").strip().lower()
+        if not lid or lid == DEFAULT_LEDGER_ID:
+            return False
+        if str(row["required_group"] or "").strip() != ACL_REQUIRED_GROUP_SENTINEL:
+            return False
+        try:
+            consumers = json.loads(str(row["consumers_json"] or "[]"))
+        except Exception:
+            consumers = ["_invalid"]
+        return not bool(consumers)
+
+    @staticmethod
+    def _ledger_content_counts_conn(conn: sqlite3.Connection, lid: str) -> dict[str, int]:
+        return {
+            "accounts": int(conn.execute("SELECT COUNT(*) FROM accounts WHERE ledger_id = ?", (lid,)).fetchone()[0]),
+            "documents": int(conn.execute("SELECT COUNT(*) FROM documents WHERE ledger_id = ?", (lid,)).fetchone()[0]),
+            "bindings": int(conn.execute("SELECT COUNT(*) FROM document_bindings WHERE ledger_id = ?", (lid,)).fetchone()[0]),
+            "trash": int(conn.execute("SELECT COUNT(*) FROM document_trash WHERE ledger_id = ?", (lid,)).fetchone()[0]),
+            "pins": int(conn.execute("SELECT COUNT(*) FROM consumer_pins WHERE ledger_id = ?", (lid,)).fetchone()[0]),
+            "synci_connections": int(
+                conn.execute("SELECT COUNT(*) FROM ledger_synci_connections WHERE ledger_id = ?", (lid,)).fetchone()[0]
+            ),
+        }
+
+    def ledger_delete_eligibility(self, ledger_id: str) -> tuple[bool, bool]:
+        """Return ``(can_delete_policy, is_empty)`` for ``ledger_id``."""
+        lid = (ledger_id or "").strip().lower()
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT * FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+            if row is None or not self._is_personal_deletable_ledger_row(row):
+                return False, False
+            counts = self._ledger_content_counts_conn(conn, lid)
+            return True, sum(counts.values()) == 0
+
+    def is_ledger_empty(self, ledger_id: str) -> bool:
+        lid = (ledger_id or "").strip().lower()
+        with self._read_conn() as conn:
+            counts = self._ledger_content_counts_conn(conn, lid)
+            return sum(counts.values()) == 0
+
+    def delete_empty_ledger(
+        self,
+        ledger_id: str,
+        actor: str,
+        groups: Iterable[str] | None = None,
+        *,
+        require_groups: bool = True,
+    ) -> dict[str, Any]:
+        """Delete an empty personal ACL-managed ledger owned by ``actor`` (never the caller's last ledger)."""
+        who = _normalize_person(actor)
+        lid = (ledger_id or "").strip().lower()
+        group_set = {g.strip() for g in groups if g and g.strip()} if groups is not None else None
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+            if row is None:
+                raise KeyError(lid)
+            self._evaluate_ledger_access_conn(
+                conn, row, who, group_set, require_groups=require_groups, min_role="owner"
+            )
+            if not self._is_personal_deletable_ledger_row(row):
+                raise PermissionError("Only personal ACL-managed workspaces without consumers can be deleted.")
+            all_rows = conn.execute("SELECT * FROM ledgers").fetchall()
+            visible_count = 0
+            for cand in all_rows:
+                try:
+                    self._evaluate_ledger_access_conn(
+                        conn, cand, who, group_set, require_groups=require_groups, min_role="viewer"
+                    )
+                    visible_count += 1
+                except PermissionError:
                     continue
+            if visible_count <= 1:
+                raise PermissionError("Cannot delete your only accessible workspace.")
+
+            counts = self._ledger_content_counts_conn(conn, lid)
+            if sum(counts.values()) > 0:
+                raise LedgerNotEmptyError(
+                    f"Workspace is not empty ({counts['accounts']} account(s), {counts['documents']} document(s), "
+                    f"{counts['trash']} trashed, {counts['synci_connections']} Synci connection(s))."
+                )
+
+            # Clean auxiliary tables referencing ledger_id before deleting the ledger row.
+            for tbl in (
+                "source_checkpoints",
+                "routing_rules",
+                "path_aliases",
+                "capture_events",
+                "ingest_runs",
+                "coverage_marks",
+                "provider_sync_state",
+                "observed_portal_providers",
+                "observed_portal_artifacts",
+                "pending_fetch_windows",
+                "account_legs",
+                "account_requirements",
+                "account_requirement_settings",
+                "document_requirement_assignments",
+                "account_subaccounts",
+                "document_subaccounts",
+                "consumer_pin_overrides",
+            ):
+                conn.execute(f"DELETE FROM {tbl} WHERE ledger_id = ?", (lid,))
+
+            conn.execute("UPDATE users SET default_ledger_id = '' WHERE default_ledger_id = ?", (lid,))
+            conn.execute("DELETE FROM ledgers WHERE ledger_id = ?", (lid,))
+            return {
+                "deleted": True,
+                "ledger_id": lid,
+                "display_name": str(row["display_name"]),
+            }
+
+    def _insert_moved_out_event_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        cur_ledger: str,
+        new_ledger: str,  # noqa: ARG002  (intentionally omitted from shared source-workspace audit event)
+        doc_row: sqlite3.Row,
+        channel: str,
+        actor: str,
+        now: str,
+    ) -> None:
+        clean_actor, _ = _normalize_ingest_actor(actor)
+        details_json = json.dumps(
+            {"document_id": str(doc_row["document_id"])},
+            sort_keys=True,
+        )
+        conn.execute(
+            """
+            INSERT INTO capture_events (
+                ledger_id, account_id, provider, channel, actor, owner_scope, status,
+                reason, period_label, document_count, details_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'ledger', 'moved_out', ?, '', 1, ?, ?)
+            """,
+            (
+                cur_ledger,
+                str(doc_row["account_id"] or ""),
+                str(doc_row["provider"] or "manual"),
+                channel,
+                clean_actor,
+                f"Moved {doc_row['filename']} to another workspace",
+                details_json,
+                now,
+            ),
+        )
+
+    def _ledger_has_other_members_conn(self, conn: sqlite3.Connection, lid: str, who: str) -> bool:
+        lrow = conn.execute("SELECT required_group FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+        if lrow is None:
+            return True
+        has_members, _, member_count = self._ledger_member_info(conn, lid, who)
+        if has_members:
+            other = conn.execute(
+                "SELECT 1 FROM ledger_members WHERE ledger_id = ? AND person_id != ? LIMIT 1",
+                (lid, who),
+            ).fetchone()
+            return other is not None
+        if str(lrow["required_group"] or "").strip() != ACL_REQUIRED_GROUP_SENTINEL:
+            return True
+        return member_count > 1
+
+    def ledger_has_other_members(self, ledger_id: str, person: str) -> bool:
+        """True if anyone besides ``person`` can read ``owner_scope='ledger'`` items in ``ledger_id``."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        with self._read_conn() as conn:
+            return self._ledger_has_other_members_conn(conn, lid, who)
+
+    def list_ledger_members(self, ledger_id: str) -> list[dict[str, Any]]:
+        lid = ledger_id.strip().lower()
+        with self._read_conn() as conn:
+            self._get_ledger_row(conn, lid)
+            rows = conn.execute(
+                """
+                SELECT m.person_id, m.role, m.granted_by, m.granted_at,
+                       COALESCE(u.display_name, '') AS display_name
+                FROM ledger_members m
+                LEFT JOIN users u ON u.person_id = m.person_id
+                WHERE m.ledger_id = ?
+                ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, m.person_id
+                """,
+                (lid,),
+            ).fetchall()
+            return [
+                {
+                    "person_id": str(r["person_id"]),
+                    "display_name": str(r["display_name"] or r["person_id"]),
+                    "role": str(r["role"]),
+                    "granted_by": str(r["granted_by"] or ""),
+                    "granted_at": str(r["granted_at"] or ""),
+                }
+                for r in rows
+            ]
+
+    def set_ledger_member(
+        self,
+        ledger_id: str,
+        person_id: str,
+        role: str,
+        *,
+        granted_by: str,
+        require_existing: bool = False,
+        allow_group_managed: bool = True,
+    ) -> dict[str, Any]:
+        lid = ledger_id.strip().lower()
+        who = _normalize_person(person_id)
+        clean_role = (role or "").strip().lower()
+        if clean_role not in VALID_LEDGER_ROLES:
+            raise ValueError(f"Invalid role: {role!r}")
+        now = utc_now_iso()
+        with self._tx() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            req_group = str(lrow["required_group"] or "").strip()
+            if not allow_group_managed and req_group != ACL_REQUIRED_GROUP_SENTINEL:
+                raise PermissionError("group_managed_ledger")
+            clean_granter = (granted_by or "").strip().lower()
+            if clean_granter and clean_granter != "system":
+                if self._is_user_suspended_conn(conn, clean_granter):
+                    raise PermissionError(f"User {clean_granter!r} is suspended.")
+                g_has_members, g_role, _ = self._ledger_member_info(conn, lid, clean_granter)
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or g_has_members:
+                    if g_role != "owner":
+                        raise PermissionError(f"Actor {clean_granter!r} is not an owner of ledger {lid!r}.")
+            existing = conn.execute(
+                "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                (lid, who),
+            ).fetchone()
+            if require_existing and existing is None:
+                raise KeyError(who)
+            demoted_owner = existing is not None and str(existing["role"]) == "owner" and clean_role != "owner"
+            if demoted_owner:
+                owners = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ledger_members WHERE ledger_id = ? AND role = 'owner'",
+                        (lid,),
+                    ).fetchone()[0]
+                )
+                if owners <= 1:
+                    raise ValueError("cannot_demote_last_owner")
+            conn.execute(
+                """
+                INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(ledger_id, person_id) DO UPDATE SET
+                    role = excluded.role,
+                    granted_by = excluded.granted_by,
+                    granted_at = excluded.granted_at
+                """,
+                (lid, who, clean_role, (granted_by or "").strip().lower(), now),
+            )
+            if demoted_owner:
+                # Revoke pending invites created by a demoted owner so they cannot self-restore
+                # owner access using an outstanding link.
+                conn.execute(
+                    """
+                    UPDATE ledger_invites
+                    SET revoked_at = ?
+                    WHERE ledger_id = ? AND LOWER(created_by) = ? AND redeemed_at = '' AND revoked_at = ''
+                    """,
+                    (now, lid, who),
+                )
+            return {
+                "ledger_id": lid,
+                "person_id": who,
+                "role": clean_role,
+                "granted_by": (granted_by or "").strip().lower(),
+                "granted_at": now,
+            }
+
+    def remove_ledger_member(
+        self,
+        ledger_id: str,
+        person_id: str,
+        *,
+        allow_group_managed: bool = True,
+        actor: str | None = None,
+    ) -> bool:
+        lid = ledger_id.strip().lower()
+        who = _normalize_person(person_id)
+        clean_actor = _normalize_person(actor) if actor is not None else None
+        updated_by = clean_actor if clean_actor is not None else who
+        now = utc_now_iso()
+        with self._tx() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            req_group = str(lrow["required_group"] or "").strip()
+            if not allow_group_managed and req_group != ACL_REQUIRED_GROUP_SENTINEL:
+                raise PermissionError("group_managed_ledger")
+            if clean_actor is not None and clean_actor != "system":
+                if self._is_user_suspended_conn(conn, clean_actor):
+                    raise PermissionError(f"User {clean_actor!r} is suspended.")
+                a_has_members, a_role, _ = self._ledger_member_info(conn, lid, clean_actor)
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or a_has_members:
+                    if clean_actor == who:
+                        if a_role is None:
+                            return False
+                    elif a_role != "owner":
+                        raise PermissionError(f"Actor {clean_actor!r} is not an owner of ledger {lid!r}.")
+            existing = conn.execute(
+                "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                (lid, who),
+            ).fetchone()
+            if existing is None:
+                return False
+            if str(existing["role"]) == "owner":
+                owners = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ledger_members WHERE ledger_id = ? AND role = 'owner'",
+                        (lid,),
+                    ).fetchone()[0]
+                )
+                if owners <= 1:
+                    raise ValueError("cannot_remove_last_owner")
+            cur = conn.execute(
+                "DELETE FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                (lid, who),
+            )
+            if cur.rowcount > 0:
+                # Revoke any pending invites created by the departing member so they cannot
+                # self-restore access using an outstanding link created before removal.
+                conn.execute(
+                    """
+                    UPDATE ledger_invites
+                    SET revoked_at = ?
+                    WHERE ledger_id = ? AND LOWER(created_by) = ? AND redeemed_at = '' AND revoked_at = ''
+                    """,
+                    (now, lid, who),
+                )
+                # Revoke and wipe any personal Synci credentials contributed by the departing
+                # member (both active and previously paused) so remaining owners cannot re-enable
+                # or discover banks with the departing member's personal token.
+                conn.execute(
+                    """
+                    UPDATE ledger_synci_connections
+                    SET status = 'disabled', token_enc = X'', token_hint = 'revoked',
+                        updated_by = ?, updated_at = ?
+                    WHERE ledger_id = ? AND LOWER(created_by) = ? AND LENGTH(token_enc) > 0
+                    """,
+                    (updated_by, now, lid, who),
+                )
+            return cur.rowcount > 0
+
+    def count_member_active_synci_connections(self, ledger_id: str, person_id: str) -> int:
+        lid = ledger_id.strip().lower()
+        who = _normalize_person(person_id)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM ledger_synci_connections
+                WHERE ledger_id = ? AND LOWER(created_by) = ? AND LENGTH(token_enc) > 0
+                """,
+                (lid, who),
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
+
+    def create_ledger_invite(
+        self,
+        ledger_id: str,
+        *,
+        role: str = "editor",
+        created_by: str,
+        expires_hours: int = 72,
+    ) -> dict[str, Any]:
+        """Create a single-use hashed share invite token (plaintext token returned once).
+
+        Only ACL-managed workspaces (``required_group == '__al_acl__'``) support invite links;
+        Pocket-ID-group-managed ledgers fail closed so creating an invite can never lock out
+        existing group peers.
+        """
+        lid = ledger_id.strip().lower()
+        who = _normalize_person(created_by)
+        clean_role = (role or "editor").strip().lower()
+        if clean_role not in VALID_LEDGER_ROLES:
+            raise ValueError(f"Invalid invite role: {role!r}")
+        hours = max(1, min(168, int(expires_hours)))
+        now_dt = datetime.now(tz=UTC)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires_at = (now_dt + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._tx() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            req_group = str(lrow["required_group"] or "").strip()
+            if req_group != ACL_REQUIRED_GROUP_SENTINEL:
+                raise PermissionError("group_managed_ledger")
+            if who != "system":
+                if self._is_user_suspended_conn(conn, who):
+                    raise PermissionError(f"User {who!r} is suspended.")
+                _has_m, inv_role, _ = self._ledger_member_info(conn, lid, who)
+                if inv_role != "owner":
+                    raise PermissionError(f"Actor {who!r} is not an owner of ledger {lid!r}.")
+            conn.execute(
+                """
+                INSERT INTO ledger_invites (
+                    token_hash, ledger_id, role, created_by, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (token_hash, lid, clean_role, who, now, expires_at),
+            )
+            return {
+                "invite_id": token_hash[:12],
+                "token": token,
+                "ledger_id": lid,
+                "ledger_display_name": str(lrow["display_name"]),
+                "role": clean_role,
+                "created_by": who,
+                "created_at": now,
+                "expires_at": expires_at,
+            }
+
+    def list_ledger_invites(self, ledger_id: str) -> list[dict[str, Any]]:
+        lid = ledger_id.strip().lower()
+        now = utc_now_iso()
+        with self._read_conn() as conn:
+            self._get_ledger_row(conn, lid)
+            rows = conn.execute(
+                """
+                SELECT token_hash, ledger_id, role, created_by, created_at, expires_at,
+                       redeemed_by, redeemed_at, revoked_at
+                FROM ledger_invites
+                WHERE ledger_id = ?
+                ORDER BY created_at DESC
+                LIMIT 50
+                """,
+                (lid,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                if r["revoked_at"]:
+                    status = "revoked"
+                elif r["redeemed_at"]:
+                    status = "redeemed"
+                elif str(r["expires_at"]) <= now:
+                    status = "expired"
+                else:
+                    status = "pending"
                 out.append(
                     {
-                        "ledger_id": lid,
-                        "display_name": row["display_name"],
-                        "allowed_scopes": sorted(allowed_scopes),
-                        "required_group": required_group,
-                        "consumers": json.loads(row["consumers_json"]),
-                        "status": row["status"],
+                        "invite_id": str(r["token_hash"])[:12],
+                        "ledger_id": str(r["ledger_id"]),
+                        "role": str(r["role"]),
+                        "created_by": str(r["created_by"]),
+                        "created_at": str(r["created_at"]),
+                        "expires_at": str(r["expires_at"]),
+                        "status": status,
+                        "redeemed_by": str(r["redeemed_by"] or ""),
+                        "redeemed_at": str(r["redeemed_at"] or ""),
                     }
                 )
-        return out
+            return out
+
+    def _is_inviter_eligible_conn(
+        self,
+        conn: sqlite3.Connection,
+        ledger_id: str,
+        inviter: str,
+        req_group: str,
+    ) -> bool:
+        inv = (inviter or "").strip().lower()
+        if not inv:
+            return False
+        if inv == "system":
+            return True
+        if self._is_user_suspended_conn(conn, inv):
+            return False
+        has_members, inv_role, _ = self._ledger_member_info(conn, ledger_id, inv)
+        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+            return inv_role == "owner"
+        return True
+
+    def revoke_ledger_invite(self, ledger_id: str, invite_id: str, *, actor: str | None = None) -> bool:
+        lid = ledger_id.strip().lower()
+        prefix = (invite_id or "").strip().lower()
+        if not re.fullmatch(r"^[0-9a-f]{12,64}$", prefix):
+            return False
+        clean_actor = _normalize_person(actor) if actor is not None else None
+        now = utc_now_iso()
+        with self._tx() as conn:
+            if clean_actor is not None and clean_actor != "system":
+                lrow = self._get_ledger_row(conn, lid)
+                req_group = str(lrow["required_group"] or "").strip()
+                if self._is_user_suspended_conn(conn, clean_actor):
+                    raise PermissionError(f"User {clean_actor!r} is suspended.")
+                has_members, a_role, _ = self._ledger_member_info(conn, lid, clean_actor)
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+                    if a_role != "owner":
+                        raise PermissionError(f"Actor {clean_actor!r} is not an owner of ledger {lid!r}.")
+            cur = conn.execute(
+                """
+                UPDATE ledger_invites
+                SET revoked_at = ?
+                WHERE ledger_id = ? AND token_hash LIKE ? AND redeemed_at = '' AND revoked_at = ''
+                """,
+                (now, lid, f"{prefix}%"),
+            )
+            return cur.rowcount > 0
+
+    def get_ledger_invite_by_token(
+        self,
+        token: str,
+        *,
+        person: str | None = None,
+        groups: Iterable[str] | None = None,
+        require_groups: bool = True,
+    ) -> dict[str, Any] | None:
+        clean_token = (token or "").strip()
+        if not clean_token:
+            return None
+        token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+        now = utc_now_iso()
+        group_set = {g.strip() for g in groups if g and g.strip()} if groups is not None else None
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT i.*, l.display_name AS ledger_display_name, l.required_group AS ledger_required_group,
+                       COALESCE(u.display_name, i.created_by) AS inviter_name
+                FROM ledger_invites i
+                JOIN ledgers l ON l.ledger_id = i.ledger_id
+                LEFT JOIN users u ON u.person_id = i.created_by
+                WHERE i.token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["revoked_at"] or row["redeemed_at"] or str(row["expires_at"]) <= now:
+                return None
+            req_group = str(row["ledger_required_group"] or "").strip()
+            if not self._is_inviter_eligible_conn(conn, str(row["ledger_id"]), str(row["created_by"]), req_group):
+                return None
+            group_eligible = True
+            if req_group and req_group != ACL_REQUIRED_GROUP_SENTINEL:
+                enforce_group = require_groups or (group_set is not None)
+                if enforce_group and (group_set is None or req_group not in group_set):
+                    group_eligible = False
+            already_member = False
+            if person:
+                who = _normalize_person(person)
+                already_member = (
+                    conn.execute(
+                        "SELECT 1 FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                        (row["ledger_id"], who),
+                    ).fetchone()
+                    is not None
+                )
+            return {
+                "invite_id": token_hash[:12],
+                "ledger_id": str(row["ledger_id"]),
+                "ledger_display_name": str(row["ledger_display_name"]),
+                "role": str(row["role"]),
+                "invited_by": str(row["created_by"]),
+                "invited_by_name": str(row["inviter_name"]),
+                "expires_at": str(row["expires_at"]),
+                "already_member": already_member,
+                "group_eligible": group_eligible,
+            }
+
+    def accept_ledger_invite(
+        self,
+        token: str,
+        *,
+        person: str,
+        groups: Iterable[str] | None = None,
+        require_groups: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically redeem a single-use invite token and grant membership to ``person``."""
+        who = _normalize_person(person)
+        clean_token = (token or "").strip()
+        if not clean_token:
+            raise KeyError("invite_not_found")
+        token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+        now = utc_now_iso()
+        group_set = {g.strip() for g in groups if g and g.strip()} if groups is not None else None
+        with self._tx() as conn:
+            if self._is_user_suspended_conn(conn, who):
+                raise PermissionError("User is suspended.")
+            row = conn.execute(
+                """
+                SELECT i.*, l.display_name AS ledger_display_name, l.required_group AS ledger_required_group
+                FROM ledger_invites i
+                JOIN ledgers l ON l.ledger_id = i.ledger_id
+                WHERE i.token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None or row["revoked_at"] or row["redeemed_at"] or str(row["expires_at"]) <= now:
+                raise KeyError("invite_not_found")
+            req_group = str(row["ledger_required_group"] or "").strip()
+            if not self._is_inviter_eligible_conn(conn, str(row["ledger_id"]), str(row["created_by"]), req_group):
+                raise KeyError("invite_not_found")
+            if req_group and req_group != ACL_REQUIRED_GROUP_SENTINEL:
+                enforce_group = require_groups or (group_set is not None)
+                if enforce_group and (group_set is None or req_group not in group_set):
+                    raise PermissionError("forbidden_ledger")
+            cur = conn.execute(
+                """
+                UPDATE ledger_invites
+                SET redeemed_by = ?, redeemed_at = ?
+                WHERE token_hash = ? AND redeemed_at = '' AND revoked_at = '' AND expires_at > ?
+                """,
+                (who, now, token_hash, now),
+            )
+            if cur.rowcount != 1:
+                raise KeyError("invite_not_found")
+            lid = str(row["ledger_id"])
+            new_role = str(row["role"])
+            existing = conn.execute(
+                "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                (lid, who),
+            ).fetchone()
+            if existing is None or LEDGER_ROLE_RANK.get(new_role, 0) > LEDGER_ROLE_RANK.get(str(existing["role"]), 0):
+                conn.execute(
+                    """
+                    INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(ledger_id, person_id) DO UPDATE SET
+                        role = excluded.role,
+                        granted_by = excluded.granted_by,
+                        granted_at = excluded.granted_at
+                    """,
+                    (lid, who, new_role, str(row["created_by"]), now),
+                )
+            return {
+                "ledger_id": lid,
+                "ledger_display_name": str(row["ledger_display_name"]),
+                "role": new_role if existing is None else max(
+                    (new_role, str(existing["role"])), key=lambda r: LEDGER_ROLE_RANK.get(r, 0)
+                ),
+            }
+
+    # ------------------------------------------------------------------ per-ledger encrypted Synci
+    @staticmethod
+    def _synci_aad(ledger_id: str, connection_id: str) -> str:
+        return f"synci:{ledger_id}:{connection_id}"
+
+    def list_synci_connections(
+        self,
+        ledger_id: str,
+        *,
+        viewer_person: str | None = None,
+        viewer_role: str | None = None,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+    ) -> list[dict[str, Any]]:
+        lid = ledger_id.strip().lower()
+        filter_routes_for_non_owner = viewer_role is not None and str(viewer_role).strip().lower() != "owner"
+        who = _normalize_person(viewer_person) if viewer_person else ""
+        with self._read_snapshot() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            if who:
+                if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                    group_set = (
+                        {g.strip() for g in viewer_groups if g and g.strip()} if viewer_groups is not None else None
+                    )
+                    access = self._evaluate_ledger_access_conn(
+                        conn,
+                        lrow,
+                        who,
+                        group_set,
+                        require_groups=require_ledger_groups,
+                        min_role="viewer",
+                    )
+                    if str(access.get("role") or "").strip().lower() != "owner":
+                        filter_routes_for_non_owner = True
+                elif not filter_routes_for_non_owner:
+                    if self._is_user_suspended_conn(conn, who):
+                        filter_routes_for_non_owner = True
+                    else:
+                        m_row = conn.execute(
+                            "SELECT role FROM ledger_members WHERE ledger_id = ? AND person_id = ?",
+                            (lid, who),
+                        ).fetchone()
+                        if m_row is None:
+                            if lid != DEFAULT_LEDGER_ID or str(lrow["kind"] or "").strip().lower() != "shared" or (
+                                conn.execute(
+                                    "SELECT 1 FROM ledger_members WHERE ledger_id = ? LIMIT 1", (lid,)
+                                ).fetchone()
+                                is not None
+                            ):
+                                filter_routes_for_non_owner = True
+                        elif str(m_row["role"] or "").strip().lower() != "owner":
+                            filter_routes_for_non_owner = True
+            rows = conn.execute(
+                """
+                SELECT connection_id, ledger_id, display_name, token_enc, token_hint, min_interval_hours,
+                       status, created_by, updated_by, created_at, updated_at
+                FROM ledger_synci_connections
+                WHERE ledger_id = ?
+                ORDER BY created_at ASC, connection_id ASC
+                """,
+                (lid,),
+            ).fetchall()
+            routes_rows = conn.execute(
+                """
+                SELECT connection_id, stream_key, account_id, provider, owner_scope, active, updated_by, updated_at
+                FROM ledger_synci_routes
+                WHERE ledger_id = ?
+                ORDER BY stream_key ASC
+                """,
+                (lid,),
+            ).fetchall()
+            visible_acct_ids: set[str] | None = None
+            if filter_routes_for_non_owner:
+                visible_acct_ids = {
+                    str(ar["account_id"])
+                    for ar in conn.execute(
+                        f"SELECT a.account_id FROM accounts a WHERE a.ledger_id = ? AND {self._acct_scope_sql('a')}",
+                        (lid, who),
+                    ).fetchall()
+                }
+            routes_by_conn: dict[str, list[dict[str, Any]]] = {}
+            for rr in routes_rows:
+                is_active = bool(rr["active"])
+                r_scope = str(rr["owner_scope"] or "").strip().lower()
+                r_aid = str(rr["account_id"] or "").strip()
+                if filter_routes_for_non_owner:
+                    if not is_active:
+                        continue
+                    if not r_aid or r_aid.lower().startswith("unmapped:"):
+                        continue
+                    if r_scope != "ledger":
+                        continue
+                    if visible_acct_ids is not None and r_aid not in visible_acct_ids:
+                        continue
+                routes_by_conn.setdefault(str(rr["connection_id"]), []).append(
+                    {
+                        "stream_key": str(rr["stream_key"]),
+                        "account_id": r_aid,
+                        "provider": str(rr["provider"]),
+                        "owner_scope": str(rr["owner_scope"]),
+                        "active": is_active,
+                        "updated_by": str(rr["updated_by"]),
+                        "updated_at": str(rr["updated_at"]),
+                    }
+                )
+            cp_rows = conn.execute(
+                """
+                SELECT source_name, checkpoint_json, last_run_id, updated_at
+                FROM source_checkpoints
+                WHERE ledger_id = ? AND source_name LIKE 'synci-conn:%'
+                """,
+                (lid,),
+            ).fetchall()
+            cp_by_src: dict[str, str] = {}
+            for r in cp_rows:
+                cp_ts = ""
+                try:
+                    cp_obj = json.loads(r["checkpoint_json"] or "{}")
+                except ValueError:
+                    cp_obj = {}
+                if isinstance(cp_obj, dict) and str(cp_obj.get("last_poll_at") or "").strip():
+                    cp_ts = str(cp_obj["last_poll_at"]).strip()
+                elif isinstance(cp_obj, dict) and isinstance(cp_obj.get("written_at"), dict):
+                    wa_vals = [str(v).strip() for v in cp_obj["written_at"].values() if str(v or "").strip()]
+                    if wa_vals:
+                        cp_ts = max(wa_vals)
+                cp_by_src[str(r["source_name"])] = cp_ts
+            run_rows = conn.execute(
+                """
+                SELECT provider, status, document_count, details_json, started_at, finished_at
+                FROM ingest_runs
+                WHERE ledger_id = ?
+                  AND provider LIKE 'synci-conn:%'
+                  AND status != 'push'
+                  AND LOWER(channel) = 'synci'
+                  AND (actor = 'system' OR actor LIKE 'collector:%')
+                ORDER BY started_at DESC, rowid DESC
+                """,
+                (lid,),
+            ).fetchall()
+            latest_run_by_src: dict[str, dict[str, Any]] = {}
+            latest_ok_by_src: dict[str, str] = {}
+            for rr in run_rows:
+                sname = str(rr["provider"] or "")
+                if not sname:
+                    continue
+                rr_status = str(rr["status"] or "")
+                rr_ts = str(rr["finished_at"] or rr["started_at"] or "")
+                if sname not in latest_run_by_src:
+                    try:
+                        details = json.loads(rr["details_json"] or "{}")
+                    except ValueError:
+                        details = {}
+                    if not isinstance(details, dict):
+                        details = {}
+                    clean_details = dict(details)
+                    clean_details.pop("checkpoint", None)
+                    clean_details.pop("prior_checkpoint", None)
+                    clean_details.pop("source_root", None)
+                    sanitized_err = _sanitize_shared_sync_error(str(clean_details.get("error") or ""))
+                    if sanitized_err:
+                        clean_details["error"] = sanitized_err
+                    elif "error" in clean_details:
+                        clean_details.pop("error", None)
+                    if isinstance(clean_details.get("errors"), list):
+                        clean_details["errors"] = [
+                            _sanitize_shared_sync_error(str(e))
+                            for e in clean_details["errors"]
+                            if str(e or "").strip()
+                        ]
+                    elif isinstance(clean_details.get("errors"), str) and clean_details["errors"].strip():
+                        clean_details["errors"] = _sanitize_shared_sync_error(clean_details["errors"])
+                    if isinstance(clean_details.get("reason"), str) and clean_details["reason"].strip():
+                        clean_details["reason"] = _sanitize_shared_event_reason(clean_details["reason"])
+                    latest_run_by_src[sname] = {
+                        "status": rr_status,
+                        "document_count": int(rr["document_count"] or 0),
+                        "error": sanitized_err,
+                        "details": clean_details,
+                        "finished_at": rr_ts,
+                    }
+                if rr_status == "completed" and rr_ts and sname not in latest_ok_by_src:
+                    latest_ok_by_src[sname] = rr_ts
+            can_check_keys = secrets_key_configured()
+            out_conns: list[dict[str, Any]] = []
+            for r in rows:
+                cid = str(r["connection_id"])
+                sname = f"synci-conn:{cid}"
+                lr = latest_run_by_src.get(sname)
+                cp_at = cp_by_src.get(sname) or ""
+                raw_enc = bytes(r["token_enc"] or b"")
+                token_revoked = len(raw_enc) == 0
+                decryption_error = False
+                if not token_revoked and can_check_keys and str(r["status"]) == "active":
+                    try:
+                        decrypt_secret(raw_enc, aad=self._synci_aad(lid, cid))
+                    except (SecretDecryptionError, SecretsKeyMissingError):
+                        decryption_error = True
+                lr_ts = str(lr["finished_at"] or "") if lr else ""
+                last_attempt_at = max(cp_at, lr_ts) if (cp_at or lr_ts) else None
+                last_success_at = latest_ok_by_src.get(sname) or (
+                    cp_at if (cp_at and (not lr or lr["status"] == "completed")) else None
+                )
+                eff_status = lr["status"] if lr else ("ok" if cp_at else "pending")
+                eff_error = lr["error"] if lr else ""
+                if token_revoked:
+                    eff_status = "revoked"
+                    eff_error = (
+                        "Token revoked when its contributor left the workspace — "
+                        "open Edit / Rotate and enter a new Synci API token to resume."
+                    )
+                elif decryption_error:
+                    eff_status = "error"
+                    eff_error = (
+                        "Stored Synci token cannot be decrypted with the active encryption key — "
+                        "open Edit / Rotate and re-enter your Synci API token."
+                    )
+                out_conns.append(
+                    {
+                        "connection_id": cid,
+                        "source_name": sname,
+                        "ledger_id": str(r["ledger_id"]),
+                        "display_name": str(r["display_name"]),
+                        "token_hint": str(r["token_hint"]),
+                        "min_interval_hours": float(r["min_interval_hours"]),
+                        "status": str(r["status"]),
+                        "created_by": str(r["created_by"]),
+                        "updated_by": str(r["updated_by"]),
+                        "created_at": str(r["created_at"]),
+                        "updated_at": str(r["updated_at"]),
+                        "last_synced_at": cp_at or (lr["finished_at"] if lr else None),
+                        "last_attempt_at": last_attempt_at,
+                        "last_success_at": last_success_at,
+                        "last_status": eff_status,
+                        "last_error": eff_error,
+                        "last_details": lr["details"] if lr else {},
+                        "decryption_error": decryption_error,
+                        "token_revoked": token_revoked,
+                        "last_ingested": lr["document_count"] if lr else 0,
+                        "routes": routes_by_conn.get(cid, []),
+                    }
+                )
+            return out_conns
+
+    @staticmethod
+    def _get_synci_connection_conn(
+        conn: sqlite3.Connection,
+        connection_id: str,
+        *,
+        ledger_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        cid = (connection_id or "").strip()
+        if not cid:
+            return None
+        if ledger_id is not None:
+            row = conn.execute(
+                """
+                SELECT connection_id, ledger_id, display_name, token_hint, min_interval_hours,
+                       status, created_by, updated_by, created_at, updated_at,
+                       LENGTH(token_enc) AS token_enc_len
+                FROM ledger_synci_connections
+                WHERE connection_id = ? AND ledger_id = ?
+                """,
+                (cid, ledger_id.strip().lower()),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT connection_id, ledger_id, display_name, token_hint, min_interval_hours,
+                       status, created_by, updated_by, created_at, updated_at,
+                       LENGTH(token_enc) AS token_enc_len
+                FROM ledger_synci_connections
+                WHERE connection_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+        if row is None:
+            return None
+        routes = conn.execute(
+            """
+            SELECT stream_key, account_id, provider, owner_scope, active, updated_by, updated_at
+            FROM ledger_synci_routes
+            WHERE connection_id = ?
+            ORDER BY stream_key ASC
+            """,
+            (cid,),
+        ).fetchall()
+        return {
+            "connection_id": str(row["connection_id"]),
+            "source_name": f"synci-conn:{row['connection_id']}",
+            "ledger_id": str(row["ledger_id"]),
+            "display_name": str(row["display_name"]),
+            "token_hint": str(row["token_hint"]),
+            "min_interval_hours": float(row["min_interval_hours"]),
+            "status": str(row["status"]),
+            "token_revoked": int(row["token_enc_len"] or 0) == 0,
+            "created_by": str(row["created_by"]),
+            "updated_by": str(row["updated_by"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "routes": [
+                {
+                    "stream_key": str(rr["stream_key"]),
+                    "account_id": str(rr["account_id"]),
+                    "provider": str(rr["provider"]),
+                    "owner_scope": str(rr["owner_scope"]),
+                    "active": bool(rr["active"]),
+                    "updated_by": str(rr["updated_by"]),
+                    "updated_at": str(rr["updated_at"]),
+                }
+                for rr in routes
+            ],
+        }
+
+    def get_synci_connection(
+        self,
+        connection_id: str,
+        *,
+        ledger_id: str | None = None,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        require_owner: bool = False,
+    ) -> dict[str, Any] | None:
+        cid = (connection_id or "").strip()
+        if not cid:
+            return None
+        with self._read_snapshot() as conn:
+            if require_owner:
+                if not ledger_id or not actor:
+                    raise PermissionError("forbidden_ledger: Workspace owner role required.")
+                self._require_synci_owner_conn(
+                    conn,
+                    ledger_id.strip().lower(),
+                    _normalize_person(actor),
+                    actor_groups=actor_groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
+            return self._get_synci_connection_conn(conn, cid, ledger_id=ledger_id)
+
+    def get_synci_connection_token(
+        self,
+        connection_id: str,
+        ledger_id: str,
+        *,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+        keys: tuple[bytes, ...] | None = None,
+    ) -> str:
+        cid = (connection_id or "").strip()
+        lid = ledger_id.strip().lower()
+        clean_actor = _normalize_person(actor) if actor is not None else None
+        with self._read_snapshot() as conn:
+            if clean_actor is not None:
+                self._require_synci_owner_conn(
+                    conn,
+                    lid,
+                    clean_actor,
+                    actor_groups=actor_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=enforce_ledger_access,
+                )
+            row = conn.execute(
+                "SELECT token_enc, created_by FROM ledger_synci_connections WHERE connection_id = ? AND ledger_id = ?",
+                (cid, lid),
+            ).fetchone()
+            if row is None:
+                raise KeyError(cid)
+            raw_enc = bytes(row["token_enc"] or b"")
+            if not raw_enc:
+                raise SynciTokenRevokedError(
+                    "Synci token was revoked when its contributor left the workspace — rotate with a new API token to resume."
+                )
+            lrow = conn.execute("SELECT required_group, status FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+            if lrow is None or str(lrow["status"] or "").strip().lower() != "active":
+                raise SynciTokenRevokedError(
+                    f"Workspace {lid!r} is not active."
+                )
+            creator = str(row["created_by"] or "").strip().lower()
+            if creator and creator != "system":
+                if self._is_user_suspended_conn(conn, creator):
+                    raise SynciTokenRevokedError(
+                        "Synci token contributor is suspended — rotate with a new API token to resume."
+                    )
+                req_group = str(lrow["required_group"] or "").strip()
+                has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
+                if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+                    raise SynciTokenRevokedError(
+                        "Synci token contributor left the workspace — rotate with a new API token to resume."
+                    )
+            return decrypt_secret(raw_enc, aad=self._synci_aad(lid, cid), keys=keys)
+
+    def _require_synci_owner_conn(
+        self,
+        conn: sqlite3.Connection,
+        lid: str,
+        who: str,
+        *,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+    ) -> sqlite3.Row:
+        """Revalidate active non-suspended owner authorization (including group rules) inside a transaction."""
+        lrow = self._get_ledger_row(conn, lid)
+        if enforce_ledger_access or actor_groups is not None or require_ledger_groups:
+            group_set = (
+                {g.strip() for g in actor_groups if g and g.strip()} if actor_groups is not None else None
+            )
+            self._evaluate_ledger_access_conn(
+                conn,
+                lrow,
+                who,
+                group_set,
+                require_groups=require_ledger_groups,
+                min_role="owner",
+            )
+            return lrow
+        if self._is_user_suspended_conn(conn, who):
+            raise PermissionError(f"User {who!r} is suspended.")
+        req_group = str(lrow["required_group"] or "").strip()
+        has_members, role, _ = self._ledger_member_info(conn, lid, who)
+        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+            if role != "owner":
+                raise PermissionError(f"Actor {who!r} is not an owner of ledger {lid!r}.")
+        return lrow
+
+    def create_synci_connection(
+        self,
+        ledger_id: str,
+        *,
+        token: str,
+        display_name: str = "Synci",
+        min_interval_hours: float = 12.0,
+        actor: str,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+        keys: tuple[bytes, ...] | None = None,
+    ) -> dict[str, Any]:
+        lid = ledger_id.strip().lower()
+        who = _normalize_person(actor)
+        clean_token = (token or "").strip()
+        if not clean_token:
+            raise ValueError("Synci API token must not be empty.")
+        clean_name = (display_name or "Synci").strip()[:80] or "Synci"
+        interval = max(1.0, min(168.0, float(min_interval_hours)))
+        cid = f"synci_{secrets.token_hex(6)}"
+        token_enc = encrypt_secret(clean_token, aad=self._synci_aad(lid, cid), keys=keys)
+        token_hint = mask_secret_hint(clean_token)
+        now = utc_now_iso()
+        with self._tx() as conn:
+            self._require_synci_owner_conn(
+                conn,
+                lid,
+                who,
+                actor_groups=actor_groups,
+                require_ledger_groups=require_ledger_groups,
+                enforce_ledger_access=enforce_ledger_access,
+            )
+            conn.execute(
+                """
+                INSERT INTO ledger_synci_connections (
+                    connection_id, ledger_id, display_name, token_enc, token_hint,
+                    min_interval_hours, status, created_by, updated_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                """,
+                (cid, lid, clean_name, token_enc, token_hint, interval, who, who, now, now),
+            )
+            return self._get_synci_connection_conn(conn, cid, ledger_id=lid) or {}
+
+    def update_synci_connection(
+        self,
+        ledger_id: str,
+        connection_id: str,
+        *,
+        actor: str,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+        display_name: str | None = None,
+        token: str | None = None,
+        min_interval_hours: float | None = None,
+        status: str | None = None,
+        keys: tuple[bytes, ...] | None = None,
+    ) -> dict[str, Any]:
+        lid = ledger_id.strip().lower()
+        cid = (connection_id or "").strip()
+        who = _normalize_person(actor)
+        now = utc_now_iso()
+        with self._tx() as conn:
+            self._require_synci_owner_conn(
+                conn,
+                lid,
+                who,
+                actor_groups=actor_groups,
+                require_ledger_groups=require_ledger_groups,
+                enforce_ledger_access=enforce_ledger_access,
+            )
+            row = conn.execute(
+                "SELECT * FROM ledger_synci_connections WHERE connection_id = ? AND ledger_id = ?",
+                (cid, lid),
+            ).fetchone()
+            if row is None:
+                raise KeyError(cid)
+            new_name = (
+                (display_name.strip()[:80] or "Synci") if display_name is not None else str(row["display_name"])
+            )
+            new_interval = (
+                max(1.0, min(168.0, float(min_interval_hours)))
+                if min_interval_hours is not None
+                else float(row["min_interval_hours"])
+            )
+            new_status = str(row["status"])
+            if status is not None:
+                clean_status = status.strip().lower()
+                if clean_status == "paused":
+                    clean_status = "disabled"
+                if clean_status not in ("active", "disabled"):
+                    raise ValueError(f"Invalid Synci connection status: {status!r}")
+                new_status = clean_status
+            was_revoked = len(bytes(row["token_enc"] or b"")) == 0
+            new_created_by = str(row["created_by"])
+            if token is not None and token.strip():
+                clean_token = token.strip()
+                new_token_enc = encrypt_secret(clean_token, aad=self._synci_aad(lid, cid), keys=keys)
+                new_token_hint = mask_secret_hint(clean_token)
+                new_created_by = who
+            else:
+                if was_revoked and new_status == "active":
+                    raise ValueError(
+                        "Cannot re-enable a revoked Synci connection without supplying a new API token."
+                    )
+                new_token_enc = bytes(row["token_enc"])
+                new_token_hint = str(row["token_hint"])
+            conn.execute(
+                """
+                UPDATE ledger_synci_connections
+                SET display_name = ?, token_enc = ?, token_hint = ?, min_interval_hours = ?,
+                    status = ?, created_by = ?, updated_by = ?, updated_at = ?
+                WHERE connection_id = ? AND ledger_id = ?
+                """,
+                (new_name, new_token_enc, new_token_hint, new_interval, new_status, new_created_by, who, now, cid, lid),
+            )
+            return self._get_synci_connection_conn(conn, cid, ledger_id=lid) or {}
+
+    def delete_synci_connection(
+        self,
+        ledger_id: str,
+        connection_id: str,
+        *,
+        actor: str | None = None,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+    ) -> bool:
+        lid = ledger_id.strip().lower()
+        cid = (connection_id or "").strip()
+        who = _normalize_person(actor) if actor is not None else None
+        with self._tx() as conn:
+            if who is not None:
+                self._require_synci_owner_conn(
+                    conn,
+                    lid,
+                    who,
+                    actor_groups=actor_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=enforce_ledger_access,
+                )
+            cur = conn.execute(
+                "DELETE FROM ledger_synci_connections WHERE connection_id = ? AND ledger_id = ?",
+                (cid, lid),
+            )
+            return cur.rowcount > 0
+
+    def save_synci_routes(
+        self,
+        ledger_id: str,
+        connection_id: str,
+        routes: Sequence[dict[str, Any]],
+        *,
+        actor: str,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+        new_accounts: Sequence[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically create any requested accounts and upsert stream routes for one Synci connection."""
+        lid = ledger_id.strip().lower()
+        cid = (connection_id or "").strip()
+        who = _normalize_person(actor)
+        now = utc_now_iso()
+        created_any = False
+        seen_stream_keys: set[str] = set()
+        replaces_keys: set[str] = set()
+        rep_pairs: list[tuple[str, str]] = []
+        alt_cid_pairs: list[tuple[str, str]] = []
+        incoming_accts: dict[str, str] = {}
+        for item in routes:
+            sk = str(item.get("stream_key") or "").strip().lower()
+            if not sk or len(sk) > 128:
+                raise ValueError(f"Invalid stream_key: {sk!r}")
+            if sk in seen_stream_keys:
+                raise ValueError(f"Duplicate stream_key in routes payload: {sk!r}")
+            seen_stream_keys.add(sk)
+            incoming_accts[sk] = str(item.get("account_id") or "").strip()
+            rep = str(item.get("replaces_stream_key") or "").strip().lower()
+            if rep and rep != sk:
+                rep_pairs.append((sk, rep))
+            alt_cid = str(item.get("synci_connection_id") or "").strip().lower()
+            if alt_cid and alt_cid != sk:
+                alt_cid_pairs.append((sk, alt_cid))
+        with self._tx() as conn:
+            self._require_synci_owner_conn(
+                conn,
+                lid,
+                who,
+                actor_groups=actor_groups,
+                require_ledger_groups=require_ledger_groups,
+                enforce_ledger_access=enforce_ledger_access,
+            )
+            exists = conn.execute(
+                "SELECT 1 FROM ledger_synci_connections WHERE connection_id = ? AND ledger_id = ?",
+                (cid, lid),
+            ).fetchone()
+            if exists is None:
+                raise KeyError(cid)
+            for acct_spec in new_accounts or ():
+                self._upsert_account_conn(
+                    conn,
+                    account_id=str(acct_spec["account_id"]),
+                    ledger_id=lid,
+                    institution=str(acct_spec["institution"]),
+                    display_name=str(acct_spec["display_name"]),
+                    owner_scope=str(acct_spec.get("owner_scope") or "ledger"),
+                    owner_person=None,
+                    created_by=who,
+                    account_class=str(acct_spec.get("account_class") or "cash"),
+                    channel=str(acct_spec.get("channel") or "synci"),
+                    secondary_channel=None,
+                    close_cadence=str(acct_spec.get("cadence") or "monthly"),
+                    acquisition_cadence=str(acct_spec.get("acquisition_cadence") or "daily"),
+                    lag_months=int(acct_spec.get("lag_months", 0)),
+                    currency=str(acct_spec.get("currency") or ""),
+                    provider=str(acct_spec.get("provider") or "synci"),
+                    now=now,
+                    insert_only=True,
+                )
+                created_any = True
+            prev_routes = {
+                str(rr["stream_key"]).strip().lower(): (bool(rr["active"]), str(rr["account_id"] or "").strip())
+                for rr in conn.execute(
+                    "SELECT stream_key, active, account_id FROM ledger_synci_routes WHERE connection_id = ?",
+                    (cid,),
+                ).fetchall()
+            }
+            sname = f"synci-conn:{cid}"
+            cp_row = conn.execute(
+                "SELECT checkpoint_json FROM source_checkpoints WHERE source_name = ? AND ledger_id = ?",
+                (sname, lid),
+            ).fetchone()
+            cp_obj: dict[str, Any] | None = None
+            if cp_row is not None:
+                try:
+                    parsed_cp = json.loads(cp_row["checkpoint_json"] or "{}")
+                    if isinstance(parsed_cp, dict):
+                        cp_obj = parsed_cp
+                except ValueError:
+                    cp_obj = {}
+            cp_slug_cids: dict[str, set[str]] = {}
+            if isinstance(cp_obj, dict):
+                cp_slug_hist = cp_obj.get("slug_history")
+                if isinstance(cp_slug_hist, dict):
+                    for raw_slug, raw_cids in cp_slug_hist.items():
+                        slug_l = str(raw_slug or "").strip().lower()
+                        if slug_l and isinstance(raw_cids, list):
+                            for raw_cid in raw_cids:
+                                cid_l = str(raw_cid or "").strip().lower()
+                                if cid_l:
+                                    cp_slug_cids.setdefault(slug_l, set()).add(cid_l)
+                cp_conn_slugs = cp_obj.get("conn_slugs")
+                if isinstance(cp_conn_slugs, dict):
+                    for raw_cid, raw_slug in cp_conn_slugs.items():
+                        cid_l = str(raw_cid or "").strip().lower()
+                        slug_l = str(raw_slug or "").strip().lower()
+                        if cid_l and slug_l:
+                            cp_slug_cids.setdefault(slug_l, set()).add(cid_l)
+                    for raw_cid, raw_slug in cp_conn_slugs.items():
+                        cid_l = str(raw_cid or "").strip().lower()
+                        slug_l = str(raw_slug or "").strip().lower()
+                        if not cid_l or not slug_l or cid_l == slug_l:
+                            continue
+                        # Only auto-clean a checkpoint-derived alias when the slug maps uniquely
+                        # to one connection and both keys target the exact same account (never
+                        # delete another account's route).
+                        if len(cp_slug_cids.get(slug_l, set())) != 1:
+                            continue
+                        if cid_l in seen_stream_keys and slug_l in prev_routes:
+                            if incoming_accts.get(cid_l) and prev_routes[slug_l][1] == incoming_accts.get(cid_l):
+                                replaces_keys.add(slug_l)
+                        if slug_l in seen_stream_keys and cid_l in prev_routes:
+                            if incoming_accts.get(slug_l) and prev_routes[cid_l][1] == incoming_accts.get(slug_l):
+                                replaces_keys.add(cid_l)
+            rep_sources: dict[str, set[str]] = {}
+            for sk_key, rep_key in rep_pairs:
+                rep_sources.setdefault(rep_key, set()).add(sk_key)
+            for sk_key, rep_key in rep_pairs:
+                if rep_key not in prev_routes:
+                    continue
+                known_cids = cp_slug_cids.get(rep_key, set())
+                # Never delete a legacy suffix route while a known sibling connection sharing that
+                # suffix is absent from this save payload.
+                if not known_cids.issubset(seen_stream_keys):
+                    continue
+                same_acct = bool(incoming_accts.get(sk_key)) and prev_routes[rep_key][1] == incoming_accts.get(sk_key)
+                all_colliding_replaced = len(rep_sources.get(rep_key, set())) >= 2
+                if same_acct or all_colliding_replaced:
+                    replaces_keys.add(rep_key)
+            for sk_key, alt_cid in alt_cid_pairs:
+                if (
+                    alt_cid in prev_routes
+                    and incoming_accts.get(sk_key)
+                    and prev_routes[alt_cid][1] == incoming_accts.get(sk_key)
+                    and (sk_key not in prev_routes or prev_routes[sk_key][1] == prev_routes[alt_cid][1])
+                ):
+                    replaces_keys.add(alt_cid)
+            for stale_key in sorted(replaces_keys - seen_stream_keys):
+                conn.execute(
+                    "DELETE FROM ledger_synci_routes WHERE connection_id = ? AND LOWER(stream_key) = ?",
+                    (cid, stale_key),
+                )
+            streams_to_reset: set[str] = set()
+            for item in routes:
+                stream_key = str(item.get("stream_key") or "").strip().lower()
+                if not stream_key or len(stream_key) > 128:
+                    raise ValueError(f"Invalid stream_key: {stream_key!r}")
+                active = bool(item.get("active", True))
+                account_id = str(item.get("account_id") or "").strip()
+                provider = str(item.get("provider") or "synci").strip().lower() or "synci"
+                scope = str(item.get("owner_scope") or "ledger").strip().lower()
+                if scope != "ledger":
+                    raise PermissionError("DB-backed Synci routes must use owner_scope='ledger'.")
+                if active:
+                    if not account_id or account_id.lower().startswith("unmapped:"):
+                        raise ValueError(f"Active route {stream_key!r} requires a valid account_id.")
+                    acct_row = conn.execute(
+                        "SELECT ledger_id, owner_scope, owner_person, provider FROM accounts WHERE account_id = ?",
+                        (account_id,),
+                    ).fetchone()
+                    if acct_row is None or str(acct_row["ledger_id"]).strip().lower() != lid:
+                        raise PermissionError(f"Account {account_id!r} is not in ledger {lid!r}.")
+                    acct_scope = str(acct_row["owner_scope"] or "").strip().lower()
+                    if acct_scope != "ledger":
+                        raise PermissionError(
+                            f"Account {account_id!r} is not ledger-scoped and cannot be bound to a shared Synci route."
+                        )
+                    if not item.get("provider") and acct_row["provider"]:
+                        provider = str(acct_row["provider"]).strip().lower() or provider
+                    prev = prev_routes.get(stream_key)
+                    if prev is None or (not prev[0]) or prev[1] != account_id:
+                        streams_to_reset.add(stream_key)
+                conn.execute(
+                    """
+                    INSERT INTO ledger_synci_routes (
+                        connection_id, ledger_id, stream_key, account_id, provider,
+                        owner_scope, active, updated_by, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(connection_id, stream_key) DO UPDATE SET
+                        account_id = excluded.account_id,
+                        provider = excluded.provider,
+                        owner_scope = excluded.owner_scope,
+                        active = excluded.active,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (cid, lid, stream_key, account_id, provider, scope, 1 if active else 0, who, now),
+                )
+            seeded_slugs: dict[str, str] = {}
+            for sk_key, alt_cid in alt_cid_pairs:
+                seeded_slugs[alt_cid] = sk_key
+            for sk_key, rep_key in rep_pairs:
+                seeded_slugs[sk_key] = rep_key
+            if streams_to_reset or seeded_slugs:
+                sname = f"synci-conn:{cid}"
+                cp_row = conn.execute(
+                    "SELECT checkpoint_json FROM source_checkpoints WHERE source_name = ? AND ledger_id = ?",
+                    (sname, lid),
+                ).fetchone()
+                cp_exists = cp_row is not None
+                if cp_row is not None:
+                    try:
+                        parsed = json.loads(cp_row["checkpoint_json"] or "{}")
+                        cp_obj = parsed if isinstance(parsed, dict) else {}
+                    except ValueError:
+                        cp_obj = {}
+                else:
+                    cp_obj = {}
+                changed = False
+                if seeded_slugs:
+                    raw_cs = cp_obj.get("conn_slugs")
+                    conn_slugs_map = dict(raw_cs) if isinstance(raw_cs, dict) else {}
+                    existing_cids_l = {str(k).strip().lower() for k in conn_slugs_map}
+                    raw_sh = cp_obj.get("slug_history")
+                    slug_hist_map: dict[str, set[str]] = {}
+                    if isinstance(raw_sh, dict):
+                        for h_slug, h_cids in raw_sh.items():
+                            hs_l = str(h_slug or "").strip().lower()
+                            if hs_l and isinstance(h_cids, list):
+                                for hc in h_cids:
+                                    hc_l = str(hc or "").strip().lower()
+                                    if hc_l:
+                                        slug_hist_map.setdefault(hs_l, set()).add(hc_l)
+                    for e_cid, e_slug in conn_slugs_map.items():
+                        ec_l = str(e_cid or "").strip().lower()
+                        es_l = str(e_slug or "").strip().lower()
+                        if ec_l and es_l:
+                            slug_hist_map.setdefault(es_l, set()).add(ec_l)
+                    for s_cid, s_slug in seeded_slugs.items():
+                        if s_cid not in existing_cids_l:
+                            conn_slugs_map[s_cid] = s_slug
+                            existing_cids_l.add(s_cid)
+                            changed = True
+                        if s_cid not in slug_hist_map.get(s_slug, set()):
+                            slug_hist_map.setdefault(s_slug, set()).add(s_cid)
+                            changed = True
+                    if changed:
+                        cp_obj["conn_slugs"] = conn_slugs_map
+                        cp_obj["slug_history"] = {k: sorted(v) for k, v in sorted(slug_hist_map.items()) if v}
+                if streams_to_reset and cp_exists:
+                    keys_to_drop = set(streams_to_reset)
+                    conn_slugs = cp_obj.get("conn_slugs")
+                    if isinstance(conn_slugs, dict):
+                        for raw_cid, raw_slug in conn_slugs.items():
+                            if str(raw_slug or "").strip().lower() in streams_to_reset:
+                                keys_to_drop.add(str(raw_cid))
+                    for field in (
+                        "watermarks",
+                        "content_hashes",
+                        "written_at",
+                        "state_versions",
+                        "routed_conns",
+                        "last_unmapped_alert_at",
+                    ):
+                        bucket = cp_obj.get(field)
+                        if isinstance(bucket, dict):
+                            for k in list(bucket.keys()):
+                                if k in keys_to_drop or str(k).strip().lower() in streams_to_reset:
+                                    bucket.pop(k, None)
+                                    changed = True
+                    # Always record pending_full_pull so even legacy checkpoints without
+                    # conn_slugs perform a full historical pull on the next sync.
+                    existing_pending = {
+                        str(x).strip().lower()
+                        for x in (cp_obj.get("pending_full_pull") or [])
+                        if str(x).strip()
+                    }
+                    updated_pending = sorted(existing_pending | streams_to_reset)
+                    if updated_pending != sorted(existing_pending):
+                        cp_obj["pending_full_pull"] = updated_pending
+                        changed = True
+                if changed:
+                    cp_obj["route_seed_rev"] = int(cp_obj.get("route_seed_rev") or 0) + 1
+                    if cp_exists:
+                        conn.execute(
+                            """
+                            UPDATE source_checkpoints
+                            SET checkpoint_json = ?, updated_at = ?
+                            WHERE source_name = ? AND ledger_id = ?
+                            """,
+                            (json.dumps(cp_obj, sort_keys=True), now, sname, lid),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO source_checkpoints (source_name, ledger_id, checkpoint_json, last_run_id, updated_at)
+                            VALUES (?, ?, ?, NULL, ?)
+                            ON CONFLICT(source_name) DO UPDATE SET
+                                ledger_id = excluded.ledger_id,
+                                checkpoint_json = excluded.checkpoint_json,
+                                updated_at = excluded.updated_at
+                            """,
+                            (sname, lid, json.dumps(cp_obj, sort_keys=True), now),
+                        )
+        if created_any:
+            self.export_catalog_yaml()
+        conn_info = self.get_synci_connection(cid, ledger_id=lid)
+        return list((conn_info or {}).get("routes") or [])
+
+    def list_active_synci_connections_all(
+        self,
+        *,
+        ledger_id: str | None = None,
+        keys: tuple[bytes, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Internal worker helper returning active DB-backed Synci connections with decrypted tokens."""
+        with self._read_conn() as conn:
+            if ledger_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM ledger_synci_connections WHERE status = 'active' AND ledger_id = ? ORDER BY connection_id",
+                    (ledger_id.strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM ledger_synci_connections WHERE status = 'active' ORDER BY ledger_id, connection_id"
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                cid = str(row["connection_id"])
+                lid = str(row["ledger_id"])
+                raw_enc = bytes(row["token_enc"] or b"")
+                if not raw_enc:
+                    continue
+                lrow = conn.execute("SELECT required_group, status FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+                if lrow is None or str(lrow["status"] or "").strip().lower() != "active":
+                    continue
+                creator = str(row["created_by"] or "").strip().lower()
+                if creator and creator != "system":
+                    if self._is_user_suspended_conn(conn, creator):
+                        continue
+                    req_group = str(lrow["required_group"] or "").strip()
+                    has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
+                    if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+                        continue
+                try:
+                    token = decrypt_secret(raw_enc, aad=self._synci_aad(lid, cid), keys=keys)
+                except SecretDecryptionError as exc:
+                    logging.getLogger("accounts_library.store").warning(
+                        "Skipping undecryptable Synci connection %s in ledger %s: %s",
+                        cid,
+                        lid,
+                        exc,
+                    )
+                    continue
+                rrows = conn.execute(
+                    "SELECT stream_key, account_id, provider, owner_scope, active FROM ledger_synci_routes WHERE connection_id = ?",
+                    (cid,),
+                ).fetchall()
+                routes = {
+                    str(rr["stream_key"]): {
+                        "account_id": str(rr["account_id"]),
+                        "provider": str(rr["provider"]),
+                        "owner_scope": str(rr["owner_scope"]),
+                        "active": bool(rr["active"]),
+                    }
+                    for rr in rrows
+                }
+                out.append(
+                    {
+                        "connection_id": cid,
+                        "source_name": f"synci-conn:{cid}",
+                        "ledger_id": lid,
+                        "display_name": str(row["display_name"]),
+                        "token": token,
+                        "token_enc_sha256": hashlib.sha256(raw_enc).hexdigest(),
+                        "min_interval_hours": float(row["min_interval_hours"]),
+                        "routes": routes,
+                    }
+                )
+            return out
 
     def get_checkpoint(self, source_name: str) -> dict[str, Any]:
         with self._read_conn() as conn:
@@ -10746,6 +15203,139 @@ class LibraryStore:
             except ValueError:
                 return {}
 
+    def _is_synci_connection_active_conn(
+        self,
+        conn: sqlite3.Connection,
+        connection_id: str,
+        ledger_id: str,
+        *,
+        expected_token_enc_sha256: str | None = None,
+    ) -> bool:
+        cid = (connection_id or "").strip()
+        lid = (ledger_id or "").strip().lower()
+        if not cid or not lid:
+            return False
+        row = conn.execute(
+            """
+            SELECT status, token_enc, created_by
+            FROM ledger_synci_connections
+            WHERE connection_id = ? AND ledger_id = ?
+            """,
+            (cid, lid),
+        ).fetchone()
+        if row is None or str(row["status"] or "") != "active":
+            return False
+        raw_enc = bytes(row["token_enc"] or b"")
+        if not raw_enc:
+            return False
+        if expected_token_enc_sha256 and hashlib.sha256(raw_enc).hexdigest() != expected_token_enc_sha256:
+            return False
+        lrow = conn.execute("SELECT required_group, status FROM ledgers WHERE ledger_id = ?", (lid,)).fetchone()
+        if lrow is None or str(lrow["status"] or "").strip().lower() != "active":
+            return False
+        creator = str(row["created_by"] or "").strip().lower()
+        if creator and creator != "system":
+            if self._is_user_suspended_conn(conn, creator):
+                return False
+            req_group = str(lrow["required_group"] or "").strip()
+            has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
+            if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+                return False
+        return True
+
+    def _is_synci_route_active_conn(
+        self,
+        conn: sqlite3.Connection,
+        connection_id: str,
+        ledger_id: str,
+        stream_key: str,
+        *,
+        expected_account_id: str,
+        expected_owner_scope: str,
+        synci_item_conn_id: str | None = None,
+    ) -> bool:
+        cid = (connection_id or "").strip()
+        lid = (ledger_id or "").strip().lower()
+        sk = (stream_key or "").strip().lower()
+        exp_acct = (expected_account_id or "").strip()
+        exp_scope = _normalize_scope(expected_owner_scope)
+        if not cid or not lid or not sk or not exp_acct:
+            return False
+        row = conn.execute(
+            """
+            SELECT account_id, owner_scope, active
+            FROM ledger_synci_routes
+            WHERE connection_id = ? AND ledger_id = ? AND LOWER(stream_key) = ?
+            """,
+            (cid, lid, sk),
+        ).fetchone()
+        if row is None or int(row["active"] or 0) != 1:
+            return False
+        if str(row["account_id"] or "").strip() != exp_acct:
+            return False
+        if _normalize_scope(str(row["owner_scope"] or "ledger")) != exp_scope:
+            return False
+        # When matched via a legacy suffix slug rather than the unambiguous Synci connection ID,
+        # reject the capture if live routes or live checkpoint identity/collision history bind
+        # this slug to a different Synci connection ID or if a dedicated route for this connection ID exists.
+        item_cid = (synci_item_conn_id or "").strip().lower()
+        if item_cid and item_cid != sk:
+            if (
+                conn.execute(
+                    """
+                    SELECT 1 FROM ledger_synci_routes
+                    WHERE connection_id = ? AND ledger_id = ? AND LOWER(stream_key) = ?
+                    """,
+                    (cid, lid, item_cid),
+                ).fetchone()
+                is not None
+            ):
+                return False
+            cp_row = conn.execute(
+                "SELECT checkpoint_json FROM source_checkpoints WHERE source_name = ? AND ledger_id = ?",
+                (f"synci-conn:{cid}", lid),
+            ).fetchone()
+            if cp_row is not None:
+                try:
+                    live_cp = json.loads(cp_row["checkpoint_json"] or "{}")
+                except ValueError:
+                    live_cp = {}
+                if isinstance(live_cp, dict):
+                    known_cids_for_slug: set[str] = set()
+                    live_cs = live_cp.get("conn_slugs")
+                    if isinstance(live_cs, dict):
+                        for k_cid, k_slug in live_cs.items():
+                            kc_l = str(k_cid or "").strip().lower()
+                            ks_l = str(k_slug or "").strip().lower()
+                            if kc_l and ks_l == sk:
+                                known_cids_for_slug.add(kc_l)
+                    live_hist = live_cp.get("slug_history")
+                    if isinstance(live_hist, dict):
+                        for h_slug, h_cids in live_hist.items():
+                            if str(h_slug or "").strip().lower() == sk and isinstance(h_cids, list):
+                                for hc in h_cids:
+                                    hc_l = str(hc or "").strip().lower()
+                                    if hc_l:
+                                        known_cids_for_slug.add(hc_l)
+                    if known_cids_for_slug - {item_cid}:
+                        return False
+        return True
+
+    def is_synci_connection_active(
+        self,
+        connection_id: str,
+        ledger_id: str,
+        *,
+        expected_token_enc_sha256: str | None = None,
+    ) -> bool:
+        with self._read_conn() as conn:
+            return self._is_synci_connection_active_conn(
+                conn,
+                connection_id,
+                ledger_id,
+                expected_token_enc_sha256=expected_token_enc_sha256,
+            )
+
     def set_checkpoint(
         self,
         source_name: str,
@@ -10753,11 +15343,112 @@ class LibraryStore:
         checkpoint: dict[str, Any],
         *,
         last_run_id: str | None = None,
+        require_active_synci_connection_id: str | None = None,
+        require_active_synci_token_sha256: str | None = None,
     ) -> None:
         now = utc_now_iso()
         lid = ledger_id.strip().lower()
+        merged_cp = dict(checkpoint)
         with self._tx() as conn:
-            self._get_ledger_row(conn, lid)
+            lrow = self._get_ledger_row(conn, lid)
+            if require_active_synci_connection_id:
+                if not self._is_synci_connection_active_conn(
+                    conn,
+                    require_active_synci_connection_id,
+                    lid,
+                    expected_token_enc_sha256=require_active_synci_token_sha256,
+                ):
+                    raise SynciTokenRevokedError(
+                        f"Synci connection {require_active_synci_connection_id!r} is inactive or revoked."
+                    )
+            elif source_name.startswith("synci-conn:") and str(lrow["status"] or "").strip().lower() != "active":
+                raise SynciTokenRevokedError(
+                    f"Workspace {lid!r} is not active."
+                )
+            if source_name.startswith("synci-conn:"):
+                cid_part = source_name.split(":", 1)[1].strip()
+                live_row = conn.execute(
+                    "SELECT checkpoint_json FROM source_checkpoints WHERE source_name = ? AND ledger_id = ?",
+                    (source_name, lid),
+                ).fetchone()
+                live_cp: dict[str, Any] = {}
+                if live_row is not None:
+                    try:
+                        parsed = json.loads(live_row["checkpoint_json"] or "{}")
+                        if isinstance(parsed, dict):
+                            live_cp = parsed
+                    except ValueError:
+                        live_cp = {}
+                live_rev = int(live_cp.get("route_seed_rev") or 0)
+                inc_rev = int(merged_cp.get("route_seed_rev") or 0)
+                concurrent_seed = live_rev > inc_rev
+                if live_rev > inc_rev or live_rev > 0 and "route_seed_rev" not in merged_cp:
+                    merged_cp["route_seed_rev"] = live_rev
+                live_route_keys = {
+                    str(r["stream_key"] or "").strip().lower()
+                    for r in conn.execute(
+                        "SELECT stream_key FROM ledger_synci_routes WHERE connection_id = ?",
+                        (cid_part,),
+                    ).fetchall()
+                    if str(r["stream_key"] or "").strip()
+                }
+                merged_hist: dict[str, set[str]] = {}
+                inc_hist_raw = merged_cp.get("slug_history")
+                if isinstance(inc_hist_raw, dict):
+                    for sk, cids in inc_hist_raw.items():
+                        sk_l = str(sk or "").strip().lower()
+                        if sk_l and isinstance(cids, list):
+                            for c in cids:
+                                c_l = str(c or "").strip().lower()
+                                if c_l:
+                                    merged_hist.setdefault(sk_l, set()).add(c_l)
+                inc_cs = (
+                    dict(merged_cp.get("conn_slugs") or {})
+                    if isinstance(merged_cp.get("conn_slugs"), dict)
+                    else {}
+                )
+                for c, s in inc_cs.items():
+                    c_l = str(c or "").strip().lower()
+                    s_l = str(s or "").strip().lower()
+                    if c_l and s_l:
+                        merged_hist.setdefault(s_l, set()).add(c_l)
+                live_cs = live_cp.get("conn_slugs") if isinstance(live_cp.get("conn_slugs"), dict) else {}
+                live_hist = live_cp.get("slug_history") if isinstance(live_cp.get("slug_history"), dict) else {}
+                inc_cs_lower = {str(k).strip().lower() for k in inc_cs}
+                for l_cid, l_slug in live_cs.items():
+                    lc_l = str(l_cid or "").strip().lower()
+                    ls_l = str(l_slug or "").strip().lower()
+                    if not lc_l or not ls_l:
+                        continue
+                    if concurrent_seed or ls_l in live_route_keys or lc_l in live_route_keys:
+                        if lc_l not in inc_cs_lower:
+                            inc_cs[str(l_cid)] = str(l_slug)
+                            inc_cs_lower.add(lc_l)
+                        merged_hist.setdefault(ls_l, set()).add(lc_l)
+                for l_slug, l_cids in live_hist.items():
+                    ls_l = str(l_slug or "").strip().lower()
+                    if not ls_l or not isinstance(l_cids, list):
+                        continue
+                    l_cids_l = {str(x or "").strip().lower() for x in l_cids if str(x or "").strip()}
+                    if concurrent_seed or ls_l in live_route_keys or bool(l_cids_l & live_route_keys):
+                        merged_hist.setdefault(ls_l, set()).update(l_cids_l)
+                if inc_cs:
+                    merged_cp["conn_slugs"] = inc_cs
+                if merged_hist:
+                    merged_cp["slug_history"] = {k: sorted(v) for k, v in sorted(merged_hist.items()) if v}
+                if concurrent_seed:
+                    live_pfp = {
+                        str(x).strip().lower()
+                        for x in (live_cp.get("pending_full_pull") or [])
+                        if str(x).strip()
+                    }
+                    inc_pfp = {
+                        str(x).strip().lower()
+                        for x in (merged_cp.get("pending_full_pull") or [])
+                        if str(x).strip()
+                    }
+                    if live_pfp | inc_pfp:
+                        merged_cp["pending_full_pull"] = sorted(live_pfp | inc_pfp)
             conn.execute(
                 """
                 INSERT INTO source_checkpoints (source_name, ledger_id, checkpoint_json, last_run_id, updated_at)
@@ -10768,7 +15459,7 @@ class LibraryStore:
                     last_run_id = COALESCE(excluded.last_run_id, source_checkpoints.last_run_id),
                     updated_at = excluded.updated_at
                 """,
-                (source_name, lid, json.dumps(checkpoint, sort_keys=True), last_run_id, now),
+                (source_name, lid, json.dumps(merged_cp, sort_keys=True), last_run_id, now),
             )
 
     def list_checkpoints(self, *, ledger_id: str | None = None) -> list[dict[str, Any]]:
@@ -11534,6 +16225,8 @@ class LibraryStore:
         ledger_id: str = DEFAULT_LEDGER_ID,
         actor: str,
         synced_at: str | None = None,
+        authorize_background_actor: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> list[str]:
         """Monotonically advance `accounts.last_synced_at` for authorized non-unmapped accounts."""
         who, is_system = _normalize_ingest_actor(actor)
@@ -11550,7 +16243,12 @@ class LibraryStore:
         if not clean_ids:
             return []
         touched: list[str] = []
-        with self._tx() as conn:
+        with self._tx_or_conn(_conn) as conn:
+            if not is_system and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, who, lid, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
             for aid in clean_ids:
                 row = conn.execute(
                     "SELECT ledger_id, owner_scope, owner_person, created_by, last_synced_at FROM accounts WHERE account_id = ?",
@@ -11588,9 +16286,11 @@ class LibraryStore:
         last_status: str = "",
         last_run_at: str | None = None,
         details: dict[str, Any] | None = None,
+        authorize_background_actor: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Monotonically merge and persist actor-isolated sync state for `(ledger_id, actor, provider, artifact_id, account_id)`."""
-        who, _is_sys = _normalize_ingest_actor(actor)
+        who, is_sys = _normalize_ingest_actor(actor)
         lid = ledger_id.strip().lower()
         clean_provider = provider.strip().lower()
         clean_artifact = artifact_id.strip()
@@ -11605,7 +16305,12 @@ class LibraryStore:
         new_status = (last_status or "").strip()
         new_details = details if isinstance(details, dict) else {}
 
-        with self._tx() as conn:
+        with self._tx_or_conn(_conn) as conn:
+            if not is_sys and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, who, lid, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
             existing = conn.execute(
                 """
                 SELECT account_id, covered_from, covered_to, exhausted, details_json
@@ -12158,7 +16863,7 @@ class LibraryStore:
                 except (TypeError, ValueError):
                     run_error = ""
                 if run_error:
-                    entry["detail"] = run_error
+                    entry["detail"] = _sanitize_shared_sync_error(run_error)
             if ch:
                 prev = by_channel.get(ch)
                 if prev is None or str(entry["last_run_at"] or "") > str(prev.get("last_run_at") or ""):
@@ -12261,6 +16966,8 @@ class LibraryStore:
         reason: str = "",
         run_id: str = "",
         actor: str | None = None,
+        authorize_background_actor: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Persist a coverage mark for `(ledger_id, account_id, artifact_family, period)`.
 
@@ -12279,7 +16986,12 @@ class LibraryStore:
             raise ValueError("account_id, artifact_family, and period are required")
         who, is_sys = _normalize_ingest_actor(actor) if actor is not None else (None, True)
         now = utc_now_iso()
-        with self._tx() as conn:
+        with self._tx_or_conn(_conn) as conn:
+            if not is_sys and who is not None and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, who, lid, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
             if who is not None:
                 acct_row = conn.execute(
                     "SELECT ledger_id, owner_scope, owner_person, created_by FROM accounts WHERE account_id = ?",
@@ -12409,6 +17121,8 @@ class LibraryStore:
         run_id: str = "",
         runner: str = "",
         observed_at: str | None = None,
+        authorize_background_actor: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> bool:
         """Persist actor-scoped portal inventory observations into split provider/artifact tables.
 
@@ -12445,7 +17159,12 @@ class LibraryStore:
         confirmations_list = sanitized.get("confirmations") or []
         artifacts_map = sanitized.get("artifacts") or {}
 
-        with self._tx() as conn:
+        with self._tx_or_conn(_conn) as conn:
+            if clean_actor != "system" and authorize_background_actor:
+                try:
+                    self._authorize_background_commit_conn(conn, clean_actor, clean_ledger, min_role="editor")
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
             existing = conn.execute(
                 """
                 SELECT window_from, window_to, complete, accounts_json, unrecognized_json, confirmations_json

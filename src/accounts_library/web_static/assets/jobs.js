@@ -5,12 +5,14 @@ import {
   PROVIDER_LABELS,
   TERMINAL_JOB_STATES,
   api,
+  canEditLedger,
   esc,
   fmtChannel,
   fmtPeriod,
   fmtShortTime,
   accountJobAlerts,
   buildAccountUrl,
+  buildDocUrl,
   failedJobImpact,
   fmtRelativeTime,
   formatJobBadge,
@@ -25,6 +27,7 @@ import {
   popModal,
   pushModal,
   renderDiagnosticsDetailsHtml,
+  shortAccountSlug,
   showToast,
   skipReasonLabel,
   activitySkippedSummary,
@@ -219,6 +222,7 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
   let completed = [];
   let stopReason = null;
   let starting = false;
+  let runToken = 0;
 
   const getState = () => ({
     active,
@@ -252,7 +256,8 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
 
   const advanceToCurrent = async () => {
     if (starting) return;
-    while (active && index >= 0 && index < items.length) {
+    const myRunToken = runToken;
+    while (active && myRunToken === runToken && index >= 0 && index < items.length) {
       const item = items[index];
       starting = true;
       currentJobId = null;
@@ -260,8 +265,12 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
       emitState();
       try {
         const res = await startProvider(item);
+        if (myRunToken !== runToken || !active) return;
         starting = false;
-        if (!active) return;
+        if (res === null) {
+          stop("workspace_switch");
+          return;
+        }
         if (isQueueStopAllError(res)) {
           haltStopAll(res);
           return;
@@ -284,8 +293,8 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
         emitState();
         return;
       } catch (err) {
+        if (myRunToken !== runToken || !active) return;
         starting = false;
-        if (!active) return;
         if (isQueueStopAllError(err)) {
           haltStopAll(err);
           return;
@@ -302,7 +311,7 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
       }
     }
 
-    if (active && index >= items.length) {
+    if (active && myRunToken === runToken && index >= items.length) {
       active = false;
       currentJobId = null;
       currentJobState = "";
@@ -320,7 +329,9 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
       emitToast("No due portal providers to sync", "info");
       return getState();
     }
+    runToken += 1;
     active = true;
+    starting = false;
     items = normalized.slice();
     index = 0;
     currentJobId = null;
@@ -368,7 +379,9 @@ export function createSyncQueueCoordinator({ startProvider, onStateChange, onToa
 
   const stop = (reason = "user") => {
     if (!active) return getState();
+    runToken += 1;
     active = false;
+    starting = false;
     currentJobId = null;
     currentJobState = "";
     stopReason = reason;
@@ -401,14 +414,23 @@ export function formatSyncQueueStatus(queueState) {
 
 const _syncQueue = createSyncQueueCoordinator({
   startProvider: async (item) => {
+    const startLedger = String(item._ledgerId ?? state.ledgerId ?? "");
+    const startBootSeq = Number.isInteger(item._bootSeq) ? item._bootSeq : state.bootSeq;
+    if (startBootSeq !== state.bootSeq || String(state.ledgerId || "") !== startLedger) {
+      return null;
+    }
     const res = await api("/api/fetch/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: item.provider, runner: "laptop", mode: "standard" }),
+      body: JSON.stringify({ provider: item.provider, runner: "laptop", mode: "standard", ledger_id: startLedger }),
     });
+    if (startBootSeq !== state.bootSeq || String(state.ledgerId || "") !== startLedger) {
+      return null;
+    }
     if (res?.job_id) {
       state.dismissedJobIds.delete(res.job_id);
       state.prevJobStates.set(res.job_id, "starting");
+      state.jobLedgerIds.set(res.job_id, startLedger);
     }
     if (state.fetchJobsTimer) clearTimeout(state.fetchJobsTimer);
     state.fetchJobsTimer = setTimeout(() => pollFetchJobs(false), 1200);
@@ -427,7 +449,13 @@ export function getSyncQueueState() {
 }
 
 export async function startDueSyncQueue(rows = state.coverage?.rows || [], me = state.me) {
-  const items = planDueSyncQueue(rows, me);
+  const startLedger = String(state.ledgerId || "");
+  const startBootSeq = state.bootSeq;
+  const items = planDueSyncQueue(rows, me).map((item) => ({
+    ...item,
+    _ledgerId: startLedger,
+    _bootSeq: startBootSeq,
+  }));
   return _syncQueue.start(items);
 }
 
@@ -448,7 +476,9 @@ export function openCustomRangeModal({ provider, accountId, statusEl }) {
   customRangeTarget = { provider, accountId: accountId || "", statusEl: statusEl || null };
   const label = PROVIDER_LABELS[provider] || provider;
   const sub = document.getElementById("custom-range-subtitle");
-  if (sub) sub.textContent = accountId ? `${label} · ${accountId}` : label;
+  const acctObj = accountId ? state.accounts.find((a) => a.account_id === accountId) : null;
+  const acctLabel = acctObj?.display_name || shortAccountSlug(accountId);
+  if (sub) sub.textContent = accountId ? `${label} · ${acctLabel}` : label;
   const fromEl = document.getElementById("custom-range-from");
   const toEl = document.getElementById("custom-range-to");
   const monthEl = document.getElementById("custom-range-month");
@@ -632,13 +662,27 @@ export function closeTrackedPopup(jobId) {
   return true;
 }
 
+let _ingestRefreshSeq = 0;
+
 export async function refreshLibraryAfterIngest() {
+  const mySeq = ++_ingestRefreshSeq;
+  const startBootSeq = state.bootSeq;
+  const reqLedger = String(state.ledgerId || "");
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
+  const isStale = () =>
+    mySeq !== _ingestRefreshSeq ||
+    state.bootSeq !== startBootSeq ||
+    String(state.ledgerId || "") !== reqLedger;
   try {
     const [me, accts, cov] = await Promise.all([
-      api(`/api/me?${ledgerParam()}`),
-      api(`/api/accounts?${ledgerParam()}`),
-      api(`/api/coverage?${ledgerParam()}`),
+      api(`/api/me?${reqLedgerQ}`),
+      api(`/api/accounts?${reqLedgerQ}`),
+      api(`/api/coverage?${reqLedgerQ}`),
     ]);
+    if (isStale()) return;
+    if (reqLedger && me?.active_ledger_id && String(me.active_ledger_id).trim().toLowerCase() !== reqLedger.toLowerCase()) {
+      return;
+    }
     state.me = me;
     state.ledgers = me.ledgers || [];
     state.accounts = accts.accounts || [];
@@ -714,7 +758,12 @@ export function renderFetchJobTray() {
   const tray = document.getElementById("fetch-job-tray");
   if (!tray) return;
   // A run that found nothing new is announced by its toast and the account header; no card.
-  const undismissed = (state.fetchJobs || []).filter((j) => !state.dismissedJobIds.has(j.job_id) && (j.state !== "empty" || isOtherLoginJob(j)));
+  const undismissed = (state.fetchJobs || []).filter(
+    (j) =>
+      !state.dismissedJobIds.has(j.job_id) &&
+      (!j.ledger_id || !state.ledgerId || j.ledger_id === state.ledgerId) &&
+      (j.state !== "empty" || isOtherLoginJob(j))
+  );
   const { shown: visible, elsewhere } = partitionTrayJobs(undismissed, state.selectedAccountId);
   if (!visible.length && !elsewhere.length) {
     tray.classList.add("hidden");
@@ -755,7 +804,7 @@ export function renderFetchJobTray() {
         chunks.push(`<div class="job-doc-group">${esc(aname)} (${items.length})</div>`);
         for (const d of items) {
           chunks.push(
-            `<a class="job-doc-link" href="/d/${encodeURIComponent(d.document_id)}" data-job-doc="${esc(d.document_id)}">
+            `<a class="job-doc-link" href="${esc(buildDocUrl(d.document_id, { ledgerId: d.ledger_id }))}" data-job-doc="${esc(d.document_id)}">
               <span class="job-doc-name" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span class="badge ${d.created ? "ok" : ""}">${d.created ? "New" : "Same"}</span>
             </a>`
@@ -910,12 +959,16 @@ export function renderFetchJobTray() {
   });
   tray.querySelectorAll("[data-focus-job]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const startLedger = String(state.ledgerId || "");
+      const startBootSeq = state.bootSeq;
       btn.disabled = true;
       const jid = btn.dataset.focusJob;
       try {
         await api(`/api/fetch/jobs/${encodeURIComponent(jid)}/focus`, { method: "POST" });
       } catch (err) {
-        showToast(`Could not focus Chrome tab: ${err.message || err.status}`, "err");
+        if (state.bootSeq === startBootSeq && String(state.ledgerId || "") === startLedger) {
+          showToast(`Could not focus Chrome tab: ${err.message || err.status}`, "err");
+        }
       } finally {
         btn.disabled = false;
       }
@@ -923,15 +976,21 @@ export function renderFetchJobTray() {
   });
   tray.querySelectorAll("[data-cancel-job]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const startLedger = String(state.ledgerId || "");
+      const startBootSeq = state.bootSeq;
       btn.disabled = true;
       const jid = btn.dataset.cancelJob;
       try {
         await api(`/api/fetch/jobs/${encodeURIComponent(jid)}/cancel`, { method: "POST" });
         closeTrackedPopup(jid);
-        await pollFetchJobs(true);
+        if (state.bootSeq === startBootSeq && String(state.ledgerId || "") === startLedger) {
+          await pollFetchJobs(true);
+        }
       } catch (err) {
         btn.disabled = false;
-        showToast(`Cancel failed: ${err.message || err.status}`);
+        if (state.bootSeq === startBootSeq && String(state.ledgerId || "") === startLedger) {
+          showToast(`Cancel failed: ${err.message || err.status}`);
+        }
       }
     });
   });
@@ -950,7 +1009,7 @@ export function renderFetchJobTray() {
     btn.addEventListener("click", () => {
       const job = (state.fetchJobs || []).find((j) => j.job_id === btn.dataset.retryJob);
       if (!job) return;
-      const opts = { mode: "standard" };
+      const opts = { mode: "standard", ledgerId: job.ledger_id || state.ledgerId };
       // A wrong-login check retries as the planner's whole-postbox check, not a fixed range.
       if (isOtherLoginJob(job)) { /* planner decides */ }
       else if (job.from_date) { opts.fromDate = job.from_date; opts.toDate = job.to_date || ""; }
@@ -967,7 +1026,7 @@ export function renderFetchJobTray() {
     btn.addEventListener("click", () => {
       const job = (state.fetchJobs || []).find((j) => j.job_id === btn.dataset.resumeBackfillJob);
       if (!job) return;
-      startVncFetch(job.provider, { mode: "standard" }, btn, null, job.account_id || "").then((started) => {
+      startVncFetch(job.provider, { mode: "standard", ledgerId: job.ledger_id || state.ledgerId }, btn, null, job.account_id || "").then((started) => {
         if (!started) return;
         state.dismissedJobIds.add(job.job_id);
         persistDismissedJobIds();
@@ -1006,21 +1065,27 @@ export function renderFetchJobTray() {
 export async function pollFetchJobs(immediate = false) {
   if (state.sessionExpired) return;
   const mySeq = ++state.pollSeq;
+  const reqLedger = state.ledgerId;
+  const reqBootSeq = state.bootSeq;
+  const isStalePoll = () => mySeq !== state.pollSeq || reqBootSeq !== state.bootSeq || reqLedger !== state.ledgerId;
   if (state.fetchJobsTimer) {
     clearTimeout(state.fetchJobsTimer);
     state.fetchJobsTimer = null;
   }
   try {
-    const res = await api("/api/fetch/jobs");
-    if (mySeq !== state.pollSeq) return;
+    const res = await api(`/api/fetch/jobs?${ledgerParam()}`);
+    if (isStalePoll()) return;
     const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
     let needsRefresh = false;
 
     const currentJobIds = new Set(jobs.map((j) => j.job_id));
     for (const [prevId, prevState] of state.prevJobStates.entries()) {
+      const prevLedger = state.jobLedgerIds?.get(prevId);
+      if (prevLedger && reqLedger && prevLedger !== reqLedger) continue;
       if (ACTIVE_JOB_STATES.has(prevState) && !currentJobIds.has(prevId)) {
         closeTrackedPopup(prevId);
         state.prevJobStates.delete(prevId);
+        state.jobLedgerIds?.delete(prevId);
         needsRefresh = true;
         showToast("Server restarted during download — refreshing library to check archived statements");
       }
@@ -1067,23 +1132,27 @@ export async function pollFetchJobs(immediate = false) {
         }
       }
       state.prevJobStates.set(job.job_id, cur);
+      if (job.ledger_id || reqLedger) {
+        state.jobLedgerIds?.set(job.job_id, job.ledger_id || reqLedger);
+      }
     }
 
     state.fetchJobs = jobs;
     renderFetchJobTray();
     refreshRailIfAlertsChanged();
     await _syncQueue.onJobsUpdate(jobs);
+    if (isStalePoll()) return;
     if (needsRefresh) {
       await refreshLibraryAfterIngest();
     }
-    if (mySeq !== state.pollSeq) return;
+    if (isStalePoll()) return;
     const hasActive = jobs.some((j) => ACTIVE_JOB_STATES.has(j.state)) || _syncQueue.isActive();
     if (hasActive || (immediate && jobs.some((j) => j.state === "ready"))) {
       if (state.fetchJobsTimer) clearTimeout(state.fetchJobsTimer);
       state.fetchJobsTimer = setTimeout(() => pollFetchJobs(false), 2000);
     }
   } catch (err) {
-    if (mySeq !== state.pollSeq) return;
+    if (isStalePoll()) return;
     if (state.sessionExpired || err?.status === 401) {
       if (state.fetchJobsTimer) {
         clearTimeout(state.fetchJobsTimer);
@@ -1102,6 +1171,9 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
   const opts = typeof optsOrMonth === "string"
     ? { month: optsOrMonth, mode: state.fetchMode || "standard" }
     : (optsOrMonth || {});
+  const startLedger = String(opts.ledgerId || state.ledgerId || "");
+  const startBootSeq = state.bootSeq;
+  const isStaleStart = () => state.bootSeq !== startBootSeq || String(state.ledgerId || "") !== startLedger;
   const label = PROVIDER_LABELS[provider] || provider;
   const runner = effectiveFetchRunner(provider);
   const initialDeviceUrl = runner === "android"
@@ -1120,7 +1192,7 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
         : `Opening ${label} sign-in window…`;
   }
   try {
-    const payload = { provider, runner, mode: opts.mode || "standard" };
+    const payload = { provider, runner, mode: opts.mode || "standard", ledger_id: startLedger };
     if (opts.fromDate && /^20\d{2}-\d{2}-\d{2}$/.test(opts.fromDate)) {
       payload.from_date = opts.fromDate;
       if (opts.toDate && /^20\d{2}-\d{2}-\d{2}$/.test(opts.toDate)) payload.to_date = opts.toDate;
@@ -1135,6 +1207,12 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
     });
     if (btn) btn.disabled = false;
     if (statusEl) statusEl.textContent = "";
+    if (isStaleStart()) {
+      if (popup && !popup.closed) {
+        try { popup.close(); } catch { /* ignore */ }
+      }
+      return false;
+    }
 
     if (res && (res.runner === "laptop" || res.runner === "android")) {
       const respDeviceUrl = res.runner === "android"
@@ -1147,7 +1225,10 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
         try { popup.close(); } catch { /* ignore */ }
       }
       state.dismissedJobIds.delete(res.job_id);
-      if (res.job_id) state.prevJobStates.set(res.job_id, "starting");
+      if (res.job_id) {
+        state.prevJobStates.set(res.job_id, "starting");
+        state.jobLedgerIds.set(res.job_id, startLedger);
+      }
       showToast(
         res.runner === "android"
           ? `Started ${label} on mobile device`
@@ -1163,6 +1244,7 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
       if (res.job_id) {
         state.dismissedJobIds.delete(res.job_id);
         state.prevJobStates.set(res.job_id, "starting");
+        state.jobLedgerIds.set(res.job_id, startLedger);
       }
       if (popup && !popup.closed) {
         popup.location.replace(res.url);
@@ -1180,6 +1262,7 @@ export async function startVncFetch(provider, optsOrMonth, btn, statusEl, accoun
       try { popup.close(); } catch { /* ignore */ }
     }
     if (btn) btn.disabled = false;
+    if (isStaleStart()) return false;
     const msg = `Could not start ${label} fetch: ${err.message || err.status}`;
     if (statusEl) {
       statusEl.className = "fetch-status-note err";
@@ -1198,6 +1281,16 @@ export function renderActionControlHtml(row, { compact = false, extraMenuItemsHt
   const vncCapable = isPortalRow(row);
   const providerSlug = String(row.provider || "").trim().toLowerCase() || (row.account_id || "").split("-")[0];
 
+  if (!canEditLedger()) {
+    if (extraMenuItemsHtml && extraMenuItemsHtml.trim()) {
+      return `<details class="sync-overflow"><summary class="btn btn-xs sync-overflow-trigger" aria-label="More options" title="More options">⋯</summary><div class="sync-overflow-menu" role="menu">${extraMenuItemsHtml}</div></details>`;
+    }
+    if (row.status === "closed") {
+      return `<span class="acct-meta">${row.closed_on ? `Closed ${esc(row.closed_on)}` : "Closed"}</span>`;
+    }
+    return `<span class="acct-meta">${esc(fmtChannel(row.channel, row))}</span>`;
+  }
+
   if (row.status === "closed") {
     const closedLabel = `<span class="acct-meta">${row.closed_on ? `Closed ${esc(row.closed_on)}` : "Closed"}</span>`;
     if (!extraMenuItemsHtml) return closedLabel;
@@ -1210,12 +1303,23 @@ export function renderActionControlHtml(row, { compact = false, extraMenuItemsHt
   const canSync = hasServerRunners
     ? eligibleRunners.length > 0
     : (vncCapable && eligibleRunners.length > 0);
-  const hasAutoFeed = autoFeeds.has(row.channel) && !compact;
+  const synciConnFeeds = [...autoFeeds].filter((s) => String(s || "").startsWith("synci-conn:"));
+  let feedSource = null;
+  if (autoFeeds.has(row.channel)) {
+    feedSource = row.channel;
+  } else if (row.channel === "synci" && synciConnFeeds.length > 0) {
+    feedSource = synciConnFeeds.length === 1 ? synciConnFeeds[0] : "";
+  }
+  const hasAutoFeed = feedSource !== null && !compact;
+  const isSynciFeed = row.channel === "synci" || (feedSource && feedSource.startsWith("synci-conn:"));
+  const feedTitle = isSynciFeed
+    ? "Sync latest balances and statements from Synci Open Banking"
+    : `Rescan local ${fmtChannel(row.channel)} mirror for new files`;
   const refreshMenuItem = hasAutoFeed && canSync
-    ? `<button type="button" class="sync-menu-item feed-refresh-btn" role="menuitem" data-source="${esc(row.channel)}" title="Rescan local ${esc(fmtChannel(row.channel))} mirror for new files">Refresh ${esc(fmtChannel(row.channel))}</button>`
+    ? `<button type="button" class="sync-menu-item feed-refresh-btn" role="menuitem" data-source="${esc(feedSource)}" title="${esc(feedTitle)}">Refresh ${esc(fmtChannel(row.channel))}</button>`
     : "";
   if (hasAutoFeed && !canSync) {
-    controls.push(`<button type="button" class="btn btn-xs feed-refresh-btn" data-source="${esc(row.channel)}" title="Rescan local ${esc(fmtChannel(row.channel))} mirror for new files">Refresh ${esc(fmtChannel(row.channel))}</button>`);
+    controls.push(`<button type="button" class="btn btn-xs feed-refresh-btn" data-source="${esc(feedSource)}" title="${esc(feedTitle)}">Refresh ${esc(fmtChannel(row.channel))}</button>`);
   }
   if (canSync) {
     const plan = row.sync_plan || null;

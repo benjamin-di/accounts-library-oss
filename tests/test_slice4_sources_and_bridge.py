@@ -233,7 +233,7 @@ def test_synci_api_transport_unified_checkpoint_and_neutral_user_agent(tmp_path:
     routes = {
         "bank-alpha-de-1001": SynciAccountRoute("bank-alpha-checking", "ledger", "bank-alpha", active=True),
     }
-    src = SynciSource(transport, routes=routes, now_fn=lambda: fixed_now)
+    src = SynciSource(transport, routes=routes, min_interval_hours=0.0, now_fn=lambda: fixed_now)
     store = LibraryStore(tmp_path / "data")
     runner = SourceRunner(store)
 
@@ -259,7 +259,7 @@ def test_synci_api_transport_unified_checkpoint_and_neutral_user_agent(tmp_path:
     cid_routes = {
         "conn_1001": SynciAccountRoute("bank-alpha-checking", "ledger", "bank-alpha", active=True),
     }
-    cid_src = SynciSource(transport, routes=cid_routes, now_fn=lambda: fixed_now)
+    cid_src = SynciSource(transport, routes=cid_routes, min_interval_hours=0.0, now_fn=lambda: fixed_now)
     cid_store = LibraryStore(tmp_path / "data-cid")
     cid_runner = SourceRunner(cid_store)
     ar1 = cid_runner.run(cid_src)

@@ -595,12 +595,37 @@ class TranslationLane:
             ).fetchone()
         return self._attempts.get(int(row["id"]), 0) if row is not None else 0
 
-    # work discovery: newest documents first ---------------------------------------------------
+    # work discovery: round-robin across ledgers, newest documents first within each ledger ----
     def _pending(self, limit: int, document_id: str | None = None) -> list[_Pending]:
-        sql = _pending_sql(bool(document_id))
-        params: list[Any] = [document_id] if document_id else []
-        sql += " ORDER BY d.captured_at DESC, d.document_id DESC, s.ordinal LIMIT ?"
-        params.append(int(limit))
+        if document_id:
+            sql = _pending_sql(True) + " ORDER BY d.captured_at DESC, d.document_id DESC, s.ordinal LIMIT ?"
+            params: list[Any] = [document_id, int(limit)]
+        else:
+            aud = audience_sql("b")
+            sql = f"""
+                WITH ranked AS (
+                    SELECT s.id, s.document_id, s.markdown, {aud} AS audience,
+                           d.captured_at, s.ordinal,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY b.ledger_id
+                               ORDER BY d.captured_at DESC, d.document_id DESC, s.ordinal
+                           ) AS ledger_rank
+                    FROM sections s
+                    JOIN documents d ON d.document_id = s.document_id
+                    JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+                    LEFT JOIN section_translations st ON st.section_id = s.id
+                    WHERE (
+                        st.section_id IS NULL
+                        OR st.status = 'pending'
+                        OR (st.status = 'translated' AND st.audience != {aud})
+                    )
+                )
+                SELECT id, document_id, markdown, audience
+                FROM ranked
+                ORDER BY ledger_rank ASC, captured_at DESC, document_id DESC, ordinal ASC
+                LIMIT ?
+            """
+            params = [int(limit)]
         with self.store._read_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [

@@ -116,6 +116,9 @@ export const FAMILY_LABELS = {
 export const PROVIDER_LABELS = {};
 
 export function syncProviderLabelsFromMe(me, accounts = []) {
+  for (const key of Object.keys(PROVIDER_LABELS)) {
+    delete PROVIDER_LABELS[key];
+  }
   const policies = me?.capture_policies || me?.policies || {};
   for (const [pid, pol] of Object.entries(policies)) {
     const slug = String(pid || "").trim().toLowerCase();
@@ -182,7 +185,8 @@ export const ROLE_LABELS = {
 
 export const state = {
   me: null,
-  ledgerId: "financial",
+  accountsLoaded: false,
+  ledgerId: "",
   ledgers: [],
   accounts: [],
   coverage: null,
@@ -219,6 +223,7 @@ export const state = {
   docOffset: 0,
   docHasMore: false,
   docLoading: false,
+  bootSeq: 0,
   renderSeq: 0,
   cmdIdx: -1,
   hitIdx: -1,
@@ -250,6 +255,7 @@ export const state = {
   searchAccountId: "",
   searchFamily: "",
   prevJobStates: new Map(),
+  jobLedgerIds: new Map(),
   openPopups: new Map(),
   sessionExpired: false,
   syncingSources: new Set(),
@@ -354,6 +360,9 @@ export function esc(str) {
 
 /** Resolve a channel (plus provenance for legacy pushes) to the key used by CHANNEL_LABELS/DETAILS. */
 export function resolveChannelKey(ch, ctx = null) {
+  if (typeof ch === "string" && ch.toLowerCase().startsWith("synci-conn:")) {
+    return "synci";
+  }
   if (ch === "push" && ctx && typeof ctx === "object") {
     const prov = parseProvenance(ctx);
     const runner = String(prov.runner || ctx.runner || "").trim().toLowerCase();
@@ -379,6 +388,17 @@ export function fmtChannel(ch, ctx = null) {
   return CHANNEL_LABELS[key] || (isSftpChannel(key) ? "SFTP feed" : key) || "—";
 }
 
+export function fmtFeedLabel(sourceName, fallbackDisplayName = "") {
+  const explicit = String(fallbackDisplayName || "").trim();
+  if (explicit) return explicit;
+  const raw = String(sourceName || "").trim();
+  if (!raw) return "—";
+  const match = (state.feeds?.sources || []).find((s) => s && s.source_name === raw);
+  const fromFeeds = String(match?.display_name || "").trim();
+  if (fromFeeds) return fromFeeds;
+  return fmtChannel(raw);
+}
+
 export function fmtChannelDetail(ch, ctx = null) {
   const key = resolveChannelKey(ch, ctx);
   return CHANNEL_DETAILS[key] || (isSftpChannel(key) ? "Delivered by the provider over SFTP" : "");
@@ -395,11 +415,147 @@ export function fmtFamily(fam) {
 export function fmtScope(scope) {
   const key = String(scope || "").trim().toLowerCase();
   if (!key) return "—";
-  if (key === "ledger" || key === "joint" || key === "shared") return "Shared";
+  if (key === "ledger" || key === "joint" || key === "shared") {
+    return isAclManagedLedger() ? "Workspace" : "Shared";
+  }
   if (key === "private" || key === "personal" || key === "private_unscoped") return "Private";
   if (key === "restricted") return "Restricted";
   const labels = state.me?.person_labels || {};
   return labels[key] || key;
+}
+
+export function isLedgerActive() {
+  if (!state.me) return false;
+  const directStatus = String(state.me.ledger_status || "").trim().toLowerCase();
+  if (directStatus) return directStatus === "active";
+  const activeId = String(state.me.active_ledger_id || state.ledgerId || "").trim().toLowerCase();
+  const list = Array.isArray(state.me.ledgers) ? state.me.ledgers : (Array.isArray(state.ledgers) ? state.ledgers : []);
+  const match = list.find((l) => String(l?.ledger_id || "").trim().toLowerCase() === activeId);
+  if (match && match.status != null && String(match.status).trim() !== "") {
+    return String(match.status).trim().toLowerCase() === "active";
+  }
+  return true;
+}
+
+export function canEditLedger() {
+  if (!state.me) return false;
+  if (!isLedgerActive()) return false;
+  return String(state.me.ledger_role || "owner").trim().toLowerCase() !== "viewer";
+}
+
+export function isAclManagedLedger() {
+  return Boolean(state.me?.ledger_acl_managed);
+}
+
+export function sharedScopeOptionLabel() {
+  if (isAclManagedLedger()) {
+    const mc = Number(state.me?.ledger_member_count || 0);
+    return mc > 1 ? "Workspace (shared with members)" : "Workspace (default)";
+  }
+  return "Shared with household";
+}
+
+export function sharedTargetNoun() {
+  return isAclManagedLedger() ? "workspace" : "household";
+}
+
+export function shortAccountSlug(accountId) {
+  const raw = String(accountId || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("unmapped:")) return raw;
+  const activeLedger = String(state.ledgerId || "").trim();
+  if (activeLedger && raw.startsWith(`${activeLedger}:`) && raw.length > activeLedger.length + 1) {
+    return raw.slice(activeLedger.length + 1);
+  }
+  const m = raw.match(/^(?:personal-[a-z0-9_-]{6,}|ws-[0-9a-f-]{8,}|u[_-][0-9a-f]{10,}(?:-[a-z0-9-]+)?|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i);
+  if (m && m[1]) return m[1];
+  return raw;
+}
+
+export function isOpaqueUuidId(value) {
+  const s = String(value || "").trim();
+  return /^(?:personal-)?(?:u[_-][0-9a-f]{12,}|[0-9a-f]{12,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(s);
+}
+
+/** Return user-configurable option specs for a provider from `/api/me` fetch_capabilities. */
+export function getProviderOptionSpecs(providerSlug) {
+  const slug = String(providerSlug || "").trim().toLowerCase();
+  if (!slug) return [];
+  const cap = state.me?.fetch_capabilities?.[slug];
+  if (!cap || typeof cap !== "object") return [];
+  const opts = cap.options;
+  const out = [];
+  if (Array.isArray(opts)) {
+    for (const item of opts) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || item.key || "").trim();
+      if (!name || name === "auto_widen") continue;
+      out.push({
+        name,
+        label: String(item.label || name.replace(/_/g, " ")),
+        description: String(item.description || item.help || ""),
+        defaultValue: item.default != null ? String(item.default) : "",
+        choices: Array.isArray(item.choices) ? item.choices.map((c) => String(c)) : [],
+      });
+    }
+  } else if (opts && typeof opts === "object") {
+    for (const [name, spec] of Object.entries(opts)) {
+      if (!name || name === "auto_widen") continue;
+      if (spec && typeof spec === "object") {
+        out.push({
+          name,
+          label: String(spec.label || name.replace(/_/g, " ")),
+          description: String(spec.description || spec.help || ""),
+          defaultValue: spec.default != null ? String(spec.default) : "",
+          choices: Array.isArray(spec.choices) ? spec.choices.map((c) => String(c)) : [],
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function renderProviderOptionsFieldsHtml(providerSlug, currentValues = {}, idPrefix = "opt") {
+  const specs = getProviderOptionSpecs(providerSlug);
+  if (!specs.length) return "";
+  const vals = currentValues && typeof currentValues === "object" ? currentValues : {};
+  return specs
+    .map((spec) => {
+      const cur = vals[spec.name] != null ? String(vals[spec.name]) : "";
+      const fieldId = `${idPrefix}-${spec.name}`;
+      const titleText = spec.label.charAt(0).toUpperCase() + spec.label.slice(1);
+      const helpHtml = spec.description ? `<div class="acct-meta">${esc(spec.description)}</div>` : "";
+      if (spec.choices.length) {
+        const defLabel = spec.defaultValue ? `Default (${spec.defaultValue})` : "Default";
+        const optionsHtml = [
+          `<option value="">${esc(defLabel)}</option>`,
+          ...spec.choices.map(
+            (ch) => `<option value="${esc(ch)}"${cur === ch ? " selected" : ""}>${esc(ch)}</option>`
+          ),
+        ].join("");
+        return `<label>${esc(titleText)}
+          <select data-fetch-opt="${esc(spec.name)}" id="${esc(fieldId)}">${optionsHtml}</select>
+          ${helpHtml}
+        </label>`;
+      }
+      const placeholder = spec.defaultValue ? `Default: ${spec.defaultValue}` : "";
+      return `<label>${esc(titleText)}
+        <input type="text" data-fetch-opt="${esc(spec.name)}" id="${esc(fieldId)}" value="${esc(cur)}" placeholder="${esc(placeholder)}" maxlength="256" />
+        ${helpHtml}
+      </label>`;
+    })
+    .join("");
+}
+
+export function collectProviderOptionsFromContainer(container) {
+  if (!container) return {};
+  const out = {};
+  container.querySelectorAll("[data-fetch-opt]").forEach((el) => {
+    const key = String(el.dataset.fetchOpt || "").trim();
+    const val = String(el.value || "").trim();
+    if (key && val) out[key] = val;
+  });
+  return out;
 }
 
 export function fmtBytes(n) {
@@ -739,7 +895,7 @@ function archiveMemberLabel(m) {
 }
 
 function archiveDocLink(id, label, { cls = "", title = "", current = false } = {}) {
-  return `<a class="${cls}${current ? " is-current" : ""}" href="/d/${encodeURIComponent(id)}" data-archive-doc="${esc(id)}"${title ? ` title="${esc(title)}"` : ""}${current ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
+  return `<a class="${cls}${current ? " is-current" : ""}" href="${esc(buildDocUrl(id))}" data-archive-doc="${esc(id)}"${title ? ` title="${esc(title)}"` : ""}${current ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
 }
 
 /** List-row marker for a file unpacked from a ZIP; the reader's archive strip links back to the ZIP. */
@@ -894,9 +1050,29 @@ export function buildFamilyOptionsHtml(selectedFamily = "") {
   return html;
 }
 
+export function workspaceRootUrl(ledgerId = state.ledgerId) {
+  const lid = String(ledgerId || "").trim();
+  return lid && (state.ledgers || []).length > 1 ? `/?ledger_id=${encodeURIComponent(lid)}` : "/";
+}
+
+export function buildDocUrl(docId, { ledgerId = null, highlight = "", proofLabel = "", proofPeriod = "" } = {}) {
+  const lid = String(ledgerId || state.ledgerId || "").trim();
+  const qp = new URLSearchParams();
+  if (lid) qp.set("ledger_id", lid);
+  if (highlight) qp.set("highlight", highlight);
+  if (proofLabel) qp.set("proof_label", proofLabel);
+  if (proofPeriod) qp.set("proof_period", proofPeriod);
+  const qs = qp.toString();
+  return `/d/${encodeURIComponent(docId)}${qs ? `?${qs}` : ""}`;
+}
+
 export function buildAccountUrl(accountId, subtab = "documents", family = "", period = "", channel = "", leg = "") {
-  if (state.triageMode) return "/?triage=1";
+  const multi = (state.ledgers || []).length > 1 && Boolean(state.ledgerId);
+  if (state.triageMode) {
+    return multi ? `/?ledger_id=${encodeURIComponent(state.ledgerId)}&triage=1` : "/?triage=1";
+  }
   const params = new URLSearchParams();
+  if (multi) params.set("ledger_id", state.ledgerId);
   if (accountId) params.set("account", accountId);
   if (accountId && subtab && subtab !== "documents") params.set("tab", subtab);
   if (family) params.set("family", family);
@@ -940,7 +1116,7 @@ export function stripExtractionManifest(markdown) {
 
 export function pushAccountUrl() {
   const url = buildAccountUrl(state.selectedAccountId, state.accountSubtab, state.familyFilter, state.periodFilter, state.channelFilter, state.legFilter);
-  history.pushState({}, "", url);
+  history.pushState({ ledgerId: state.ledgerId }, "", url);
 }
 
 export function showSessionExpiredBanner() {
@@ -951,7 +1127,7 @@ export function showSessionExpiredBanner() {
     state.fetchJobsTimer = null;
   }
   if (document.getElementById("session-expired-banner")) return;
-  const next = encodeURIComponent(location.pathname + location.search);
+  const next = encodeURIComponent(location.pathname);
   const el = document.createElement("div");
   el.id = "session-expired-banner";
   el.className = "session-expired-banner";
@@ -1334,9 +1510,13 @@ export function mergeAndSortActivity(events, runs, limit = 60) {
         }
       : null;
     const rawSource = String(e.account_id || e.channel || "—");
-    const unmappedMatch = rawSource.match(/^unmapped:([^:]+)(?::|$)/i);
-    const sourceLabel = unmappedMatch
-      ? `${capitalize(unmappedMatch[1].replace(/[-_]+/g, " "))} (unmapped)`
+    const isUnmapped = /^unmapped:/i.test(rawSource);
+    const unmappedParts = isUnmapped ? rawSource.split(":") : [];
+    const unmappedSlug = isUnmapped
+      ? (String(e.provider || "").trim() || (unmappedParts.length >= 4 ? unmappedParts[2] : unmappedParts[1]) || "upload")
+      : "";
+    const sourceLabel = isUnmapped
+      ? `${capitalize(unmappedSlug.replace(/[-_]+/g, " "))} (unmapped)`
       : rawSource;
     items.push({
       ts,
@@ -1589,6 +1769,14 @@ export function closeTopModal() {
     }
   }
   return false;
+}
+
+export function closeAllModals() {
+  let closed = false;
+  while (closeTopModal()) {
+    closed = true;
+  }
+  return closed;
 }
 
 export function highlightTermsInHtml(html, query) {

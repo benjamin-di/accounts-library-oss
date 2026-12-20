@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import anyio
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Route
 
 from accounts_library import __version__
@@ -44,7 +44,7 @@ from accounts_library.fetch_jobs import FetchJobManager, RelayHandle
 from accounts_library.freshness import build_consumer_coverage, build_ledger_coverage
 from accounts_library.image_variants import VALID_IMAGE_VARIANTS, render_image_variant
 from accounts_library.ingest import (
-    extract_routing_facts,
+    extract_document_routing_inputs,
     record_ingest_completion,
     sanitize_diagnostics,
     sanitize_timings,
@@ -56,17 +56,22 @@ from accounts_library.library_service import (
     can_write_account,
     create_account,
     ingest_document_bytes,
+    slugify_account_id,
 )
 from accounts_library.mcp_server import (
     DEFAULT_ALLOWED_PERSONS,
+    caller_eligible_for_auto_provision,
     get_identity_actor_header,
 )
 from accounts_library.models import (
     DEFAULT_ACCOUNT_CLASSES,
     DEFAULT_CHANNELS,
     DEFAULT_LEDGER_ID,
+    VALID_ACCOUNT_STATUSES,
     DocumentRecord,
     scope_is_subset,
+    validate_account_class,
+    validate_channel,
 )
 from accounts_library.observed_inventory import build_observed_provider_panel
 from accounts_library.pins import (
@@ -87,14 +92,27 @@ from accounts_library.reading import (
 from accounts_library.reading import reader_token as resolve_reader_token
 from accounts_library.reading import reader_url as resolve_reader_url
 from accounts_library.search import compute_section_diff
+from accounts_library.secrets import (
+    SecretDecryptionError,
+    SecretsKeyMissingError,
+    secrets_key_configured,
+)
+from accounts_library.sources.synci import SynciApiTransport, SynciError
 from accounts_library.store import (
     DEFAULT_CONSUMER,
     TRASH_RETENTION_DAYS,
+    AccountExistsError,
+    AccountNotEmptyError,
     DocumentInTrashError,
+    LedgerNotEmptyError,
     LibraryStore,
     RuleConflictError,
+    SynciTokenRevokedError,
     TrashRestoreConflictError,
     is_month_key,
+    sanitize_fetch_options,
+    sanitize_period_repair_history,
+    validate_provenance_scalar,
 )
 from accounts_library.subaccounts import RESERVED_SUBACCOUNT_IDS
 from accounts_library.sync_plan import (
@@ -271,10 +289,150 @@ def _content_disposition(kind: str, name: str) -> str:
     return f"{kind}; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
-def _doc_json(doc: DocumentRecord) -> dict[str, Any]:
+_DOC_JSON_SAFE_PROVENANCE_KEYS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "runner",
+        "target_kind",
+        "provider",
+        "channel",
+        "artifact_id",
+        "artifact",
+        "doc_type",
+        "kind",
+        "category",
+        "period",
+        "period_locked",
+        "family_locked",
+        "content_addressed",
+        "flex_window",
+        "scope",
+        "placement_scope",
+        "extraction_backend",
+        "extraction_fallback",
+        "statement_issue_date",
+        "decode_stamped_catalog_id",
+    }
+)
+_DOC_JSON_SAFE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "provider",
+        "channel",
+        "artifact_id",
+        "artifact",
+        "doc_type",
+        "kind",
+        "category",
+        "currency",
+        "period",
+        "scope",
+        "placement_scope",
+    }
+)
+_DOC_JSON_PRIVATE_TRIAGE_META_KEYS: frozenset[str] = _DOC_JSON_SAFE_META_KEYS | frozenset({"rel", "owner"})
+_ZIP_BUDGET_ERR_RE = re.compile(r"^ZIP (?:archive|member) exceeded [a-z ]+(?: \(\d+\))?\.$")
+_XLSX_BUDGET_ERR_RE = re.compile(r"^XLSX archive exceeded [a-z ]+\.$")
+
+
+def _sanitize_extraction_error(raw_err: Any, *, is_private_triage: bool = False) -> str:
+    msg = str(raw_err or "").strip()
+    if not msg:
+        return ""
+    if is_private_triage:
+        return msg
+    if msg.startswith("Invalid ZIP archive"):
+        return "Invalid ZIP archive."
+    if _ZIP_BUDGET_ERR_RE.match(msg) or _XLSX_BUDGET_ERR_RE.match(msg):
+        return msg
+    if msg.startswith("Unsafe XML "):
+        return "Unsafe XML construct rejected."
+    if msg.startswith("Invalid JSON document"):
+        return "Invalid JSON document."
+    lowered = msg.lower()
+    if "password" in lowered or "encrypted" in lowered:
+        return "Document is password-protected or encrypted."
+    return "Document could not be extracted."
+
+
+def _doc_json(doc: DocumentRecord, *, parent_visible: bool = False) -> dict[str, Any]:
     """A document as the WebUI sees it: its fields, with the stored READING reduced to its summary."""
     payload = asdict(doc)
     payload["reading"] = reading_summary(payload.pop("reading_json", ""))
+    # Never expose host/vault filesystem paths, internal ingest run IDs, or inaccessible parent archive identifiers to the WebUI.
+    payload["legacy_vault_path"] = ""
+    payload["ingest_run_id"] = None
+    if not parent_visible:
+        payload["parent_document_id"] = None
+        payload["parent_sha256"] = None
+    raw_prov = payload.get("provenance_json")
+    payload["provenance_json"] = "{}"
+    if isinstance(raw_prov, str) and raw_prov.strip():
+        try:
+            prov_obj = json.loads(raw_prov)
+        except ValueError:
+            prov_obj = None
+        if isinstance(prov_obj, dict):
+            doc_lid = str(doc.ledger_id or "").strip().lower()
+            doc_period_label = str(doc.period_label or "").strip()
+            is_unmapped = str(doc.account_id or "").strip().lower().startswith("unmapped:")
+            is_private_triage = is_unmapped and str(doc.owner_scope or "").strip().lower() == "private"
+            allowed_keys = set(_DOC_JSON_SAFE_PROVENANCE_KEYS)
+            if parent_visible:
+                allowed_keys.update({"parent_document_id", "parent_sha256", "zip_member_path"})
+            if is_unmapped:
+                allowed_keys.add("quarantine_reason")
+            if is_private_triage:
+                allowed_keys.update({"rel", "owner"})
+            safe_prov: dict[str, Any] = {}
+            for k, v in prov_obj.items():
+                if k not in allowed_keys:
+                    continue
+                ok, clean_v = validate_provenance_scalar(k, v, is_private_triage=is_private_triage)
+                if not ok:
+                    continue
+                if k == "period" and doc_period_label and clean_v != doc_period_label:
+                    continue
+                safe_prov[k] = clean_v
+            if (
+                "ledger_id" in prov_obj
+                and isinstance(prov_obj.get("ledger_id"), str)
+                and str(prov_obj.get("ledger_id") or "").strip().lower() == doc_lid
+            ):
+                safe_prov["ledger_id"] = str(prov_obj["ledger_id"]).strip()
+            if (
+                not is_unmapped
+                and "account_id" in prov_obj
+                and isinstance(prov_obj.get("account_id"), str)
+                and str(prov_obj.get("account_id") or "").strip() == str(doc.account_id or "").strip()
+            ):
+                safe_prov["account_id"] = str(prov_obj["account_id"]).strip()
+            if str(doc.parse_status or "").strip().lower() in ("parse_error", "failed") and "extraction_error" in prov_obj:
+                clean_err = _sanitize_extraction_error(
+                    prov_obj.get("extraction_error"), is_private_triage=is_private_triage
+                )
+                if clean_err:
+                    safe_prov["extraction_error"] = clean_err
+            safe_prh = sanitize_period_repair_history(prov_obj.get("period_repair_history"))
+            if safe_prh:
+                safe_prov["period_repair_history"] = safe_prh
+            raw_meta = prov_obj.get("meta")
+            if isinstance(raw_meta, dict):
+                meta_allowed = set(_DOC_JSON_PRIVATE_TRIAGE_META_KEYS if is_private_triage else _DOC_JSON_SAFE_META_KEYS)
+                if parent_visible:
+                    meta_allowed.update({"parent_document_id", "parent_sha256", "zip_member_path"})
+                safe_meta: dict[str, Any] = {}
+                for mk, mv in raw_meta.items():
+                    if mk not in meta_allowed:
+                        continue
+                    ok, clean_mv = validate_provenance_scalar(mk, mv, is_private_triage=is_private_triage)
+                    if not ok:
+                        continue
+                    if mk == "period" and doc_period_label and clean_mv != doc_period_label:
+                        continue
+                    safe_meta[mk] = clean_mv
+                if safe_meta:
+                    safe_prov["meta"] = safe_meta
+            payload["provenance_json"] = json.dumps(safe_prov, sort_keys=True)
     return payload
 
 
@@ -371,14 +529,20 @@ def _identity_from_browser_auth(
     conn: Any,
     *,
     allowed_persons: frozenset[str] | None = DEFAULT_ALLOWED_PERSONS,
+    store: LibraryStore | None = None,
 ) -> dict[str, Any] | None:
     ident = browser_auth.identity(conn)
     if not isinstance(ident, dict):
         return None
     claims = ident.get("claims") if isinstance(ident.get("claims"), dict) else {}
-    person = str(claims.get("person_id") or "").strip().lower()
-    if not person or person in _RESERVED_PERSONS or (allowed_persons is not None and person not in allowed_persons):
-        return None
+    raw_person = str(claims.get("person_id") or "").strip().lower()
+    raw_sub = str(ident.get("sub") or "").strip()
+    raw_issuer = str(
+        ident.get("issuer")
+        or getattr(getattr(browser_auth, "config", None), "issuer", "")
+        or ""
+    ).strip()
+    live_name = str(ident.get("name") or "").strip()
     raw_groups = ident.get("groups")
     if not isinstance(raw_groups, (list, tuple, set)):
         raw_groups = claims.get("groups")
@@ -387,10 +551,32 @@ def _identity_from_browser_auth(
         if isinstance(raw_groups, (list, tuple, set))
         else ()
     )
+    if store is not None:
+        resolved = store.resolve_identity(
+            issuer=raw_issuer,
+            sub=raw_sub,
+            claimed_person_id=raw_person,
+            display_name=live_name,
+            allowed_persons=allowed_persons,
+            enroll=bool(raw_sub or raw_person),
+        )
+        if resolved is None:
+            return None
+        return {
+            "sub": resolved["sub"],
+            "issuer": resolved["issuer"],
+            "person_id": resolved["person_id"],
+            "name": resolved["name"],
+            "groups": list(groups),
+        }
+    person = raw_person
+    if not person or person in _RESERVED_PERSONS or (allowed_persons is not None and person not in allowed_persons):
+        return None
     return {
-        "sub": ident.get("sub"),
+        "sub": raw_sub,
+        "issuer": raw_issuer,
         "person_id": person,
-        "name": ident.get("name") or person,
+        "name": live_name or person,
         "groups": list(groups),
     }
 
@@ -418,6 +604,7 @@ def build_web_routes(
     reader_url: str | None = None,
     reader_transport: Any = None,
     reader_caller_token: str | None = None,
+    synci_opener: Any = None,
 ) -> list[BaseRoute]:
     resolved_static = static_dir or WEB_STATIC_DIR
     resolved_reader_url = resolve_reader_url(reader_url)
@@ -537,7 +724,8 @@ def build_web_routes(
                 return direct
             raw_prov = getattr(doc, "provenance_json", None)
         if isinstance(raw_prov, dict):
-            return str(raw_prov.get("run_id") or "").strip()
+            raw_rid = raw_prov.get("run_id")
+            return raw_rid.strip() if isinstance(raw_rid, str) else ""
         if isinstance(raw_prov, str) and raw_prov.strip():
             try:
                 parsed = json.loads(raw_prov)
@@ -611,12 +799,30 @@ def build_web_routes(
             who = auth_resolver(request)
             if not isinstance(who, dict):
                 return None
-            person = str(who.get("person_id") or "").strip().lower()
-            if not person or person in _RESERVED_PERSONS or (allowed_persons is not None and person not in allowed_persons):
+            raw_person = str(who.get("person_id") or "").strip().lower()
+            raw_sub = str(who.get("sub") or "").strip()
+            raw_issuer = str(who.get("issuer") or "").strip()
+            raw_name = str(who.get("name") or "").strip()
+            if raw_sub:
+                resolved = store.resolve_identity(
+                    issuer=raw_issuer,
+                    sub=raw_sub,
+                    claimed_person_id=raw_person,
+                    display_name=raw_name,
+                    allowed_persons=allowed_persons,
+                    enroll=True,
+                )
+                if resolved is None:
+                    return None
+                return {**who, **resolved}
+            if not raw_person or raw_person in _RESERVED_PERSONS or (allowed_persons is not None and raw_person not in allowed_persons):
                 return None
-            return {**who, "person_id": person}
+            existing_user = store.get_user(raw_person)
+            if existing_user is not None and str(existing_user.get("status") or "active").lower() != "active":
+                return None
+            return {**who, "person_id": raw_person}
         if browser_auth is not None:
-            return _identity_from_browser_auth(browser_auth, request, allowed_persons=allowed_persons)
+            return _identity_from_browser_auth(browser_auth, request, allowed_persons=allowed_persons, store=store)
         return None
 
     def _who_groups(who: dict[str, Any] | None) -> tuple[str, ...] | None:
@@ -636,9 +842,17 @@ def build_web_routes(
             return None, None, _json({"error": "unauthorized"}, 401)
         return person, _who_groups(who), None
 
-    def _authorize_local_ledger(person: str, ledger_id: str, groups: tuple[str, ...] | None) -> Response | None:
+    def _authorize_local_ledger(
+        person: str,
+        ledger_id: str,
+        groups: tuple[str, ...] | None,
+        *,
+        min_role: str = "viewer",
+    ) -> Response | None:
         try:
-            store.authorize_ledger_access(person, ledger_id, groups, require_groups=require_ledger_groups)
+            store.authorize_ledger_access(
+                person, ledger_id, groups, require_groups=require_ledger_groups, min_role=min_role
+            )
         except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
         except PermissionError:
@@ -648,8 +862,14 @@ def build_web_routes(
     async def _authorize_default_ledger(person: str, groups: tuple[str, ...] | None) -> Response | None:
         return _authorize_local_ledger(person, DEFAULT_LEDGER_ID, groups)
 
-    async def _authorize_ledger(person: str, ledger_id: str, groups: tuple[str, ...] | None) -> Response | None:
-        return _authorize_local_ledger(person, ledger_id, groups)
+    async def _authorize_ledger(
+        person: str,
+        ledger_id: str,
+        groups: tuple[str, ...] | None,
+        *,
+        min_role: str = "viewer",
+    ) -> Response | None:
+        return _authorize_local_ledger(person, ledger_id, groups, min_role=min_role)
 
     async def _health(_request: Request) -> Response:
         ident = _build_identity()
@@ -665,36 +885,958 @@ def build_web_routes(
         person, groups, err = _require_actor(request)
         if err is not None:
             return err
-        ledgers = await anyio.to_thread.run_sync(
-            lambda: store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
-        )
+
+        def _load_ledgers() -> list[dict[str, Any]]:
+            rows = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
+            if not rows and caller_eligible_for_auto_provision(groups):
+                store.ensure_personal_ledger(person)  # type: ignore[arg-type]
+                rows = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
+            return rows
+
+        ledgers = await anyio.to_thread.run_sync(_load_ledgers)
         return _json({"ledgers": ledgers})
+
+    async def _api_ledgers_create(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        # Require caller to already have an accessible ledger OR be admitted for auto-provisioning.
+        def _create_ledger() -> dict[str, Any]:
+            existing = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
+            if not existing and not caller_eligible_for_auto_provision(groups):
+                raise PermissionError("forbidden_ledger")
+            display_name = str(body.get("display_name") or "").strip()
+            req_id = str(body.get("ledger_id") or "").strip() or None
+            created = store.create_personal_ledger(
+                person,  # type: ignore[arg-type]
+                display_name=display_name,
+                ledger_id=req_id,
+            )
+            store.export_catalog_yaml()
+            return created
+
+        try:
+            created = await anyio.to_thread.run_sync(_create_ledger)
+        except PermissionError as exc:
+            code = str(exc) if str(exc) in ("forbidden_ledger", "ledger_unavailable") else "ledger_limit_reached"
+            return _json({"error": code, "detail": str(exc)}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json({"ledger": created}, 201)
+
+    async def _api_ledger_patch(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        display_name = str(body.get("display_name") or "").strip()
+        try:
+            updated = await anyio.to_thread.run_sync(
+                lambda: store.update_ledger_display_name(
+                    ledger_id,
+                    display_name,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
+            )
+            await anyio.to_thread.run_sync(store.export_catalog_yaml)
+        except PermissionError as exc:
+            msg = str(exc)
+            detail = msg.split(":", 1)[1].strip() if msg.startswith("forbidden_ledger:") else msg
+            return _json({"error": "forbidden_ledger", "detail": detail}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json({"ledger": updated})
+
+    async def _api_ledger_delete(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+
+        def _delete() -> dict[str, Any]:
+            res = store.delete_empty_ledger(
+                ledger_id, person, groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+            )
+            store.export_catalog_yaml()
+            return res
+
+        try:
+            deleted = await anyio.to_thread.run_sync(_delete)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except LedgerNotEmptyError as exc:
+            return _json({"error": "ledger_not_empty", "detail": str(exc)}, 409)
+        except PermissionError as exc:
+            return _json({"error": "forbidden_ledger", "detail": str(exc)}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json(deleted)
+
+    async def _api_ledger_set_default(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        try:
+            info = await anyio.to_thread.run_sync(
+                lambda: store.set_default_ledger(
+                    person, ledger_id, groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+                )
+            )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        return _json({"default_ledger_id": ledger_id, "ledger": info})
+
+    async def _api_ledger_members(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+
+        def _load_members() -> dict[str, Any]:
+            with store.read_snapshot():
+                info = store.authorize_ledger_access(
+                    person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                )
+                members = store.list_ledger_members(ledger_id)
+                synci_conns = store.list_synci_connections(
+                    ledger_id,
+                    viewer_person=person,
+                    viewer_role=str(info.get("role") or "viewer"),
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                active_synci_by_person: dict[str, int] = {}
+                for sc in synci_conns:
+                    if not sc.get("token_revoked"):
+                        creator = str(sc.get("created_by") or "").strip().lower()
+                        if creator:
+                            active_synci_by_person[creator] = active_synci_by_person.get(creator, 0) + 1
+                members_out = [
+                    {
+                        **m,
+                        "active_synci_connections": active_synci_by_person.get(
+                            str(m.get("person_id") or "").strip().lower(), 0
+                        ),
+                    }
+                    for m in members
+                ]
+                invites = store.list_ledger_invites(ledger_id) if info.get("role") == "owner" else []
+                user_row = store.get_user(person)  # type: ignore[arg-type]
+                default_lid = str((user_row or {}).get("default_ledger_id") or "").strip().lower()
+                effective_default = store.resolve_default_ledger(
+                    person, groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+                )
+                can_delete, is_empty = (
+                    store.ledger_delete_eligibility(ledger_id)
+                    if info.get("role") == "owner"
+                    else (False, False)
+                )
+                return {
+                    "ledger_id": ledger_id,
+                    "display_name": info["display_name"],
+                    "role": info["role"],
+                    "acl_managed": bool(info.get("acl_managed")),
+                    "member_count": int(info.get("member_count") or len(members_out)),
+                    "is_default": (effective_default or default_lid) == ledger_id,
+                    "default_ledger_id": default_lid,
+                    "can_delete": can_delete,
+                    "is_empty": is_empty,
+                    "members": members_out,
+                    "invites": invites,
+                }
+
+        try:
+            payload = await anyio.to_thread.run_sync(_load_members)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        return _json(payload)
+
+    async def _api_ledger_member_patch(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        target_person = str(request.path_params["person_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        role = str(body.get("role") or "").strip().lower()
+        try:
+            updated = await anyio.to_thread.run_sync(
+                lambda: store.set_ledger_member(
+                    ledger_id,
+                    target_person,
+                    role,
+                    granted_by=person,  # type: ignore[arg-type]
+                    require_existing=True,
+                    allow_group_managed=False,
+                )
+            )
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except ValueError as exc:
+            return _json({"error": str(exc) or "invalid_request"}, 400)
+        except PermissionError as exc:
+            if str(exc) == "group_managed_ledger":
+                return _json({"error": "group_managed_ledger"}, 400)
+            return _json({"error": "forbidden"}, 403)
+        return _json({"member": updated})
+
+    async def _api_ledger_member_delete(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        target_person = str(request.path_params["person_id"]).strip().lower()
+        min_role = "viewer" if target_person == person else "owner"
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role=min_role):  # type: ignore[arg-type]
+            return lerr
+        def _remove_member() -> tuple[bool, int]:
+            active_before = store.count_member_active_synci_connections(ledger_id, target_person)
+            did_remove = store.remove_ledger_member(
+                ledger_id, target_person, allow_group_managed=False, actor=person
+            )
+            return did_remove, (active_before if did_remove else 0)
+
+        try:
+            removed, paused_synci = await anyio.to_thread.run_sync(_remove_member)
+        except ValueError as exc:
+            return _json({"error": str(exc) or "invalid_request"}, 400)
+        except PermissionError as exc:
+            if str(exc) == "group_managed_ledger":
+                return _json({"error": "group_managed_ledger"}, 400)
+            return _json({"error": "forbidden"}, 403)
+        if not removed:
+            return _json({"error": "not_found"}, 404)
+        return _json({"removed": True, "person_id": target_person, "paused_synci_connections": paused_synci})
+
+    async def _api_ledger_invites_create(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        role = str(body.get("role") or "editor").strip().lower()
+        try:
+            expires_hours = int(body.get("expires_hours", 72))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_expires_hours"}, 400)
+        try:
+            invite = await anyio.to_thread.run_sync(
+                lambda: store.create_ledger_invite(
+                    ledger_id, role=role, created_by=person, expires_hours=expires_hours  # type: ignore[arg-type]
+                )
+            )
+        except PermissionError as exc:
+            if str(exc) == "group_managed_ledger":
+                return _json({"error": "group_managed_ledger"}, 400)
+            return _json({"error": "forbidden"}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        base = (public_url or "").strip().rstrip("/")
+        invite_path = f"/join/{quote(invite['token'], safe='')}"
+        invite_url = f"{base}{invite_path}" if base else invite_path
+        return _json({"invite": {**invite, "invite_url": invite_url}}, 201)
+
+    async def _api_ledger_invites_delete(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        invite_id = str(request.path_params["invite_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        try:
+            revoked = await anyio.to_thread.run_sync(
+                lambda: store.revoke_ledger_invite(ledger_id, invite_id, actor=person)  # type: ignore[arg-type]
+            )
+        except PermissionError:
+            return _json({"error": "forbidden"}, 403)
+        if not revoked:
+            return _json({"error": "not_found"}, 404)
+        return _json({"revoked": True, "invite_id": invite_id})
+
+    async def _api_invite_detail(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        token = str(request.path_params["token"]).strip()
+        invite = await anyio.to_thread.run_sync(
+            lambda: store.get_ledger_invite_by_token(
+                token, person=person, groups=groups, require_groups=require_ledger_groups
+            )
+        )
+        if invite is None:
+            return _json({"error": "invite_not_found"}, 404)
+        return _json({"invite": invite})
+
+    async def _api_invite_accept(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        token = str(request.path_params["token"]).strip()
+        try:
+            joined = await anyio.to_thread.run_sync(
+                lambda: store.accept_ledger_invite(
+                    token, person=person, groups=groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+                )
+            )
+        except KeyError:
+            return _json({"error": "invite_not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        return _json({"joined": joined})
+
+    async def _api_synci_connections_list(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        raw_ledger_id = (request.query_params.get("ledger_id") or "").strip().lower()
+
+        def _load_synci_connections() -> tuple[str, str, list[dict[str, Any]]]:
+            with store.read_snapshot():
+                lid = raw_ledger_id or (
+                    store.resolve_default_ledger(
+                        person, groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+                    )
+                    or DEFAULT_LEDGER_ID
+                )
+                info = store.authorize_ledger_access(
+                    person, lid, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                )
+                snap_role = str(info.get("role") or "viewer")
+                snap_conns = store.list_synci_connections(
+                    lid,
+                    viewer_person=person,
+                    viewer_role=snap_role,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                return lid, snap_role, snap_conns
+
+        try:
+            ledger_id, role, conns = await anyio.to_thread.run_sync(_load_synci_connections)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        return _json(
+            {
+                "ledger_id": ledger_id,
+                "role": role,
+                "can_manage": role == "owner",
+                "can_sync": role in ("owner", "editor"),
+                "secrets_configured": secrets_key_configured(),
+                "connections": conns,
+            }
+        )
+
+    async def _api_synci_connections_create(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        if not secrets_key_configured():
+            return _json(
+                {
+                    "error": "secrets_key_not_configured",
+                    "detail": "Server encryption key is not configured for self-service Synci connections.",
+                },
+                503,
+            )
+        token = str(body.get("token") or "").strip()
+        if not token:
+            return _json({"error": "missing_token", "detail": "Synci API token is required."}, 400)
+        display_name = str(body.get("display_name") or "Synci").strip() or "Synci"
+        try:
+            min_interval_hours = float(body.get("min_interval_hours", 12.0))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_interval"}, 400)
+
+        def _validate_and_discover() -> list[dict[str, Any]]:
+            transport = SynciApiTransport(token, timeout=20.0, opener=synci_opener)
+            return transport.discover_streams()
+
+        try:
+            streams = await anyio.to_thread.run_sync(_validate_and_discover, limiter=outbound_limiter)
+        except SynciError as exc:
+            status = 400 if exc.error_class in ("HTTP_401", "HTTP_403") else 502
+            return _json(
+                {
+                    "error": "invalid_synci_token" if status == 400 else "synci_unreachable",
+                    "detail": f"Synci API check failed ({exc.error_class or 'error'}).",
+                },
+                status,
+            )
+        try:
+            conn_rec = await anyio.to_thread.run_sync(
+                lambda: store.create_synci_connection(
+                    ledger_id,
+                    token=token,
+                    display_name=display_name,
+                    min_interval_hours=min_interval_hours,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+            )
+        except SecretsKeyMissingError:
+            return _json({"error": "secrets_key_not_configured"}, 503)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json({"connection": conn_rec, "streams": streams}, 201)
+
+    async def _api_synci_connection_patch(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        cid = str(request.path_params["connection_id"]).strip()
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        new_token = str(body["token"]).strip() if isinstance(body.get("token"), str) and body["token"].strip() else None
+        discovered: list[dict[str, Any]] | None = None
+        if new_token is not None:
+            if not secrets_key_configured():
+                return _json({"error": "secrets_key_not_configured"}, 503)
+            try:
+                def _discover_rotated() -> list[dict[str, Any]]:
+                    cp = store.get_checkpoint(f"synci-conn:{cid}")
+                    known = cp.get("conn_slugs") if isinstance(cp, dict) and isinstance(cp.get("conn_slugs"), dict) else None
+                    hist = cp.get("slug_history") if isinstance(cp, dict) and isinstance(cp.get("slug_history"), dict) else None
+                    return SynciApiTransport(new_token, timeout=20.0, opener=synci_opener).discover_streams(
+                        known_conn_slugs=known,
+                        known_slug_history=hist,
+                    )
+
+                discovered = await anyio.to_thread.run_sync(
+                    _discover_rotated,
+                    limiter=outbound_limiter,
+                )
+            except SynciError as exc:
+                status = 400 if exc.error_class in ("HTTP_401", "HTTP_403") else 502
+                return _json(
+                    {
+                        "error": "invalid_synci_token" if status == 400 else "synci_unreachable",
+                        "detail": f"Synci API check failed ({exc.error_class or 'error'}).",
+                    },
+                    status,
+                )
+        display_name = str(body["display_name"]).strip() if "display_name" in body and body["display_name"] is not None else None
+        status_val = str(body["status"]).strip().lower() if "status" in body and body["status"] is not None else None
+        min_interval: float | None = None
+        if "min_interval_hours" in body and body["min_interval_hours"] is not None:
+            try:
+                min_interval = float(body["min_interval_hours"])
+            except (TypeError, ValueError):
+                return _json({"error": "invalid_interval"}, 400)
+        try:
+            updated = await anyio.to_thread.run_sync(
+                lambda: store.update_synci_connection(
+                    ledger_id,
+                    cid,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                    display_name=display_name,
+                    token=new_token,
+                    min_interval_hours=min_interval,
+                    status=status_val,
+                )
+            )
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except SecretsKeyMissingError:
+            return _json({"error": "secrets_key_not_configured"}, 503)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        resp_payload: dict[str, Any] = {"connection": updated}
+        if discovered is not None:
+            resp_payload["streams"] = discovered
+        return _json(resp_payload)
+
+    async def _api_synci_connection_delete(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        cid = str(request.path_params["connection_id"]).strip()
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        try:
+            deleted = await anyio.to_thread.run_sync(
+                lambda: store.delete_synci_connection(
+                    ledger_id,
+                    cid,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+            )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        if not deleted:
+            return _json({"error": "not_found"}, 404)
+        return _json({"deleted": True, "connection_id": cid})
+
+    async def _api_synci_connection_discover(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        cid = str(request.path_params["connection_id"]).strip()
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        def _discover_live() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            # Retrieve and revalidate contributor/actor eligibility inside the outbound worker
+            # slot before every request AND after the final response so queued or in-flight
+            # discovery calls never return bank details if membership or token state changed.
+            token = store.get_synci_connection_token(
+                cid,
+                ledger_id,
+                actor=person,  # type: ignore[arg-type]
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
+                enforce_ledger_access=True,
+            )
+            cp = store.get_checkpoint(f"synci-conn:{cid}")
+            known = cp.get("conn_slugs") if isinstance(cp, dict) and isinstance(cp.get("conn_slugs"), dict) else None
+            hist = cp.get("slug_history") if isinstance(cp, dict) and isinstance(cp.get("slug_history"), dict) else None
+
+            def _check_discover_active() -> None:
+                cur_token = store.get_synci_connection_token(
+                    cid,
+                    ledger_id,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                if cur_token != token:
+                    raise SynciTokenRevokedError(
+                        "Synci API token was rotated or revoked during discovery."
+                    )
+
+            discovered_streams = SynciApiTransport(
+                token,
+                timeout=20.0,
+                opener=synci_opener,
+                check_active=_check_discover_active,
+            ).discover_streams(
+                known_conn_slugs=known,
+                known_slug_history=hist,
+            )
+            _check_discover_active()
+            rec = store.get_synci_connection(
+                cid,
+                ledger_id=ledger_id,
+                actor=person,  # type: ignore[arg-type]
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
+                require_owner=True,
+            )
+            if rec is None:
+                raise KeyError(cid)
+            return rec, discovered_streams
+
+        try:
+            conn_rec, streams = await anyio.to_thread.run_sync(_discover_live, limiter=outbound_limiter)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        except SynciTokenRevokedError as exc:
+            return _json({"error": "synci_token_revoked", "detail": str(exc)}, 409)
+        except (SecretsKeyMissingError, SecretDecryptionError):
+            return _json({"error": "secrets_key_not_configured"}, 503)
+        except SynciError as exc:
+            status = 400 if exc.error_class in ("HTTP_401", "HTTP_403") else 502
+            return _json(
+                {
+                    "error": "invalid_synci_token" if status == 400 else "synci_unreachable",
+                    "detail": f"Synci API discovery failed ({exc.error_class or 'error'}).",
+                },
+                status,
+            )
+        return _json({"connection": conn_rec, "streams": streams})
+
+    async def _api_synci_connection_routes_put(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        cid = str(request.path_params["connection_id"]).strip()
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="owner"):  # type: ignore[arg-type]
+            return lerr
+        raw_routes = body.get("routes")
+        if not isinstance(raw_routes, list) or not raw_routes:
+            return _json({"error": "invalid_routes", "detail": "routes must be a non-empty list."}, 400)
+        sync_now = body.get("sync_now") is True
+
+        def _fit_account_id(prefix: str, base: str, suffix: str = "") -> str:
+            tail = f"-{suffix}" if suffix else ""
+            max_base = max(1, 120 - len(prefix) - len(tail))
+            trimmed = base[:max_base].rstrip("-:.") or "acct"
+            return f"{prefix}{trimmed}{tail}".rstrip("-:.")
+
+        def _apply_routes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            if store.get_synci_connection(cid, ledger_id=ledger_id) is None:
+                raise KeyError(cid)
+            # Pre-validate every route and account-creation input before committing anything,
+            # then create new accounts and save routes in one atomic SQLite transaction.
+            parsed_items: list[dict[str, Any]] = []
+            seen_stream_keys: set[str] = set()
+            for item in raw_routes:
+                if not isinstance(item, dict):
+                    raise ValueError("Each route must be an object.")
+                stream_key = str(item.get("stream_key") or "").strip().lower()
+                if not stream_key or len(stream_key) > 128:
+                    raise ValueError(f"Invalid stream_key: {stream_key!r}")
+                if stream_key in seen_stream_keys:
+                    raise ValueError(f"Duplicate stream_key in routes payload: {stream_key!r}")
+                seen_stream_keys.add(stream_key)
+                replaces_stream_key = str(item.get("replaces_stream_key") or "").strip().lower()
+                synci_connection_id = str(item.get("synci_connection_id") or "").strip().lower()
+                active = bool(item.get("active", True))
+                provider = str(item.get("provider") or "synci").strip().lower() or "synci"
+                owner_scope = str(item.get("owner_scope") or "ledger").strip().lower()
+                if owner_scope != "ledger":
+                    raise PermissionError("DB-backed Synci routes must use owner_scope='ledger'.")
+                create_flag = active and item.get("create_account") is True
+                account_id = str(item.get("account_id") or "").strip()
+                create_spec: dict[str, Any] | None = None
+                if create_flag:
+                    inst = str(item.get("institution") or provider.replace("-", " ").title()).strip() or "Bank"
+                    disp = str(item.get("display_name") or inst).strip() or inst
+                    ccy = str(item.get("currency") or "").strip().upper()
+                    acct_class = validate_account_class(str(item.get("account_class") or "cash").strip().lower())
+                    create_spec = {
+                        "institution": inst,
+                        "display_name": disp,
+                        "currency": ccy,
+                        "account_class": acct_class,
+                    }
+                elif active:
+                    if not account_id or account_id.lower().startswith("unmapped:"):
+                        raise ValueError(f"Active route {stream_key!r} requires a valid account_id.")
+                    acct_row = store.get_account_row(account_id, ledger_id=ledger_id)
+                    if acct_row is None or str(acct_row.get("ledger_id") or "").strip().lower() != ledger_id:
+                        raise PermissionError(f"Account {account_id!r} is not in ledger {ledger_id!r}.")
+                    if str(acct_row.get("owner_scope") or "").strip().lower() != "ledger":
+                        raise PermissionError(
+                            f"Account {account_id!r} is not ledger-scoped and cannot be bound to a shared Synci route."
+                        )
+                parsed_items.append(
+                    {
+                        "stream_key": stream_key,
+                        "replaces_stream_key": replaces_stream_key,
+                        "synci_connection_id": synci_connection_id,
+                        "active": active,
+                        "provider": provider,
+                        "owner_scope": owner_scope,
+                        "create_spec": create_spec,
+                        "account_id": account_id,
+                    }
+                )
+
+            ledger_info = store.authorize_ledger_access(
+                person, ledger_id, groups, require_groups=require_ledger_groups, min_role="owner"  # type: ignore[arg-type]
+            )
+            is_acl_ledger = bool(ledger_info.get("acl_managed"))
+            new_account_specs: list[dict[str, Any]] = []
+            resolved_routes: list[dict[str, Any]] = []
+            reserved_ids: set[str] = set()
+            for entry in parsed_items:
+                stream_key = entry["stream_key"]
+                active = entry["active"]
+                provider = entry["provider"]
+                owner_scope = entry["owner_scope"]
+                account_id = entry["account_id"]
+                cspec = entry["create_spec"]
+                if cspec is not None:
+                    base_slug = slugify_account_id(provider, cspec["institution"], cspec["display_name"]) or "synci-account"
+                    prefix_ns = f"{ledger_id}:" if is_acl_ledger else ""
+                    cand_id = _fit_account_id(prefix_ns, base_slug)
+                    if cand_id in reserved_ids or store.get_account_row(cand_id) is not None:
+                        suf_m = re.search(r"-([a-z0-9]{4})$", stream_key)
+                        stream_suf = (
+                            suf_m.group(1)
+                            if suf_m
+                            else hashlib.sha256(stream_key.encode("utf-8")).hexdigest()[:6]
+                        )
+                        cand_id = _fit_account_id(prefix_ns, base_slug, stream_suf)
+                        seq = 2
+                        while cand_id in reserved_ids or store.get_account_row(cand_id) is not None:
+                            cand_id = _fit_account_id(prefix_ns, base_slug, f"{stream_suf}-{seq}")
+                            seq += 1
+                    account_id = cand_id
+                    reserved_ids.add(account_id)
+                    new_account_specs.append(
+                        {
+                            "account_id": account_id,
+                            "institution": cspec["institution"],
+                            "display_name": cspec["display_name"],
+                            "owner_scope": owner_scope,
+                            "account_class": cspec["account_class"],
+                            "channel": "synci",
+                            "currency": cspec["currency"],
+                            "provider": provider,
+                            "cadence": "monthly",
+                            "acquisition_cadence": "daily",
+                            "lag_months": 0,
+                        }
+                    )
+                resolved_routes.append(
+                    {
+                        "stream_key": stream_key,
+                        **({"replaces_stream_key": entry["replaces_stream_key"]} if entry.get("replaces_stream_key") else {}),
+                        **({"synci_connection_id": entry["synci_connection_id"]} if entry.get("synci_connection_id") else {}),
+                        "account_id": account_id,
+                        "provider": provider,
+                        "owner_scope": owner_scope,
+                        "active": active,
+                    }
+                )
+            saved = store.save_synci_routes(
+                ledger_id,
+                cid,
+                resolved_routes,
+                actor=person,  # type: ignore[arg-type]
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
+                enforce_ledger_access=True,
+                new_accounts=new_account_specs,
+            )
+            created_accounts = [
+                acct
+                for spec in new_account_specs
+                if (acct := store.get_account_row(spec["account_id"], ledger_id=ledger_id)) is not None
+            ]
+            return saved, created_accounts
+
+        try:
+            saved_routes, created_accounts = await anyio.to_thread.run_sync(_apply_routes)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except AccountExistsError as exc:
+            return _json({"error": "account_exists", "detail": str(exc)}, 409)
+        except ServiceError as exc:
+            return _json(exc.to_http_payload(), exc.status_code)
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "forbidden_account", "detail": msg}, 403)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+
+        sync_results: list[dict[str, Any]] | None = None
+        if sync_now:
+            from accounts_library.worker import build_dynamic_synci_sources, run_feed_sync_once
+
+            def _run_now() -> list[dict[str, Any]]:
+                dyn = build_dynamic_synci_sources(
+                    store,
+                    ledger_id=ledger_id,
+                    opener=synci_opener,
+                    min_interval_hours_override=0.0,
+                )
+                src_name = f"synci-conn:{cid}"
+                if src_name not in dyn:
+                    return [
+                        {
+                            "source": src_name,
+                            "status": "error",
+                            "ingested": 0,
+                            "error": "Synci connection is paused, revoked, or cannot be decrypted with the active encryption key.",
+                        }
+                    ]
+                return run_feed_sync_once(
+                    store,
+                    dyn,
+                    source_name=src_name,
+                    include_dynamic_synci=False,
+                    requesting_actor=person,  # type: ignore[arg-type]
+                    requesting_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    requesting_min_role="owner",
+                )
+
+            try:
+                raw_res = await anyio.to_thread.run_sync(_run_now, limiter=outbound_limiter)
+            except PermissionError as exc:
+                msg = str(exc)
+                detail = msg.split(":", 1)[1].strip() if msg.startswith("forbidden_ledger:") else msg
+                return _json({"error": "forbidden_ledger", "detail": detail}, 403)
+            sync_results = [{k: v for k, v in r.items() if k != "checkpoint"} for r in raw_res]
+
+        try:
+            conn_rec = await anyio.to_thread.run_sync(
+                lambda: store.get_synci_connection(
+                    cid,
+                    ledger_id=ledger_id,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    require_owner=True,
+                )
+            )
+        except PermissionError as exc:
+            msg = str(exc)
+            detail = msg.split(":", 1)[1].strip() if msg.startswith("forbidden_ledger:") else msg
+            return _json({"error": "forbidden_ledger", "detail": detail}, 403)
+        payload: dict[str, Any] = {
+            "connection": conn_rec,
+            "routes": saved_routes,
+            "created_accounts": created_accounts,
+        }
+        if sync_results is not None:
+            payload["sync_results"] = sync_results
+        return _json(payload)
 
     async def _api_me(request: Request) -> Response:
         person, groups, err = _require_actor(request)
         if err is not None:
             return err
         who = _resolve_person(request) or {}
-        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
-            return lerr
+        requested_ledger = (request.query_params.get("ledger_id") or "").strip().lower()
+        auto_prov = caller_eligible_for_auto_provision(groups)
+        if requested_ledger:
+            ledger_id = requested_ledger
+        else:
+            resolved_default = await anyio.to_thread.run_sync(
+                lambda: store.resolve_default_ledger(
+                    person,  # type: ignore[arg-type]
+                    groups,
+                    require_groups=require_ledger_groups,
+                    auto_provision=auto_prov,
+                )
+            )
+            ledger_id = resolved_default or DEFAULT_LEDGER_ID
+        try:
+            active_ledger_info = await anyio.to_thread.run_sync(
+                lambda: store.authorize_ledger_access(
+                    person,  # type: ignore[arg-type]
+                    ledger_id,
+                    groups,
+                    require_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
+            )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         live_name = str(who.get("name") or "").strip()
 
-        def _load_me_db() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str], set[str], set[str]]:
-            st = store.stats(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-            ld = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
-            labels = store.list_user_labels()
-            if live_name and person and labels.get(person) != live_name:
+        def _load_me_db() -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, str], set[str], set[str], list[dict[str, Any]], str]:
+            if live_name and person:
                 store.upsert_user(
                     person,
                     sub=str(who.get("sub") or ""),
+                    issuer=str(who.get("issuer") or ""),
                     display_name=live_name,
                 )
-            ch_set, cls_set = store.list_account_facets(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-            return st, ld, labels, ch_set, cls_set
+            with store.read_snapshot():
+                snap_ledger_info = store.assert_ledger_access_in_snapshot(
+                    person,  # type: ignore[arg-type]
+                    ledger_id,
+                    groups,
+                    require_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
+                st = store.stats(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+                ld = store.list_ledgers(person, groups, require_groups=require_ledger_groups)  # type: ignore[arg-type]
+                urow = store.get_user(person) if person else None
+                def_lid = str((urow or {}).get("default_ledger_id") or "").strip().lower()
+                labels = store.list_user_labels(ledger_id=ledger_id)
+                ch_set, cls_set = store.list_account_facets(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+                active_role = str(snap_ledger_info.get("role") or "viewer")
+                synci_conns = store.list_synci_connections(
+                    ledger_id,
+                    viewer_person=person,
+                    viewer_role=active_role,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                return snap_ledger_info, st, ld, labels, ch_set, cls_set, synci_conns, def_lid
 
         try:
-            stats, ledgers, cached_labels, acct_channels, acct_classes = await anyio.to_thread.run_sync(_load_me_db)
+            active_ledger_info, stats, ledgers, cached_labels, acct_channels, acct_classes, synci_conns, default_ledger_id = await anyio.to_thread.run_sync(_load_me_db)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
 
@@ -808,10 +1950,19 @@ def build_web_routes(
             }
 
         live_catalog_for_runners = await anyio.to_thread.run_sync(_resolve_live_catalog)
+        accessible_ledger_ids = {str(item["ledger_id"]).strip().lower() for item in ledgers if item.get("ledger_id")}
 
         def _available_runners_for(pid: str, target_kind: str) -> list[str]:
             eligible: list[str] = []
-            pid_ledger = resolve_fetch_ledger(live_catalog_for_runners, pid)
+            try:
+                pid_ledger = resolve_fetch_ledger(
+                    live_catalog_for_runners,
+                    pid,
+                    requested_ledger=ledger_id,
+                    accessible_ledgers=accessible_ledger_ids,
+                )
+            except TypeError:
+                pid_ledger = resolve_fetch_ledger(live_catalog_for_runners, pid)
             if pid_ledger is None:
                 return eligible
             if (
@@ -865,7 +2016,7 @@ def build_web_routes(
                     "fetch_enabled": fetch_relay is not None and fetch_available and pid in eff_fetch_providers,
                     "available_runners": _available_runners_for(pid, spec_tk),
                 }
-        effective_labels = dict(resolved_person_labels)
+        effective_labels = {} if active_ledger_info.get("acl_managed") else dict(resolved_person_labels)
         effective_labels.update(cached_labels)
         if live_name and person:
             effective_labels[person] = live_name
@@ -891,14 +2042,23 @@ def build_web_routes(
             except Exception:
                 suite_items = []
         ledger_feeds = sorted(
-            name
-            for name, src in live_sources.items()
-            if str(getattr(src, "ledger_id", DEFAULT_LEDGER_ID) or DEFAULT_LEDGER_ID).strip().lower() == ledger_id
+            {
+                *(
+                    name
+                    for name, src in live_sources.items()
+                    if str(getattr(src, "ledger_id", DEFAULT_LEDGER_ID) or DEFAULT_LEDGER_ID).strip().lower() == ledger_id
+                ),
+                *(
+                    str(c["source_name"])
+                    for c in synci_conns
+                    if str(c.get("status") or "active") == "active"
+                ),
+            }
         )
         raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
         external_ledger_url = (
             raw_ext_ledger
-            if raw_ext_ledger.startswith(("https://", "http://"))
+            if (raw_ext_ledger.startswith(("https://", "http://")) and ledger_id == DEFAULT_LEDGER_ID)
             else ""
         )
         known_channels: set[str] = set(DEFAULT_CHANNELS) | acct_channels
@@ -912,6 +2072,12 @@ def build_web_routes(
                 "person_id": person,
                 "name": live_name or person,
                 "groups": list(groups) if groups is not None else [],
+                "active_ledger_id": ledger_id,
+                "default_ledger_id": default_ledger_id,
+                "ledger_role": active_ledger_info.get("role", "owner"),
+                "ledger_status": str(active_ledger_info.get("status") or "active").strip().lower(),
+                "ledger_acl_managed": bool(active_ledger_info.get("acl_managed")),
+                "ledger_member_count": int(active_ledger_info.get("member_count") or 0),
                 "ledgers": ledgers,
                 "stats": stats,
                 "policies": policies,
@@ -927,6 +2093,8 @@ def build_web_routes(
                 "laptop_available": laptop_available,
                 "laptop_status": laptop_status,
                 "automated_feeds": ledger_feeds,
+                "synci_self_service_enabled": secrets_key_configured(),
+                "synci_connections_count": len(synci_conns),
                 "person_labels": effective_labels,
                 "suite": suite_items,
                 "external_ledger_url": external_ledger_url,
@@ -956,13 +2124,15 @@ def build_web_routes(
             return body
 
         ledger_id = str(body.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
 
         raw_secondary = body.get("secondary_channel")
         secondary_channel = raw_secondary if isinstance(raw_secondary, str) else None
+        raw_fetch_options = body.get("fetch_options")
+        auto_route_provider = body.get("auto_route_provider") is True
 
-        def _create() -> dict[str, Any]:
+        def _create() -> tuple[dict[str, Any], dict[str, Any] | None, str]:
             acct, _ = create_account(
                 store,  # type: ignore[arg-type]
                 person=person,  # type: ignore[arg-type]
@@ -979,15 +2149,44 @@ def build_web_routes(
                 cadence=str(body.get("cadence") or body.get("close_cadence") or "monthly"),
                 acquisition_cadence=str(body.get("acquisition_cadence") or "") or None,
                 lag_months=body.get("lag_months", 0),
+                fetch_options=raw_fetch_options,
                 idempotent=False,
+                authorize_actor_ledger=True,
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
             )
-            return acct
+            created_rule: dict[str, Any] | None = None
+            auto_route_note = ""
+            clean_prov = str(acct.get("provider") or "").strip().lower()
+            if auto_route_provider and clean_prov and clean_prov != "upload":
+                try:
+                    parsed_rule = RoutingRule(provider=clean_prov)
+                    created_rule = store.add_routing_rule(  # type: ignore[union-attr]
+                        str(acct["account_id"]),
+                        parsed_rule,
+                        created_by=person,  # type: ignore[arg-type]
+                        ledger_id=ledger_id,
+                        authorize_actor_ledger=True,
+                        actor_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
+                    )
+                    store.export_catalog_yaml()
+                except RuleConflictError:
+                    auto_route_note = "conflict"
+                except (KeyError, PermissionError, ValueError):
+                    auto_route_note = "skipped"
+            return acct, created_rule, auto_route_note
 
         try:
-            rec_dict = await anyio.to_thread.run_sync(_create)
+            rec_dict, created_rule, auto_route_note = await anyio.to_thread.run_sync(_create)
         except ServiceError as exc:
             return _json(exc.to_http_payload(), exc.status_code)
-        return _json({"account": rec_dict}, 201)
+        resp_payload: dict[str, Any] = {"account": rec_dict}
+        if created_rule is not None:
+            resp_payload["routing_rule"] = created_rule
+        if auto_route_note:
+            resp_payload["auto_route_skipped"] = auto_route_note
+        return _json(resp_payload, 201)
 
     async def _api_account_patch(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1003,7 +2202,7 @@ def build_web_routes(
             return body
 
         ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
 
         acct = await anyio.to_thread.run_sync(
@@ -1014,55 +2213,150 @@ def build_web_routes(
         if not _can_write_account(acct, person):  # type: ignore[arg-type]
             return _json({"error": "forbidden_scope"}, 403)
 
-        raw_cad = str(body.get("cadence") or body.get("close_cadence") or acct.get("close_cadence") or "monthly").strip().lower()
-        if raw_cad in ("ad_hoc", "none"):
-            norm_cad = "on_demand"
-        elif raw_cad in ("monthly", "quarterly", "annual", "on_demand"):
-            norm_cad = raw_cad
-        else:
-            return _json({"error": "invalid_cadence"}, 400)
+        req_cad: str | None = None
+        raw_cad_in = body.get("cadence") if "cadence" in body else body.get("close_cadence")
+        if raw_cad_in is not None and str(raw_cad_in).strip() != "":
+            raw_cad = str(raw_cad_in).strip().lower()
+            if raw_cad in ("ad_hoc", "none"):
+                req_cad = "on_demand"
+            elif raw_cad in ("monthly", "quarterly", "annual", "on_demand"):
+                req_cad = raw_cad
+            else:
+                return _json({"error": "invalid_cadence"}, 400)
 
-        raw_lag = body.get("lag_months", acct.get("lag_months", 0))
-        if raw_lag is None or raw_lag == "":
-            norm_lag = 0
-        elif isinstance(raw_lag, (bool, float)):
-            return _json({"error": "invalid_lag_months"}, 400)
-        else:
+        req_lag: int | None = None
+        if "lag_months" in body:
+            raw_lag = body.get("lag_months")
+            if raw_lag is None or raw_lag == "":
+                req_lag = 0
+            elif isinstance(raw_lag, (bool, float)):
+                return _json({"error": "invalid_lag_months"}, 400)
+            else:
+                try:
+                    req_lag = int(raw_lag)
+                except (TypeError, ValueError):
+                    return _json({"error": "invalid_lag_months"}, 400)
+                if not (0 <= req_lag <= 36):
+                    return _json({"error": "invalid_lag_months"}, 400)
+
+        has_fetch_options = "fetch_options" in body
+        raw_fetch_options = body.get("fetch_options") if has_fetch_options else None
+        if has_fetch_options and raw_fetch_options is not None:
             try:
-                norm_lag = int(raw_lag)
-            except (TypeError, ValueError):
-                return _json({"error": "invalid_lag_months"}, 400)
-            if not (0 <= norm_lag <= 36):
-                return _json({"error": "invalid_lag_months"}, 400)
-        if norm_cad == "on_demand":
-            norm_lag = 0
+                raw_fetch_options = sanitize_fetch_options(raw_fetch_options)
+            except ValueError as exc:
+                return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+
+        new_display_name: str | None = None
+        if "display_name" in body and body.get("display_name") is not None:
+            cand_name = str(body.get("display_name") or "").strip()
+            if not cand_name:
+                return _json({"error": "invalid_request", "detail": "display_name must not be empty."}, 400)
+            new_display_name = cand_name
+
+        new_institution: str | None = None
+        if "institution" in body and body.get("institution") is not None:
+            cand_inst = str(body.get("institution") or "").strip()
+            if not cand_inst:
+                return _json({"error": "invalid_request", "detail": "institution must not be empty."}, 400)
+            new_institution = cand_inst
+
+        new_channel: str | None = None
+        if "primary_channel" in body or "channel" in body:
+            raw_ch = body.get("primary_channel") if "primary_channel" in body else body.get("channel")
+            if raw_ch is not None:
+                try:
+                    new_channel = validate_channel(str(raw_ch))
+                except ValueError as exc:
+                    return _json({"error": "invalid_channel", "detail": str(exc)}, 400)
+
+        new_status: str | None = None
+        if "status" in body and body.get("status") is not None:
+            cand_status = str(body.get("status") or "").strip().lower()
+            if cand_status not in VALID_ACCOUNT_STATUSES:
+                return _json(
+                    {
+                        "error": "invalid_status",
+                        "detail": f"Invalid status {cand_status!r}; expected one of {sorted(VALID_ACCOUNT_STATUSES)}.",
+                    },
+                    400,
+                )
+            new_status = cand_status
 
         dry_run = bool(body.get("dry_run"))
         if dry_run:
-            def _preview():
-                def _override(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    out = []
-                    for r in rows:
-                        if r.get("account_id") == account_id:
-                            r = {**r, "close_cadence": norm_cad, "lag_months": norm_lag}
-                        out.append(r)
-                    return out
+            def _preview() -> tuple[str, int, dict[str, Any] | None]:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="editor"  # type: ignore[arg-type]
+                    )
+                    live_acct = store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                    if live_acct is None or not _can_view_account(live_acct, person):  # type: ignore[arg-type]
+                        raise KeyError("not_found")
+                    if not _can_write_account(live_acct, person):  # type: ignore[arg-type]
+                        raise PermissionError("forbidden_account")
+                    live_raw_cad = str(live_acct.get("close_cadence") or "monthly").strip().lower()
+                    if req_cad is not None:
+                        eff_cad = req_cad
+                        eff_lag = 0 if eff_cad == "on_demand" else (
+                            req_lag if req_lag is not None else int(live_acct.get("lag_months") or 0)
+                        )
+                    elif req_lag is not None:
+                        eff_cad = live_raw_cad
+                        eff_lag = 0 if live_raw_cad in ("on_demand", "ad_hoc", "none") else req_lag
+                    else:
+                        eff_cad = live_raw_cad
+                        eff_lag = int(live_acct.get("lag_months") or 0)
 
-                matrix = build_ledger_coverage(
-                    store,  # type: ignore[arg-type]
-                    person,  # type: ignore[arg-type]
-                    ledger_id=ledger_id,
-                    enrich_hook=_override,
-                )
-                return next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+                    def _override(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                        out = []
+                        for r in rows:
+                            if r.get("account_id") == account_id:
+                                patched = {**r, "close_cadence": eff_cad, "lag_months": eff_lag}
+                                if req_cad is not None:
+                                    cur_acq = str(r.get("acquisition_cadence") or "").strip().lower()
+                                    patched["acquisition_cadence"] = (
+                                        cur_acq if cur_acq in ("daily", "archive_only") else eff_cad
+                                    )
+                                if new_display_name is not None:
+                                    patched["display_name"] = new_display_name
+                                if new_institution is not None:
+                                    patched["institution"] = new_institution
+                                if new_channel is not None:
+                                    patched["channel"] = new_channel
+                                if new_status is not None:
+                                    patched["status"] = new_status
+                                    if new_status == "active":
+                                        patched["closed_on"] = None
+                                    elif new_status == "closed" and not r.get("closed_on"):
+                                        patched["closed_on"] = date.today().isoformat()
+                                r = patched
+                            out.append(r)
+                        return out
 
-            cov_row = await anyio.to_thread.run_sync(_preview)
+                    matrix = build_ledger_coverage(
+                        store,  # type: ignore[arg-type]
+                        person,  # type: ignore[arg-type]
+                        ledger_id=ledger_id,
+                        account_override=_override,
+                    )
+                    return eff_cad, eff_lag, next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+
+            try:
+                eff_cad, eff_lag, cov_row = await anyio.to_thread.run_sync(_preview)
+            except KeyError:
+                return _json({"error": "not_found"}, 404)
+            except PermissionError as exc:
+                msg = str(exc)
+                if msg.startswith("forbidden_account"):
+                    return _json({"error": "forbidden_account"}, 403)
+                return _json({"error": "forbidden_ledger"}, 403)
             return _json(
                 {
                     "dry_run": True,
                     "account_id": account_id,
-                    "cadence": norm_cad,
-                    "lag_months": norm_lag,
+                    "cadence": eff_cad,
+                    "lag_months": eff_lag,
                     "coverage": cov_row,
                 }
             )
@@ -1071,26 +2365,95 @@ def build_web_routes(
             updated = store.update_account_schedule(  # type: ignore[union-attr]
                 account_id,
                 ledger_id=ledger_id,
-                cadence=norm_cad,
-                lag_months=norm_lag,
+                cadence=req_cad,
+                lag_months=req_lag,
+                fetch_options=raw_fetch_options if has_fetch_options else None,
+                display_name=new_display_name,
+                institution=new_institution,
+                channel=new_channel,
+                status=new_status,
+                actor=person,  # type: ignore[arg-type]
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
             )
             store.export_catalog_yaml()  # type: ignore[union-attr]
-            matrix = build_ledger_coverage(
-                store,  # type: ignore[arg-type]
-                person,  # type: ignore[arg-type]
-                ledger_id=ledger_id,
-                enrich_hook=lambda rows: _attach_sync_plans_sync(person, ledger_id, rows, groups=groups),  # type: ignore[arg-type]
-            )
-            cov_row = next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+            cov_row = None
+            try:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                    )
+                    live_acct = store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                    if live_acct is not None and _can_view_account(live_acct, person):  # type: ignore[arg-type]
+                        matrix = build_ledger_coverage(
+                            store,  # type: ignore[arg-type]
+                            person,  # type: ignore[arg-type]
+                            ledger_id=ledger_id,
+                            enrich_hook=lambda rows: _attach_sync_plans_sync(person, ledger_id, rows, groups=groups),  # type: ignore[arg-type]
+                        )
+                        cov_row = next((r for r in matrix["rows"] if r.get("account_id") == account_id), None)
+            except (KeyError, PermissionError):
+                cov_row = None
             return updated, cov_row
 
         try:
             updated_acct, cov_row = await anyio.to_thread.run_sync(_update)
         except KeyError:
             return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "forbidden_account", "detail": msg}, 403)
         except ValueError as exc:
             return _json({"error": "invalid_request", "detail": str(exc)}, 400)
         return _json({"account": updated_acct, "coverage": cov_row})
+
+    async def _api_account_delete(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        account_id = str(request.path_params["account_id"]).strip()
+        if not account_id or account_id.lower().startswith("unmapped:"):
+            return _json({"error": "invalid_account_id"}, 400)
+        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
+            return lerr
+        acct = await anyio.to_thread.run_sync(
+            lambda: store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+        )
+        if acct is None or not _can_view_account(acct, person):  # type: ignore[arg-type]
+            return _json({"error": "not_found"}, 404)
+        if not _can_write_account(acct, person):  # type: ignore[arg-type]
+            return _json({"error": "forbidden_scope"}, 403)
+
+        def _delete() -> dict[str, Any]:
+            res = store.delete_empty_account(
+                account_id,
+                ledger_id=ledger_id,
+                actor=person,  # type: ignore[arg-type]
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
+            )  # type: ignore[union-attr]
+            store.export_catalog_yaml()  # type: ignore[union-attr]
+            return res
+
+        try:
+            result = await anyio.to_thread.run_sync(_delete)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "forbidden_account", "detail": msg}, 403)
+        except AccountNotEmptyError as exc:
+            return _json({"error": "account_not_empty", "detail": str(exc)}, 409)
+        except ValueError as exc:
+            return _json({"error": "invalid_request", "detail": str(exc)}, 400)
+        return _json(result)
 
     async def _api_account_rules_list(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1100,14 +2463,25 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
-        acct = await anyio.to_thread.run_sync(
-            lambda: store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
-        )
-        if acct is None or not _can_view_account(acct, person):  # type: ignore[arg-type]
+
+        def _load_rules() -> list[dict[str, Any]] | None:
+            with store.read_snapshot():
+                store.assert_ledger_access_in_snapshot(
+                    person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                )
+                acct = store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                if acct is None or not _can_view_account(acct, person):  # type: ignore[arg-type]
+                    return None
+                return store.list_routing_rules(account_id=account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+
+        try:
+            rules = await anyio.to_thread.run_sync(_load_rules)
+        except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
-        rules = await anyio.to_thread.run_sync(
-            lambda: store.list_routing_rules(account_id=account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
-        )
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        if rules is None:
+            return _json({"error": "not_found"}, 404)
         return _json({"account_id": account_id, "rules": rules})
 
     async def _api_account_rules_create(request: Request) -> Response:
@@ -1122,7 +2496,7 @@ def build_web_routes(
             return body
 
         ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
 
         raw_rule_scope = body.get("owner_scope")
@@ -1173,83 +2547,112 @@ def build_web_routes(
         confirm_share = body.get("confirm_share") is True
         eff_scope = parsed_rule.owner_scope or acct_scope
 
-        matching_unmapped: list[Any] = []
-        if apply_to_unmapped or dry_run:
-            def _scan_unmapped() -> list[Any]:
-                matched: list[Any] = []
-                offset = 0
-                page_size = 500
-                while True:
-                    batch = store.list_documents(
-                        person, ledger_id=ledger_id, triage_only=True, limit=page_size, offset=offset  # type: ignore[arg-type]
-                    )
-                    if not batch:
-                        break
-                    for udoc in batch:
-                        try:
-                            uprov = json.loads(udoc.provenance_json or "{}")
-                        except ValueError:
-                            uprov = {}
-                        if not isinstance(uprov, dict):
-                            uprov = {}
-                        ufacts = extract_routing_facts(uprov)
-                        if parsed_rule.matches(
-                            rel_path=udoc.filename,
-                            filename=udoc.filename,
-                            provider=udoc.provider,
-                            rel=ufacts["rel"],
-                            artifact=ufacts["artifact"],
-                            kind=ufacts["kind"],
-                            doc_type=ufacts["doc_type"],
-                            owner=ufacts["owner"],
-                            channel=udoc.channel,
-                            actor=person,  # type: ignore[arg-type]
-                        ):
-                            matched.append(udoc)
-                    if len(batch) < page_size:
-                        break
-                    offset += page_size
-                return matched
-
-            matching_unmapped = await anyio.to_thread.run_sync(_scan_unmapped)
+        def _scan_unmapped_in_tx() -> list[Any]:
+            matched: list[Any] = []
+            offset = 0
+            page_size = 500
+            while True:
+                batch = store.list_documents(
+                    person, ledger_id=ledger_id, triage_only=True, limit=page_size, offset=offset  # type: ignore[arg-type]
+                )
+                if not batch:
+                    break
+                for udoc in batch:
+                    urouting = extract_document_routing_inputs(udoc)
+                    if parsed_rule.matches(
+                        rel_path=urouting["rel_path"],
+                        filename=urouting["filename"],
+                        provider=urouting["provider"],
+                        rel=urouting["rel"],
+                        artifact=urouting["artifact"],
+                        kind=urouting["kind"],
+                        doc_type=urouting["doc_type"],
+                        owner=urouting["owner"],
+                        channel=udoc.channel,
+                        actor=person,  # type: ignore[arg-type]
+                    ):
+                        matched.append(udoc)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
+            return matched
 
         if dry_run:
-            private_promote_count = (
-                sum(1 for d in matching_unmapped if d.owner_scope == "private")
-                if eff_scope == "ledger"
-                else 0
-            )
+            def _preview_rule_snapshot() -> dict[str, Any]:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    snap_ledger_info = store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="editor"  # type: ignore[arg-type]
+                    )
+                    live_acct = store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                    if live_acct is None or not _can_view_account(live_acct, person):  # type: ignore[arg-type]
+                        raise KeyError("not_found")
+                    if not _can_write_account(live_acct, person):  # type: ignore[arg-type]
+                        raise PermissionError("forbidden_account")
+                    live_scope = str(live_acct["owner_scope"])
+                    snap_allowed_scopes = set(snap_ledger_info.get("allowed_scopes") or ())
+                    if parsed_rule.owner_scope is not None:
+                        if not scope_is_subset(parsed_rule.owner_scope, live_scope):
+                            raise PermissionError("forbidden_scope")
+                        if parsed_rule.owner_scope not in snap_allowed_scopes:
+                            raise PermissionError("forbidden_scope")
+                    live_eff_scope = parsed_rule.owner_scope or live_scope
+                    snap_matches = _scan_unmapped_in_tx()
+                    private_promote_count = (
+                        sum(1 for d in snap_matches if d.owner_scope == "private")
+                        if live_eff_scope == "ledger"
+                        else 0
+                    )
+                    raw_conflict = store.check_routing_rule_conflict(account_id, parsed_rule, ledger_id=ledger_id)  # type: ignore[union-attr]
+                    conflict_out: dict[str, str] | None = None
+                    if raw_conflict is not None:
+                        c_id = raw_conflict["conflicting_account_id"]
+                        c_acct = store.get_account_row(c_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                        can_see = c_acct is not None and _can_view_account(c_acct, person)  # type: ignore[arg-type]
+                        conflict_out = {
+                            "conflicting_account_id": c_id if can_see else "",
+                            "detail": (
+                                raw_conflict["detail"]
+                                if can_see
+                                else "Routing rule overlaps an existing routing rule in this ledger."
+                            ),
+                        }
+                    return {
+                        "dry_run": True,
+                        "matching_count": len(snap_matches),
+                        "private_promote_count": private_promote_count,
+                        "conflict": conflict_out,
+                    }
+
             try:
-                raw_conflict = await anyio.to_thread.run_sync(
-                    lambda: store.check_routing_rule_conflict(account_id, parsed_rule, ledger_id=ledger_id)
-                )
-            except PermissionError:
-                return _json({"error": "forbidden_scope"}, 403)
+                preview_payload = await anyio.to_thread.run_sync(_preview_rule_snapshot)
+            except KeyError:
+                return _json({"error": "not_found"}, 404)
+            except PermissionError as exc:
+                msg = str(exc)
+                if msg == "forbidden_account":
+                    return _json({"error": "forbidden_account"}, 403)
+                if msg == "forbidden_scope":
+                    return _json({"error": "forbidden_scope"}, 403)
+                return _json({"error": "forbidden_ledger"}, 403)
             except ValueError as exc:
                 return _json({"error": "invalid_rule", "detail": str(exc)}, 400)
-            conflict_out: dict[str, str] | None = None
-            if raw_conflict is not None:
-                c_id = raw_conflict["conflicting_account_id"]
-                c_acct = await anyio.to_thread.run_sync(
-                    lambda: store.get_account_row(c_id, ledger_id=ledger_id)
-                )
-                can_see = c_acct is not None and _can_view_account(c_acct, person)  # type: ignore[arg-type]
-                conflict_out = {
-                    "conflicting_account_id": c_id if can_see else "",
-                    "detail": (
-                        raw_conflict["detail"]
-                        if can_see
-                        else "Routing rule overlaps an existing routing rule in this ledger."
-                    ),
-                }
-            return _json(
-                {
-                    "dry_run": True,
-                    "matching_count": len(matching_unmapped),
-                    "private_promote_count": private_promote_count,
-                    "conflict": conflict_out,
-                }
-            )
+            return _json(preview_payload)
+
+        matching_unmapped: list[Any] = []
+        if apply_to_unmapped:
+            def _scan_apply_snapshot() -> list[Any]:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="editor"  # type: ignore[arg-type]
+                    )
+                    return _scan_unmapped_in_tx()
+
+            try:
+                matching_unmapped = await anyio.to_thread.run_sync(_scan_apply_snapshot)
+            except (KeyError, ValueError):
+                return _json({"error": "not_found"}, 404)
+            except PermissionError:
+                return _json({"error": "forbidden_ledger"}, 403)
 
         if apply_to_unmapped and eff_scope == "ledger" and any(d.owner_scope == "private" for d in matching_unmapped) and not confirm_share:
             return _json({"error": "confirm_share_required"}, 400)
@@ -1261,15 +2664,27 @@ def build_web_routes(
                     parsed_rule,
                     created_by=person,  # type: ignore[arg-type]
                     ledger_id=ledger_id,
+                    authorize_actor_ledger=True,
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
                 )
             )
         except RuleConflictError as exc:
             conflict_id = exc.conflicting_account_id
             conflict_detail = str(exc)
-            conflict_acct = await anyio.to_thread.run_sync(
-                lambda: store.get_account_row(conflict_id, ledger_id=ledger_id)  # type: ignore[union-attr]
-            )
-            can_see_conflict = conflict_acct is not None and _can_view_account(conflict_acct, person)  # type: ignore[arg-type]
+
+            def _check_conflict_visibility() -> bool:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="editor"  # type: ignore[arg-type]
+                    )
+                    conflict_acct = store.get_account_row(conflict_id, ledger_id=ledger_id)  # type: ignore[union-attr]
+                    return conflict_acct is not None and _can_view_account(conflict_acct, person)  # type: ignore[arg-type]
+
+            try:
+                can_see_conflict = await anyio.to_thread.run_sync(_check_conflict_visibility)
+            except (KeyError, PermissionError, ValueError):
+                return _json({"error": "forbidden_ledger"}, 403)
             return _json(
                 {
                     "error": "rule_conflict",
@@ -1282,19 +2697,30 @@ def build_web_routes(
                 },
                 409,
             )
-        except PermissionError:
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
             return _json({"error": "forbidden_scope"}, 403)
         except ValueError as exc:
             return _json({"error": "invalid_rule", "detail": str(exc)}, 400)
 
         applied_doc_ids: list[str] = []
         merged_doc_ids: list[str] = []
+        merged_source_doc_ids: list[str] = []
+        merged_doc_map: dict[str, str] = {}
         skipped_pinned_doc_ids: list[str] = []
+        target_account_missing = False
         if matching_unmapped:
-            def _apply_docs() -> tuple[list[str], list[str], list[str]]:
+            def _apply_docs() -> tuple[list[str], list[str], list[str], dict[str, str], list[str], bool]:
                 applied_ids: list[str] = []
                 merged_ids: list[str] = []
+                merged_src_ids: list[str] = []
+                merged_map: dict[str, str] = {}
                 skipped_pinned_ids: list[str] = []
+                missing_target = False
                 for udoc in matching_unmapped:
                     try:
                         rec, was_merged = store.reclassify_document_with_merge(  # type: ignore[union-attr]
@@ -1305,17 +2731,57 @@ def build_web_routes(
                             ledger_id=ledger_id,
                             artifact_family=parsed_rule.artifact_family,
                             actor=person,  # type: ignore[arg-type]
+                            expected_source_ledger_id=ledger_id,
+                            require_unmapped_source=True,
+                            actor_groups=groups,
+                            require_ledger_groups=require_ledger_groups,
                         )
-                    except PinnedDocumentError:
+                    except (PinnedDocumentError, PermissionError, FileNotFoundError):
+                        skipped_pinned_ids.append(udoc.document_id)
+                        continue
+                    except ValueError as exc:
+                        if "target account not found" in str(exc).lower() or store.get_account_row(account_id, ledger_id=ledger_id) is None:  # type: ignore[union-attr]
+                            missing_target = True
+                            try:
+                                store.delete_routing_rule(  # type: ignore[union-attr]
+                                    created_rule["rule_id"],
+                                    ledger_id=ledger_id,
+                                    actor=person,  # type: ignore[arg-type]
+                                    actor_groups=groups,
+                                    require_ledger_groups=require_ledger_groups,
+                                )
+                            except Exception:
+                                pass
+                            break
                         skipped_pinned_ids.append(udoc.document_id)
                         continue
                     if was_merged:
                         merged_ids.append(rec.document_id)
+                        merged_src_ids.append(udoc.document_id)
+                        merged_map[udoc.document_id] = rec.document_id
                     else:
                         applied_ids.append(rec.document_id)
-                return applied_ids, merged_ids, skipped_pinned_ids
+                return applied_ids, merged_ids, merged_src_ids, merged_map, skipped_pinned_ids, missing_target
 
-            applied_doc_ids, merged_doc_ids, skipped_pinned_doc_ids = await anyio.to_thread.run_sync(_apply_docs)
+            (
+                applied_doc_ids,
+                merged_doc_ids,
+                merged_source_doc_ids,
+                merged_doc_map,
+                skipped_pinned_doc_ids,
+                target_account_missing,
+            ) = await anyio.to_thread.run_sync(_apply_docs)
+
+        if target_account_missing:
+            return _json(
+                {
+                    "error": "not_found",
+                    "detail": "Target account was deleted during rule application.",
+                    "applied_count": len(applied_doc_ids),
+                    "merged_count": len(merged_doc_ids),
+                },
+                404,
+            )
 
         return _json(
             {
@@ -1325,7 +2791,10 @@ def build_web_routes(
                 "skipped_pinned_count": len(skipped_pinned_doc_ids),
                 "applied_document_ids": applied_doc_ids,
                 "merged_document_ids": merged_doc_ids,
+                "merged_source_document_ids": merged_source_doc_ids,
+                "merged_document_map": merged_doc_map,
                 "skipped_pinned_document_ids": skipped_pinned_doc_ids,
+                "skipped_document_ids": skipped_pinned_doc_ids,
             },
             201,
         )
@@ -1339,7 +2808,7 @@ def build_web_routes(
         account_id = request.path_params["account_id"]
         rule_id = request.path_params["rule_id"]
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
         acct = await anyio.to_thread.run_sync(
             lambda: store.get_account_row(account_id, ledger_id=ledger_id)  # type: ignore[union-attr]
@@ -1348,9 +2817,22 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         if not _can_write_account(acct, person):  # type: ignore[arg-type]
             return _json({"error": "forbidden_account"}, 403)
-        deleted = await anyio.to_thread.run_sync(
-            lambda: store.delete_routing_rule(account_id, rule_id, ledger_id=ledger_id)  # type: ignore[union-attr]
-        )
+        try:
+            deleted = await anyio.to_thread.run_sync(
+                lambda: store.delete_routing_rule(
+                    account_id,
+                    rule_id,
+                    ledger_id=ledger_id,
+                    actor=person,  # type: ignore[arg-type]
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )  # type: ignore[union-attr]
+            )
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "forbidden_account"}, 403)
         if not deleted:
             return _json({"error": "not_found"}, 404)
         return _json({"deleted": True, "rule_id": rule_id})
@@ -1370,8 +2852,53 @@ def build_web_routes(
         if doc is None:
             return _json({"error": "not_found"}, 404)
 
-        if lerr := _authorize_local_ledger(person, doc.ledger_id, groups):  # type: ignore[arg-type]
+        raw_expected_src_ledger = body.get("expected_source_ledger_id")
+        expected_src_ledger: str | None = None
+        if raw_expected_src_ledger is not None and str(raw_expected_src_ledger).strip():
+            expected_src_ledger = str(raw_expected_src_ledger).strip().lower()
+            if doc.ledger_id != expected_src_ledger:
+                return _json(
+                    {
+                        "error": "forbidden_ledger",
+                        "detail": f"Document {doc_id!r} is no longer in ledger {expected_src_ledger!r}.",
+                    },
+                    403,
+                )
+
+        require_unmapped = bool(body.get("require_unmapped"))
+        if require_unmapped and not doc.account_id.lower().startswith("unmapped:"):
+            return _json(
+                {
+                    "error": "forbidden_move",
+                    "detail": f"Document {doc_id!r} is no longer unmapped.",
+                },
+                403,
+            )
+
+        raw_expected_src_acct = body.get("expected_source_account_id")
+        expected_src_acct: str | None = None
+        if raw_expected_src_acct is not None and str(raw_expected_src_acct).strip():
+            expected_src_acct = str(raw_expected_src_acct).strip()
+            if doc.account_id != expected_src_acct:
+                return _json(
+                    {
+                        "error": "forbidden_move",
+                        "detail": f"Document {doc_id!r} is no longer in account {expected_src_acct!r}.",
+                    },
+                    403,
+                )
+
+        try:
+            src_ledger_info = await anyio.to_thread.run_sync(
+                lambda: store.authorize_ledger_access(
+                    person, doc.ledger_id, groups, require_groups=require_ledger_groups, min_role="editor"  # type: ignore[arg-type]
+                )
+            )
+        except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        src_role = str(src_ledger_info.get("role") or "").strip().lower()
 
         if not doc.account_id.lower().startswith("unmapped:"):
             src_acct = await anyio.to_thread.run_sync(
@@ -1382,7 +2909,7 @@ def build_web_routes(
 
         target_ledger = str(body.get("ledger_id") or doc.ledger_id).strip().lower()
         if target_ledger != doc.ledger_id:
-            if lerr := _authorize_local_ledger(person, target_ledger, groups):  # type: ignore[arg-type]
+            if lerr := _authorize_local_ledger(person, target_ledger, groups, min_role="editor"):  # type: ignore[arg-type]
                 return lerr
 
         target_account = str(body.get("account_id") or doc.account_id).strip()
@@ -1409,8 +2936,40 @@ def build_web_routes(
         if not scope_is_subset(target_scope, str(target_acct["owner_scope"])):
             return _json({"error": "forbidden_scope"}, 403)
 
+        # Prevent non-owner editors from privatizing another member's shared document or
+        # silently moving a shared document out of a multi-member workspace.
+        src_is_uploader = (doc.uploaded_by or "").strip().lower() == person
+        if doc.owner_scope == "ledger" and target_scope == "private":
+            if src_role != "owner" and not src_is_uploader:
+                return _json(
+                    {
+                        "error": "forbidden_scope",
+                        "detail": "Only a workspace owner or the original uploader can make a shared document private.",
+                    },
+                    403,
+                )
+        src_has_other_members = (
+            target_ledger != doc.ledger_id
+            and doc.owner_scope == "ledger"
+            and await anyio.to_thread.run_sync(lambda: store.ledger_has_other_members(doc.ledger_id, person))  # type: ignore[arg-type]
+        )
+        if src_has_other_members and src_role != "owner" and not src_is_uploader:
+            return _json(
+                {
+                    "error": "forbidden_move",
+                    "detail": "Only a workspace owner or the original uploader can move a shared document out of a shared workspace.",
+                },
+                403,
+            )
+
         confirm_share = body.get("confirm_share") is True
-        if doc.owner_scope == "private" and target_scope == "ledger" and not confirm_share:
+        widens_private = doc.owner_scope == "private" and target_scope == "ledger"
+        widens_cross_ledger = (
+            target_ledger != doc.ledger_id
+            and target_scope == "ledger"
+            and await anyio.to_thread.run_sync(lambda: store.ledger_has_other_members(target_ledger, person))  # type: ignore[arg-type]
+        )
+        if (widens_private or widens_cross_ledger) and not confirm_share:
             return _json({"error": "confirm_share_required"}, 400)
 
         raw_role = body.get("accounting_role")
@@ -1436,11 +2995,18 @@ def build_web_routes(
                     period_kwargs["period_start"] = _validate_iso_date(body.get("period_start"), "period_start")
                 if "period_end" in body:
                     period_kwargs["period_end"] = _validate_iso_date(body.get("period_end"), "period_end")
-                eff_ps = period_kwargs.get("period_start", doc.period_start)
+                if "period_start" in period_kwargs:
+                    eff_ps = period_kwargs["period_start"]
+                elif "period_end" in period_kwargs and period_kwargs["period_end"] != doc.period_end:
+                    eff_ps = None
+                else:
+                    eff_ps = doc.period_start
                 eff_pe = period_kwargs.get("period_end", doc.period_end)
                 if eff_ps and eff_pe and str(eff_ps) > str(eff_pe):
                     raise ValueError(f"Invalid period bounds: period_start ({eff_ps}) > period_end ({eff_pe})")
                 raw_pl = body.get("period_label")
+                if raw_pl is not None and not isinstance(raw_pl, str):
+                    raise ValueError("Invalid period_label")
                 if isinstance(raw_pl, str) and raw_pl.strip():
                     period_kwargs["period_label"] = raw_pl.strip()[:32]
                 elif period_kwargs.get("period_end"):
@@ -1524,27 +3090,46 @@ def build_web_routes(
                         ledger_id=target_ledger,
                         artifact_family=target_family,
                         actor=person,  # type: ignore[arg-type]
+                        actor_role=src_role,
                         allow_scope_widen=confirm_share,
+                        record_move_audit_channel="web_reclassify",
+                        enforce_cross_ledger_share_confirm=True,
+                        expected_source_ledger_id=expected_src_ledger or doc.ledger_id,
+                        expected_source_account_id=expected_src_acct or doc.account_id,
+                        require_unmapped_source=require_unmapped,
+                        actor_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
                         **period_kwargs,
                         **placement_kwargs,
                     )
                 )
             else:
                 def _apply_placement_only() -> Any:
-                    store.update_document_placement(
+                    return store.update_document_placement(
                         doc.account_id,
                         doc.document_id,
                         ledger_id=doc.ledger_id,
                         source="manual",
+                        actor=person,  # type: ignore[arg-type]
+                        actor_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
                         **placement_kwargs,
                     )
-                    return store.get_document(person, doc.document_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
 
                 refreshed = await anyio.to_thread.run_sync(_apply_placement_only)
                 updated_doc, merged = (refreshed or doc), False
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
-        except PermissionError:
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("confirm_share_required:"):
+                return _json({"error": "confirm_share_required"}, 400)
+            if msg.startswith("forbidden_move:"):
+                return _json({"error": "forbidden_move", "detail": msg.split(":", 1)[1].strip()}, 403)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            if msg.startswith("forbidden_account:"):
+                return _json({"error": "forbidden_account", "detail": msg.split(":", 1)[1].strip()}, 403)
             return _json({"error": "forbidden_scope"}, 403)
         except PinnedDocumentError as exc:
             return _json(
@@ -1559,18 +3144,30 @@ def build_web_routes(
         except ValueError as exc:
             return _json({"error": "invalid_request", "detail": str(exc)}, 400)
 
-        def _load_placement() -> dict[str, Any]:
-            if updated_doc.account_id.lower().startswith("unmapped:"):
-                return {"subaccount_ids": [], "scope": "none", "via": None}
-            _, placements = store.account_document_placement(
-                person, updated_doc.account_id, ledger_id=updated_doc.ledger_id  # type: ignore[arg-type]
-            )
-            return placements.get(updated_doc.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
+        def _load_placement() -> tuple[dict[str, Any], bool]:
+            try:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, updated_doc.ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                    )
+                    parent_ok = bool(
+                        updated_doc.parent_document_id
+                        and updated_doc.parent_document_id
+                        in store.visible_document_ids(person, [updated_doc.parent_document_id], ledger_id=updated_doc.ledger_id)  # type: ignore[arg-type]
+                    )
+                    if updated_doc.account_id.lower().startswith("unmapped:"):
+                        return {"subaccount_ids": [], "scope": "none", "via": None}, parent_ok
+                    _, placements = store.account_document_placement(
+                        person, updated_doc.account_id, ledger_id=updated_doc.ledger_id  # type: ignore[arg-type]
+                    )
+                    return placements.get(updated_doc.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}, parent_ok
+            except (KeyError, PermissionError):
+                return {"subaccount_ids": [], "scope": "none", "via": None}, False
 
-        placement = await anyio.to_thread.run_sync(_load_placement)
+        placement, parent_visible = await anyio.to_thread.run_sync(_load_placement)
         sub_ids = list(placement.get("subaccount_ids") or ())
         p_scope = str(placement.get("scope") or "none")
-        doc_payload = _doc_json(updated_doc)
+        doc_payload = _doc_json(updated_doc, parent_visible=parent_visible)
         doc_payload["subaccount_ids"] = sub_ids
         doc_payload["placement_scope"] = p_scope
         return _json(
@@ -1590,11 +3187,11 @@ def build_web_routes(
             return _json({"error": "forbidden_origin"}, 403)
         doc_id = request.path_params["document_id"]
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
         permanent = (request.query_params.get("permanent") or "").strip().lower() in ("1", "true", "yes")
         if permanent:
-            return await _purge_trashed(person, doc_id, ledger_id)  # type: ignore[arg-type]
+            return await _purge_trashed(person, doc_id, ledger_id, groups=groups)  # type: ignore[arg-type]
 
         doc = await anyio.to_thread.run_sync(
             lambda: store.get_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
@@ -1604,12 +3201,22 @@ def build_web_routes(
         if doc.account_id.lower().startswith("unmapped:"):
             try:
                 res = await anyio.to_thread.run_sync(
-                    lambda: store.discard_quarantined_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                    lambda: store.discard_quarantined_document(
+                        person,  # type: ignore[arg-type]
+                        doc_id,
+                        ledger_id=ledger_id,
+                        authorize_actor_ledger=True,
+                        actor_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
+                    )
                 )
             except FileNotFoundError:
                 return _json({"error": "not_found"}, 404)
             except PermissionError as exc:
-                return _json({"error": "forbidden_discard", "detail": str(exc)}, 403)
+                msg = str(exc)
+                if msg.startswith("forbidden_ledger:"):
+                    return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+                return _json({"error": "forbidden_discard", "detail": msg}, 403)
             except PinnedDocumentError as exc:
                 return _json(
                     {
@@ -1624,12 +3231,22 @@ def build_web_routes(
             return ferr
         try:
             res = await anyio.to_thread.run_sync(
-                lambda: store.trash_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.trash_document(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    authorize_actor_ledger=True,
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
             )
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
         except PermissionError as exc:
-            return _json({"error": "cannot_trash", "detail": str(exc)}, 409)
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "cannot_trash", "detail": msg}, 409)
         except PinnedDocumentError as exc:
             return _json(
                 {
@@ -1661,17 +3278,29 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         return await _require_writable_account(found[1]["account_id"], ledger_id, person)
 
-    async def _purge_trashed(person: str, doc_id: str, ledger_id: str) -> Response:
+    async def _purge_trashed(
+        person: str, doc_id: str, ledger_id: str, *, groups: tuple[str, ...] | None = None
+    ) -> Response:
         if ferr := await _trashed_for_write(person, doc_id, ledger_id):
             return ferr
         try:
             res = await anyio.to_thread.run_sync(
-                lambda: store.purge_trashed_document(person, doc_id, ledger_id=ledger_id)
+                lambda: store.purge_trashed_document(
+                    person,
+                    doc_id,
+                    ledger_id=ledger_id,
+                    authorize_actor_ledger=True,
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
             )
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
         except PermissionError as exc:
-            return _json({"error": "cannot_purge", "detail": str(exc)}, 409)
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "cannot_purge", "detail": msg}, 409)
         except PinnedDocumentError as exc:
             return _json(
                 {
@@ -1690,19 +3319,46 @@ def build_web_routes(
             return _json({"error": "forbidden_origin"}, 403)
         doc_id = request.path_params["document_id"]
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
         if ferr := await _trashed_for_write(person, doc_id, ledger_id):  # type: ignore[arg-type]
             return ferr
         try:
             restored = await anyio.to_thread.run_sync(
-                lambda: store.restore_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.restore_document(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    authorize_actor_ledger=True,
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
             )
         except FileNotFoundError:
             return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            msg = str(exc)
+            if msg.startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
+            return _json({"error": "forbidden_scope", "detail": msg}, 403)
         except TrashRestoreConflictError as exc:
             return _json({"error": "restore_conflict", "document_id": exc.document_id, "detail": str(exc)}, 409)
-        return _json({"status": "restored", "document": _doc_json(restored)})
+        def _restored_parent_visible() -> bool:
+            if not restored.parent_document_id:
+                return False
+            try:
+                with store.read_snapshot():  # type: ignore[union-attr]
+                    store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                        person, restored.ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                    )
+                    return restored.parent_document_id in store.visible_document_ids(
+                        person, [restored.parent_document_id], ledger_id=restored.ledger_id  # type: ignore[arg-type]
+                    )
+            except (KeyError, PermissionError):
+                return False
+
+        parent_visible = await anyio.to_thread.run_sync(_restored_parent_visible)
+        return _json({"status": "restored", "document": _doc_json(restored, parent_visible=parent_visible)})
 
     async def _api_trash(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -1712,18 +3368,40 @@ def build_web_routes(
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
         account_id = (request.query_params.get("account_id") or "").strip() or None
-        rows = await anyio.to_thread.run_sync(
-            lambda: store.list_trashed_documents(person, ledger_id=ledger_id, account_id=account_id)  # type: ignore[arg-type]
-        )
-        counts = await anyio.to_thread.run_sync(
-            lambda: store.count_trashed_documents(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-        )
+
+        def _load_trash() -> tuple[list[tuple[DocumentRecord, dict[str, Any]]], set[str], dict[str, int]]:
+            with store.read_snapshot():
+                rows = store.list_trashed_documents(
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    account_id=account_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                visible_parents = store.visible_document_ids(
+                    person,
+                    [doc.parent_document_id for doc, _ in rows if doc.parent_document_id],
+                    ledger_id=ledger_id,  # type: ignore[arg-type]
+                )
+                counts = store.count_trashed_documents(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+                return rows, visible_parents, counts
+
+        try:
+            rows, visible_parents, counts = await anyio.to_thread.run_sync(_load_trash)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         return _json(
             {
                 "ledger_id": ledger_id,
                 "retention_days": TRASH_RETENTION_DAYS,
                 "counts": counts,
-                "documents": [{**_doc_json(doc), **meta} for doc, meta in rows],
+                "documents": [
+                    {**_doc_json(doc, parent_visible=bool(doc.parent_document_id and doc.parent_document_id in visible_parents)), **meta}
+                    for doc, meta in rows
+                ],
             }
         )
 
@@ -1737,7 +3415,7 @@ def build_web_routes(
         if isinstance(body, Response):
             return body
         ledger_id = str(body.get("ledger_id") or request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
         raw_ids = body.get("document_ids")
         doc_ids: list[str] | None = None
@@ -1745,11 +3423,21 @@ def build_web_routes(
             if not isinstance(raw_ids, list):
                 return _json({"error": "invalid_document_ids"}, 400)
             doc_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
-        res = await anyio.to_thread.run_sync(
-            lambda: store.requeue_failed_whx1_jobs_for_actor(
-                person, ledger_id=ledger_id, document_ids=doc_ids  # type: ignore[arg-type]
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: store.requeue_failed_whx1_jobs_for_actor(
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    document_ids=doc_ids,
+                    authorize_actor_ledger=True,
+                    actor_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
             )
-        )
+        except PermissionError as exc:
+            msg = str(exc)
+            detail = msg.split(":", 1)[1].strip() if msg.startswith("forbidden_ledger:") else msg
+            return _json({"error": "forbidden_ledger", "detail": detail}, 403)
         return _json(res)
 
     def _attach_sync_plans_sync(
@@ -1896,8 +3584,16 @@ def build_web_routes(
             return lerr
         try:
             accts = await anyio.to_thread.run_sync(
-                lambda: store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.list_accounts(
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
             )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         return _json({"accounts": accts})
@@ -1909,9 +3605,20 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
-        status = await anyio.to_thread.run_sync(
-            lambda: list_decoder_registry_status(store, ledger_id=ledger_id, person=person)
-        )
+
+        def _load_decoders() -> dict[str, Any]:
+            with store.read_snapshot():
+                store.assert_ledger_access_in_snapshot(
+                    person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                )
+                return list_decoder_registry_status(store, ledger_id=ledger_id, person=person)
+
+        try:
+            status = await anyio.to_thread.run_sync(_load_decoders)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         return _json({"ledger_id": ledger_id, **status})
 
     async def _api_coverage(request: Request) -> Response:
@@ -1921,15 +3628,23 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
-        try:
-            matrix = await anyio.to_thread.run_sync(
-                lambda: build_ledger_coverage(
+
+        def _load_coverage() -> dict[str, Any]:
+            with store.read_snapshot():
+                store.assert_ledger_access_in_snapshot(
+                    person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                )
+                return build_ledger_coverage(
                     store,  # type: ignore[arg-type]
                     person,  # type: ignore[arg-type]
                     ledger_id=ledger_id,
                     enrich_hook=lambda rows: _attach_sync_plans_sync(person, ledger_id, rows, groups=groups),  # type: ignore[arg-type]
                 )
-            )
+
+        try:
+            matrix = await anyio.to_thread.run_sync(_load_coverage)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         return _json({"ledger_id": ledger_id, **matrix})
@@ -1943,14 +3658,22 @@ def build_web_routes(
             return lerr
         try:
             live_catalog = await anyio.to_thread.run_sync(_resolve_live_catalog)
-            providers = await anyio.to_thread.run_sync(
-                lambda: build_observed_provider_panel(
-                    store,  # type: ignore[arg-type]
-                    live_catalog,
-                    ledger_id=ledger_id,
-                    actor=person,  # type: ignore[arg-type]
-                )
-            )
+
+            def _load_observed() -> list[dict[str, Any]]:
+                with store.read_snapshot():
+                    store.assert_ledger_access_in_snapshot(
+                        person, ledger_id, groups, require_groups=require_ledger_groups, min_role="viewer"  # type: ignore[arg-type]
+                    )
+                    return build_observed_provider_panel(
+                        store,  # type: ignore[arg-type]
+                        live_catalog,
+                        ledger_id=ledger_id,
+                        actor=person,  # type: ignore[arg-type]
+                    )
+
+            providers = await anyio.to_thread.run_sync(_load_observed)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         return _json({"ledger_id": ledger_id, "actor": person, "providers": providers})
@@ -1968,84 +3691,95 @@ def build_web_routes(
         covers = (request.query_params.get("covers") or "").strip() or None
         if covers is not None and not is_month_key(covers):
             return _json({"error": "invalid_covers", "message": "covers must be a YYYY-MM month"}, 400)
-        data = await anyio.to_thread.run_sync(
-            lambda: store.get_account_data_overview(
-                person, account_id, ledger_id=ledger_id, include_preview=include_preview, period=period, covers=covers  # type: ignore[arg-type]
-            )
-        )
-        if data is None:
-            return _json({"error": "not_found"}, 404)
 
-        def _build_timeline() -> dict[str, Any] | None:
-            from accounts_library.coverage_timeline import compute_account_coverage_grid
+        def _load_account_data() -> dict[str, Any] | None:
+            with store.read_snapshot():
+                data = store.get_account_data_overview(
+                    person,  # type: ignore[arg-type]
+                    account_id,
+                    ledger_id=ledger_id,
+                    include_preview=include_preview,
+                    period=period,
+                    covers=covers,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                if data is None:
+                    return None
+                try:
+                    from accounts_library.coverage_timeline import compute_account_coverage_grid
 
-            accts = store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-            acct_row = next((a for a in accts if a.get("account_id") == account_id), None)
-            if acct_row is None:
-                return None
-            prov = str(acct_row.get("provider") or "").strip().lower()
-            stored_catalog = store.get_provider_catalog()
-            caps = stored_catalog.get(prov) if prov else None
-            # Use privacy-safe ledger verified_intervals so shared ledger accounts show
-            # identical coverage to every household viewer while keeping private accounts actor-scoped.
-            portal_wide = isinstance(caps, dict) and caps.get("supports_accounts") is False
-            acct_scope = str(acct_row.get("owner_scope") or "").strip().lower()
-            if prov:
-                if acct_scope == "ledger":
-                    target_ids = (
-                        [
-                            str(a["account_id"])
-                            for a in accts
-                            if str(a.get("provider") or "").strip().lower() == prov
-                            and str(a.get("owner_scope") or "").strip().lower() == "ledger"
-                            and not str(a.get("account_id") or "").startswith("unmapped:")
-                        ]
-                        if portal_wide
-                        else [account_id]
-                    )
-                    vi_by_acct = store.list_ledger_verified_intervals(
-                        person, ledger_id=ledger_id, account_ids=target_ids  # type: ignore[arg-type]
-                    )
-                    sync_states = [row for rows in vi_by_acct.values() for row in rows]
-                else:
-                    # Private/restricted accounts stay strictly actor-scoped (never merging another actor's ledger sibling).
-                    sync_states = store.list_provider_sync_state(
-                        ledger_id=ledger_id, actor=person, provider=prov  # type: ignore[arg-type]
-                    )
-            else:
-                sync_states = []
-            marks = store.list_coverage_marks(ledger_id=ledger_id, account_id=account_id, actor=person)  # type: ignore[arg-type]
-            docs = store.list_account_period_documents(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            subs = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
-            inactive_p, trashed_p = store.list_inactive_document_periods(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            routing_arts = store.list_account_routing_artifacts(person, ledger_id=ledger_id).get(account_id, ())  # type: ignore[arg-type]
-            req_arts = resolve_account_routing_artifacts(prov, routing_arts, capabilities=caps) if prov else None
-            try:
-                from accounts_library.decode_service import proven_periods
+                    accts = store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
+                    acct_row = next((a for a in accts if a.get("account_id") == account_id), None)
+                    if acct_row is not None:
+                        prov = str(acct_row.get("provider") or "").strip().lower()
+                        stored_catalog = store.get_provider_catalog()
+                        caps = stored_catalog.get(prov) if prov else None
+                        portal_wide = isinstance(caps, dict) and caps.get("supports_accounts") is False
+                        acct_scope = str(acct_row.get("owner_scope") or "").strip().lower()
+                        if prov:
+                            if acct_scope == "ledger":
+                                target_ids = (
+                                    [
+                                        str(a["account_id"])
+                                        for a in accts
+                                        if str(a.get("provider") or "").strip().lower() == prov
+                                        and str(a.get("owner_scope") or "").strip().lower() == "ledger"
+                                        and not str(a.get("account_id") or "").startswith("unmapped:")
+                                    ]
+                                    if portal_wide
+                                    else [account_id]
+                                )
+                                vi_by_acct = store.list_ledger_verified_intervals(
+                                    person, ledger_id=ledger_id, account_ids=target_ids  # type: ignore[arg-type]
+                                )
+                                sync_states = [row for rows in vi_by_acct.values() for row in rows]
+                            else:
+                                sync_states = store.list_provider_sync_state(
+                                    ledger_id=ledger_id, actor=person, provider=prov  # type: ignore[arg-type]
+                                )
+                        else:
+                            sync_states = []
+                        marks = store.list_coverage_marks(ledger_id=ledger_id, account_id=account_id, actor=person)  # type: ignore[arg-type]
+                        docs = store.list_account_period_documents(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                        subs = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
+                        inactive_p, trashed_p = store.list_inactive_document_periods(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                        routing_arts = store.list_account_routing_artifacts(person, ledger_id=ledger_id).get(account_id, ())  # type: ignore[arg-type]
+                        req_arts = resolve_account_routing_artifacts(prov, routing_arts, capabilities=caps) if prov else None
+                        try:
+                            from accounts_library.decode_service import proven_periods
 
-                proven = proven_periods(store, account_id, ledger_id=ledger_id, subaccounts=subs)
-            except Exception:  # extractions are additive evidence: coverage stands without them
-                logging.getLogger(__name__).exception("proven periods unavailable for %s", account_id)
-                proven = {}
-            return compute_account_coverage_grid(
-                proven_periods=proven,
-                account=acct_row,
-                subaccounts=subs,
-                capabilities=caps,
-                documents=docs,
-                sync_states=sync_states,
-                coverage_marks=marks,
-                inactive_doc_periods=inactive_p,
-                user_trashed_periods=trashed_p,
-                requested_artifacts=req_arts,
-            )
+                            proven = proven_periods(store, account_id, ledger_id=ledger_id, subaccounts=subs, viewer=person)
+                        except Exception:  # extractions are additive evidence: coverage stands without them
+                            logging.getLogger(__name__).exception("proven periods unavailable for %s", account_id)
+                            proven = {}
+                        tl_dict = compute_account_coverage_grid(
+                            proven_periods=proven,
+                            account=acct_row,
+                            subaccounts=subs,
+                            capabilities=caps,
+                            documents=docs,
+                            sync_states=sync_states,
+                            coverage_marks=marks,
+                            inactive_doc_periods=inactive_p,
+                            user_trashed_periods=trashed_p,
+                            requested_artifacts=req_arts,
+                        )
+                        if tl_dict is not None:
+                            data["coverage_timeline"] = tl_dict
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to build coverage_timeline for account %s", account_id)
+                return data
 
         try:
-            tl_dict = await anyio.to_thread.run_sync(_build_timeline)
-            if tl_dict is not None:
-                data["coverage_timeline"] = tl_dict
-        except Exception:
-            logging.getLogger(__name__).exception("Failed to build coverage_timeline for account %s", account_id)
+            data = await anyio.to_thread.run_sync(_load_account_data)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        if data is None:
+            return _json({"error": "not_found"}, 404)
         return _json(data)
 
     async def _api_feeds(request: Request) -> Response:
@@ -2055,12 +3789,26 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
             return lerr
-        checkpoints = await anyio.to_thread.run_sync(
-            lambda: store.list_checkpoints(ledger_id=ledger_id)  # type: ignore[arg-type]
-        )
-        raw_runs = await anyio.to_thread.run_sync(
-            lambda: store.list_ingest_runs(ledger_id=ledger_id, actor=person, limit=50)  # type: ignore[arg-type]
-        )
+
+        def _load_feeds() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+            with store.read_snapshot():
+                synci_conns = store.list_synci_connections(
+                    ledger_id,
+                    viewer_person=person,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                checkpoints = store.list_checkpoints(ledger_id=ledger_id)  # type: ignore[arg-type]
+                raw_runs = store.list_ingest_runs(ledger_id=ledger_id, actor=person, limit=50)  # type: ignore[arg-type]
+                return synci_conns, checkpoints, raw_runs
+
+        try:
+            synci_conns, checkpoints, raw_runs = await anyio.to_thread.run_sync(_load_feeds)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         runs = [{k: v for k, v in r.items() if k != "source_root"} for r in raw_runs]
         cp_by_name = {c["source_name"]: c for c in checkpoints}
         latest_run_by_src: dict[str, dict[str, Any]] = {}
@@ -2068,6 +3816,17 @@ def build_web_routes(
             key = r.get("provider") or r.get("channel") or ""
             if key and key not in latest_run_by_src:
                 latest_run_by_src[key] = r
+
+        def _cp_synced_at(cp_row: dict[str, Any] | None) -> str | None:
+            if not cp_row:
+                return None
+            inner = cp_row.get("checkpoint")
+            if isinstance(inner, dict):
+                lp = str(inner.get("last_poll_at") or "").strip()
+                if lp:
+                    return lp
+            return cp_row.get("updated_at")
+
         feed_cards = []
         for name in sorted(live_sources):
             src = live_sources[name]
@@ -2079,10 +3838,29 @@ def build_web_routes(
                 {
                     "source_name": name,
                     "channel": getattr(src, "channel", name),
-                    "last_synced_at": (cp or {}).get("updated_at") or (lr or {}).get("finished_at"),
+                    "last_synced_at": _cp_synced_at(cp) or (lr or {}).get("finished_at"),
                     "last_status": (lr or {}).get("status") or ("ok" if cp else "pending"),
                     "last_ingested": (lr or {}).get("document_count", 0),
                     "last_details": (lr or {}).get("details") or {},
+                }
+            )
+        for sc in synci_conns:
+            sname = str(sc["source_name"])
+            last_details = dict(sc.get("last_details") or {})
+            if sc.get("last_error"):
+                last_details["error"] = sc["last_error"]
+            feed_cards.append(
+                {
+                    "source_name": sname,
+                    "connection_id": sc["connection_id"],
+                    "display_name": sc["display_name"],
+                    "channel": "synci",
+                    "status": sc["status"],
+                    "token_revoked": bool(sc.get("token_revoked")),
+                    "last_synced_at": sc.get("last_synced_at"),
+                    "last_status": sc.get("last_status") or "pending",
+                    "last_ingested": int(sc.get("last_ingested") or 0),
+                    "last_details": last_details,
                 }
             )
         return _json(
@@ -2148,21 +3926,35 @@ def build_web_routes(
             if raw_leg and raw_leg.strip() and kwargs["account_id"]:
                 kwargs["leg_id"] = raw_leg
 
-            def _load_docs() -> tuple[list[Any], list[dict[str, str]], dict[str, str | None], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-                docs = store.list_documents(person, **kwargs)  # type: ignore[arg-type]
-                if kwargs["account_id"]:
-                    tags, doc_tags = store.account_document_tags(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
-                    subs, placements = store.account_document_placement(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
-                else:
-                    tags, doc_tags, subs, placements = [], {}, [], {}
-                return docs, tags, doc_tags, subs, placements
+            def _load_docs() -> tuple[list[Any], list[dict[str, str]], dict[str, str | None], list[dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+                with store.read_snapshot():
+                    docs = store.list_documents(
+                        person,  # type: ignore[arg-type]
+                        **kwargs,
+                        viewer_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
+                        enforce_ledger_access=True,
+                    )
+                    if kwargs["account_id"]:
+                        tags, doc_tags = store.account_document_tags(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
+                        subs, placements = store.account_document_placement(person, kwargs["account_id"], ledger_id=ledger_id)  # type: ignore[arg-type]
+                    else:
+                        tags, doc_tags, subs, placements = [], {}, [], {}
+                    visible_parents = store.visible_document_ids(
+                        person,
+                        [d.parent_document_id for d in docs if d.parent_document_id],
+                        ledger_id=ledger_id,  # type: ignore[arg-type]
+                    )
+                    return docs, tags, doc_tags, subs, placements, visible_parents
 
-            docs, acct_tags, doc_tags, acct_subs, placements = await anyio.to_thread.run_sync(_load_docs)
+            docs, acct_tags, doc_tags, acct_subs, placements, visible_parents = await anyio.to_thread.run_sync(_load_docs)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         payload = []
         for d in docs:
-            item = _doc_json(d)
+            item = _doc_json(d, parent_visible=bool(d.parent_document_id and d.parent_document_id in visible_parents))
             if kwargs["account_id"]:
                 p = placements.get(d.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
                 sub_ids = list(p["subaccount_ids"])
@@ -2185,29 +3977,47 @@ def build_web_routes(
             return lerr
 
         def _load():
-            doc = store.get_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            if doc is None:
-                return None
-            sections = store.get_document_sections(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            prev_doc = store.get_previous_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            placement = {"subaccount_ids": [], "scope": "none", "via": None}
-            if doc.account_id and not doc.account_id.lower().startswith("unmapped:"):
-                _, placements = store.account_document_placement(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
-                placement = placements.get(doc.document_id) or placement
-            acct_name = (
-                store.account_display_name(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
-                if doc.account_id
-                else None
-            )
-            archive = store.get_archive_view(person, doc)  # type: ignore[arg-type]
-            english = section_english(store, person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            return doc, sections, prev_doc, placement, acct_name, archive, english
+            with store.read_snapshot():
+                doc = store.get_document(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                if doc is None:
+                    return None
+                sections = store.get_document_sections(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                prev_doc = store.get_previous_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                placement = {"subaccount_ids": [], "scope": "none", "via": None}
+                if doc.account_id and not doc.account_id.lower().startswith("unmapped:"):
+                    _, placements = store.account_document_placement(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                    placement = placements.get(doc.document_id) or placement
+                acct_name = (
+                    store.account_display_name(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                    if doc.account_id
+                    else None
+                )
+                archive = store.get_archive_view(person, doc)  # type: ignore[arg-type]
+                parent_visible = bool(
+                    doc.parent_document_id
+                    and doc.parent_document_id
+                    in store.visible_document_ids(person, [doc.parent_document_id], ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                )
+                english = section_english(store, person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                return doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english
 
-        loaded = await anyio.to_thread.run_sync(_load)
+        try:
+            loaded = await anyio.to_thread.run_sync(_load)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc, placement, acct_name, archive, english = loaded
-        doc_payload = _doc_json(doc)
+        doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english = loaded
+        doc_payload = _doc_json(doc, parent_visible=parent_visible)
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
         if acct_name:
             doc_payload["account_display_name"] = acct_name
@@ -2243,13 +4053,22 @@ def build_web_routes(
 
         try:
             loaded = await anyio.to_thread.run_sync(
-                lambda: store.get_document_raw(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.get_document_raw(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
             )
         except (CorruptedObjectError, SymlinkRejectedError) as exc:
             log.error("CAS integrity/symlink failure for %s: %s", doc_id, exc)
             return _json({"error": "storage_integrity_error"}, 500)
-        except FileNotFoundError:
+        except (FileNotFoundError, KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
         doc, payload = loaded
@@ -2309,13 +4128,22 @@ def build_web_routes(
             return lerr
         try:
             loaded = await anyio.to_thread.run_sync(
-                lambda: store.get_document_raw(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.get_document_raw(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
             )
         except (CorruptedObjectError, SymlinkRejectedError) as exc:
             log.error("CAS integrity/symlink failure for %s: %s", doc_id, exc)
             return _json({"error": "storage_integrity_error"}, 500)
-        except FileNotFoundError:
+        except (FileNotFoundError, KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
         doc, payload = loaded
@@ -2387,13 +4215,22 @@ def build_web_routes(
 
         try:
             loaded = await anyio.to_thread.run_sync(
-                lambda: store.get_document_raw(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                lambda: store.get_document_raw(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
             )
         except (CorruptedObjectError, SymlinkRejectedError) as exc:
             log.error("CAS integrity/symlink failure for %s: %s", doc_id, exc)
             return _json({"error": "storage_integrity_error"}, 500)
-        except FileNotFoundError:
+        except (FileNotFoundError, KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
         doc, payload = loaded
@@ -2427,37 +4264,50 @@ def build_web_routes(
             return lerr
 
         def _compute():
-            cur = store.get_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            other = store.get_document(person, other_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-            if cur is None or other is None:
-                return None
-            cur_meta = {"document_id": cur.document_id, "filename": cur.filename, "period_end": cur.period_end}
-            prev_meta = {"document_id": other.document_id, "filename": other.filename, "period_end": other.period_end}
-            cur_text = "\n\n".join(s.markdown for s in store.get_document_sections(person, doc_id, ledger_id=ledger_id))  # type: ignore[arg-type]
-            other_text = "\n\n".join(s.markdown for s in store.get_document_sections(person, other_id, ledger_id=ledger_id))  # type: ignore[arg-type]
-            if not cur_text.strip() or not other_text.strip():
-                missing_side = (
-                    "both documents"
-                    if (not cur_text.strip() and not other_text.strip())
-                    else ("the current document" if not cur_text.strip() else "the previous document")
+            with store.read_snapshot():
+                cur = store.get_document(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
                 )
+                other = store.get_document(person, other_id, ledger_id=ledger_id)  # type: ignore[arg-type]
+                if cur is None or other is None:
+                    return None
+                cur_meta = {"document_id": cur.document_id, "filename": cur.filename, "period_end": cur.period_end}
+                prev_meta = {"document_id": other.document_id, "filename": other.filename, "period_end": other.period_end}
+                cur_text = "\n\n".join(s.markdown for s in store.get_document_sections(person, doc_id, ledger_id=ledger_id))  # type: ignore[arg-type]
+                other_text = "\n\n".join(s.markdown for s in store.get_document_sections(person, other_id, ledger_id=ledger_id))  # type: ignore[arg-type]
+                if not cur_text.strip() or not other_text.strip():
+                    missing_side = (
+                        "both documents"
+                        if (not cur_text.strip() and not other_text.strip())
+                        else ("the current document" if not cur_text.strip() else "the previous document")
+                    )
+                    return {
+                        "unavailable": True,
+                        "reason": f"Redline unavailable: extracted text is missing or failed for {missing_side}. Open Original PDF to compare.",
+                        "current": cur_meta,
+                        "previous": prev_meta,
+                        "added_lines": 0,
+                        "removed_lines": 0,
+                        "hunks": [],
+                    }
                 return {
-                    "unavailable": True,
-                    "reason": f"Redline unavailable: extracted text is missing or failed for {missing_side}. Open Original PDF to compare.",
+                    "unavailable": False,
                     "current": cur_meta,
                     "previous": prev_meta,
-                    "added_lines": 0,
-                    "removed_lines": 0,
-                    "hunks": [],
+                    **compute_section_diff(other_text, cur_text),
                 }
-            return {
-                "unavailable": False,
-                "current": cur_meta,
-                "previous": prev_meta,
-                **compute_section_diff(other_text, cur_text),
-            }
 
-        diff = await anyio.to_thread.run_sync(_compute)
+        try:
+            diff = await anyio.to_thread.run_sync(_compute)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if diff is None:
             return _json({"error": "not_found"}, 404)
         return _json({"document_id": doc_id, "other_id": other_id, **diff})
@@ -2485,7 +4335,18 @@ def build_web_routes(
                 "highlight_start": "\x01",
                 "highlight_end": "\x02",
             }
-            hits = await anyio.to_thread.run_sync(lambda: store.search(person, qp.get("q") or "", **kwargs))  # type: ignore[arg-type]
+            hits = await anyio.to_thread.run_sync(
+                lambda: store.search(
+                    person,  # type: ignore[arg-type]
+                    qp.get("q") or "",
+                    **kwargs,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+            )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         return _json({"hits": [asdict(h) for h in hits]})
@@ -2511,9 +4372,14 @@ def build_web_routes(
                     provider=provider,
                     account_id=account_id,
                     limit=limit,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
                 )
             )
             return _json({"events": [asdict(e) for e in events]})
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
 
@@ -2525,15 +4391,17 @@ def build_web_routes(
         groups: tuple[str, ...] | None = None,
         enforce_groups: bool = True,
         force_catalog_routing: bool = False,
+        require_existing_writable_account: bool = False,
+        restricted_route_to_triage: bool = False,
     ) -> Response:
         q_ledger = (request.query_params.get("ledger_id") or "").strip().lower()
         if q_ledger:
             if enforce_groups:
-                if lerr := _authorize_local_ledger(person, q_ledger, groups):
+                if lerr := _authorize_local_ledger(person, q_ledger, groups, min_role="editor"):
                     return lerr
             else:
                 try:
-                    store.authorize_ledger_access(person, q_ledger, groups, require_groups=False)
+                    store.authorize_ledger_access(person, q_ledger, groups, require_groups=False, min_role="editor")
                 except (KeyError, ValueError):
                     return _json({"error": "not_found"}, 404)
                 except PermissionError:
@@ -2577,9 +4445,11 @@ def build_web_routes(
                     return _json({"error": "invalid_provenance"}, 400)
             raw_run_id = form.get("run_id")
             run_id_str = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
-            if run_id_str and not prov.get("run_id"):
+            raw_prov_run_id = prov.get("run_id")
+            if run_id_str and not (isinstance(raw_prov_run_id, str) and raw_prov_run_id.strip()):
                 prov = {**prov, "run_id": run_id_str}
-            effective_run_id = str(prov.get("run_id") or "").strip()
+                raw_prov_run_id = run_id_str
+            effective_run_id = raw_prov_run_id.strip() if isinstance(raw_prov_run_id, str) else ""
             resolved_channel: str | None = None
             if force_catalog_routing:
                 inferred_runner = _resolve_bridge_runner(person, effective_run_id)
@@ -2601,7 +4471,11 @@ def build_web_routes(
             raw_prov_field = form.get("provider")
             provider_str = raw_prov_field if isinstance(raw_prov_field, str) else None
             raw_ledger_field = form.get("ledger_id")
-            ledger_field = raw_ledger_field if isinstance(raw_ledger_field, str) and raw_ledger_field.strip() else None
+            ledger_field = (
+                raw_ledger_field.strip()
+                if isinstance(raw_ledger_field, str) and raw_ledger_field.strip()
+                else (q_ledger or None)
+            )
             raw_role = form.get("accounting_role")
             role_str = raw_role if isinstance(raw_role, str) else None
             raw_period = form.get("period")
@@ -2613,12 +4487,14 @@ def build_web_routes(
 
             def _check_ledger(eff_lid: str) -> None:
                 if enforce_groups:
-                    if lerr := _authorize_local_ledger(person, eff_lid, groups):
+                    if lerr := _authorize_local_ledger(person, eff_lid, groups, min_role="editor"):
                         ledger_auth_err.append(lerr)
                         raise ServiceError("ledger_auth_failed", lerr.status_code)
                 else:
                     try:
-                        store.authorize_ledger_access(person, eff_lid, groups, require_groups=False)
+                        store.authorize_ledger_access(
+                            person, eff_lid, groups, require_groups=False, min_role="editor"
+                        )
                     except (KeyError, ValueError) as exc:
                         raise ServiceError("not_found", 404) from exc
                     except PermissionError as exc:
@@ -2644,10 +4520,14 @@ def build_web_routes(
                         run_id=run_id_str,
                         catalog=_resolve_live_catalog(),
                         force_catalog_routing=force_catalog_routing,
-                        require_existing_writable_account=False,
+                        require_existing_writable_account=require_existing_writable_account,
+                        restricted_route_to_triage=restricted_route_to_triage,
                         allow_provenance_channel_override=not force_catalog_routing,
                         allow_provenance_ledger_override=True,
                         authorize_ledger=_check_ledger,
+                        authorize_actor_ledger=True,
+                        actor_groups=groups,
+                        require_ledger_groups=bool(enforce_groups and require_ledger_groups),
                     )
                 )
             except ServiceError as exc:
@@ -2662,7 +4542,10 @@ def build_web_routes(
                     },
                     409,
                 )
-            except PermissionError:
+            except PermissionError as exc:
+                msg = str(exc)
+                if msg.startswith("forbidden_ledger:"):
+                    return _json({"error": "forbidden_ledger", "detail": msg.split(":", 1)[1].strip()}, 403)
                 return _json({"error": "forbidden_account"}, 403)
             except DocumentInTrashError as exc:
                 return _json(
@@ -2675,7 +4558,29 @@ def build_web_routes(
                 )
             except ValueError:
                 return _json({"error": "invalid_request"}, 400)
-            return _json({"status": "created" if created else "duplicate", "document": _doc_json(doc)}, 201 if created else 200)
+            def _upload_parent_visible() -> bool:
+                if not doc.parent_document_id:
+                    return False
+                try:
+                    with store.read_snapshot():  # type: ignore[union-attr]
+                        store.assert_ledger_access_in_snapshot(  # type: ignore[union-attr]
+                            person,
+                            doc.ledger_id,
+                            groups,
+                            require_groups=bool(enforce_groups and require_ledger_groups),
+                            min_role="viewer",
+                        )
+                        return doc.parent_document_id in store.visible_document_ids(
+                            person, [doc.parent_document_id], ledger_id=doc.ledger_id
+                        )
+                except (KeyError, PermissionError):
+                    return False
+
+            parent_visible = await anyio.to_thread.run_sync(_upload_parent_visible)
+            return _json(
+                {"status": "created" if created else "duplicate", "document": _doc_json(doc, parent_visible=parent_visible)},
+                201 if created else 200,
+            )
         finally:
             await form.close()
 
@@ -2685,7 +4590,14 @@ def build_web_routes(
             return err
         if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
             return _json({"error": "forbidden_origin"}, 403)
-        return await _ingest_multipart(request, person, default_channel="upload", groups=groups)  # type: ignore[arg-type]
+        return await _ingest_multipart(
+            request,
+            person,  # type: ignore[arg-type]
+            default_channel="upload",
+            groups=groups,
+            require_existing_writable_account=True,
+            restricted_route_to_triage=True,
+        )
 
     async def _internal_ingest(request: Request) -> Response:
         bound_person = resolve_ingest_actor(
@@ -2890,11 +4802,13 @@ def build_web_routes(
         ledger_id = str(body.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         enforce_groups = not is_bearer
         if enforce_groups:
-            if lerr := _authorize_local_ledger(bound_person, ledger_id, groups):
+            if lerr := _authorize_local_ledger(bound_person, ledger_id, groups, min_role="editor"):
                 return lerr
         else:
             try:
-                store.authorize_ledger_access(bound_person, ledger_id, groups, require_groups=False)
+                store.authorize_ledger_access(
+                    bound_person, ledger_id, groups, require_groups=False, min_role="editor"
+                )
             except (KeyError, ValueError):
                 return _json({"error": "not_found"}, 404)
             except PermissionError:
@@ -3003,6 +4917,7 @@ def build_web_routes(
                     failed_artifacts=failed_artifacts,
                     delivery_failed=delivery_failed,
                     created_count=created_count,
+                    authorize_background_actor=True,
                 )
             )
         except PermissionError:
@@ -3031,13 +4946,24 @@ def build_web_routes(
         if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
             return _json({"error": "forbidden_origin"}, 403)
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
+        from accounts_library.worker import build_dynamic_synci_sources, run_feed_sync_once
+
+        dynamic_sources = await anyio.to_thread.run_sync(
+            lambda: build_dynamic_synci_sources(
+                store,
+                ledger_id=ledger_id,
+                opener=synci_opener,
+                min_interval_hours_override=0.0,
+            )
+        )
         ledger_sources = {
             name: src
             for name, src in live_sources.items()
             if str(getattr(src, "ledger_id", DEFAULT_LEDGER_ID) or DEFAULT_LEDGER_ID).strip().lower() == ledger_id
         }
+        ledger_sources.update(dynamic_sources)
         if not ledger_sources:
             return _json({"error": "no_automated_feeds_configured", "sources": []}, 404)
         source_name: str | None = None
@@ -3056,11 +4982,23 @@ def build_web_routes(
                 },
                 404,
             )
-        from accounts_library.worker import run_feed_sync_once
 
-        results = await anyio.to_thread.run_sync(
-            lambda: run_feed_sync_once(store, ledger_sources, source_name=source_name)  # type: ignore[arg-type]
-        )
+        try:
+            results = await anyio.to_thread.run_sync(
+                lambda: run_feed_sync_once(
+                    store,
+                    ledger_sources,
+                    source_name=source_name,
+                    include_dynamic_synci=False,
+                    requesting_actor=person,  # type: ignore[arg-type]
+                    requesting_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
+            )
+        except PermissionError as exc:
+            msg = str(exc)
+            detail = msg.split(":", 1)[1].strip() if msg.startswith("forbidden_ledger:") else msg
+            return _json({"error": "forbidden_ledger", "detail": detail}, 403)
         sanitized_results = [{k: v for k, v in r.items() if k != "checkpoint"} for r in results]
         return _json({"ok": True, "actor": person, "results": sanitized_results})
 
@@ -3320,8 +5258,9 @@ def build_web_routes(
         who = _resolve_person(request)
         if not who or not who.get("person_id"):
             if browser_auth is not None:
-                next_url = request.url.path + (f"?{request.url.query}" if request.url.query else "")
-                return RedirectResponse(f"/connections/login?next={quote(next_url, safe='')}", status_code=303, headers={"Cache-Control": "no-store"})
+                if browser_auth.identity(request) is not None:
+                    return _json({"error": "access denied"}, 403)
+                return browser_auth.entry(request, next=request.url.path)
             return _json({"error": "unauthorized"}, 401)
         if dev_assets:
             cur_ver, _cur_files, content = await anyio.to_thread.run_sync(_build_asset_manifest)
@@ -3364,9 +5303,27 @@ def build_web_routes(
         Route("/health", _health, methods=["GET"]),
         Route("/api/me", _api_me, methods=["GET"]),
         Route("/api/ledgers", _api_ledgers, methods=["GET"]),
+        Route("/api/ledgers", _api_ledgers_create, methods=["POST"]),
+        Route("/api/ledgers/{ledger_id}", _api_ledger_patch, methods=["PATCH"]),
+        Route("/api/ledgers/{ledger_id}", _api_ledger_delete, methods=["DELETE"]),
+        Route("/api/ledgers/{ledger_id}/default", _api_ledger_set_default, methods=["POST"]),
+        Route("/api/ledgers/{ledger_id}/members", _api_ledger_members, methods=["GET"]),
+        Route("/api/ledgers/{ledger_id}/members/{person_id}", _api_ledger_member_patch, methods=["PATCH"]),
+        Route("/api/ledgers/{ledger_id}/members/{person_id}", _api_ledger_member_delete, methods=["DELETE"]),
+        Route("/api/ledgers/{ledger_id}/invites", _api_ledger_invites_create, methods=["POST"]),
+        Route("/api/ledgers/{ledger_id}/invites/{invite_id}", _api_ledger_invites_delete, methods=["DELETE"]),
+        Route("/api/invites/{token}", _api_invite_detail, methods=["GET"]),
+        Route("/api/invites/{token}/accept", _api_invite_accept, methods=["POST"]),
+        Route("/api/synci/connections", _api_synci_connections_list, methods=["GET"]),
+        Route("/api/synci/connections", _api_synci_connections_create, methods=["POST"]),
+        Route("/api/synci/connections/{connection_id}", _api_synci_connection_patch, methods=["PATCH"]),
+        Route("/api/synci/connections/{connection_id}", _api_synci_connection_delete, methods=["DELETE"]),
+        Route("/api/synci/connections/{connection_id}/discover", _api_synci_connection_discover, methods=["POST"]),
+        Route("/api/synci/connections/{connection_id}/routes", _api_synci_connection_routes_put, methods=["PUT"]),
         Route("/api/accounts", _api_accounts, methods=["GET"]),
         Route("/api/accounts", _api_accounts_create, methods=["POST"]),
         Route("/api/accounts/{account_id}", _api_account_patch, methods=["PATCH"]),
+        Route("/api/accounts/{account_id}", _api_account_delete, methods=["DELETE"]),
         Route("/api/accounts/{account_id}/data", _api_account_data, methods=["GET"]),
         Route("/api/accounts/{account_id}/rules", _api_account_rules_list, methods=["GET"]),
         Route("/api/accounts/{account_id}/rules", _api_account_rules_create, methods=["POST"]),
@@ -3406,6 +5363,7 @@ def build_web_routes(
         Route("/assets/{ver}/{asset_path:path}", _serve_versioned_asset, methods=["GET"]),
         Route("/coverage", _serve_spa, methods=["GET"]),
         Route("/d/{document_id}", _serve_spa, methods=["GET"]),
+        Route("/join/{token}", _serve_spa, methods=["GET"]),
         Route("/", _serve_spa, methods=["GET"]),
     ]
     bridge_routes = build_bridge_routes(
@@ -3425,6 +5383,7 @@ def build_web_routes(
         require_actor=_require_actor,
         authorize_default_ledger=_authorize_default_ledger,
         authorize_ledger=_authorize_ledger,
+        require_ledger_groups=require_ledger_groups,
         origin_matches=_origin_matches,
         read_json_dict=_read_json_dict,
         resolve_live_catalog=_resolve_live_catalog,

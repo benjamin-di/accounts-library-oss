@@ -10,6 +10,7 @@
   <link rel="modulepreload" href="/assets/{{ASSET_VER}}/triage.js" />
   <link rel="modulepreload" href="/assets/{{ASSET_VER}}/reader.js" />
   <link rel="modulepreload" href="/assets/{{ASSET_VER}}/views.js" />
+  <link rel="modulepreload" href="/assets/{{ASSET_VER}}/workspaces.js" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -32,6 +33,7 @@
       </button>
       <div class="topbar-right">
         <select id="ledger-switcher" class="ledger-select hidden" aria-label="Active ledger"></select>
+        <span id="ledger-readonly-badge" class="badge hidden" title="You have read-only viewer access to this workspace">Read-only</span>
         <button type="button" class="btn btn-primary btn-xs desktop-only-ctrl" id="upload-btn">Upload</button>
         <details id="suite-menu" class="suite-menu desktop-only-ctrl hidden">
           <summary class="btn btn-xs" aria-label="Fleet applications">Apps ▾</summary>
@@ -41,6 +43,9 @@
         <details id="user-menu" class="user-menu desktop-only-ctrl">
           <summary class="btn btn-ghost btn-xs" id="user-label">{{USER_LABEL}}</summary>
           <div class="suite-menu-list" id="user-menu-list">
+            <button type="button" class="suite-menu-item" id="manage-workspaces-btn" role="menuitem">Workspaces &amp; Sharing</button>
+            <button type="button" class="suite-menu-item hidden" id="manage-synci-menu-btn" role="menuitem">Synci Open Banking</button>
+            <div class="sync-menu-sep" id="user-menu-logout-sep"></div>
             <form method="post" action="/connections/logout" class="logout-form" id="logout-form">
               <button type="submit" class="suite-logout-btn">Sign out</button>
             </form>
@@ -50,6 +55,8 @@
           <summary class="btn btn-xs" aria-label="More options">⋯</summary>
           <div class="suite-menu-list" id="mobile-more-list" role="menu">
             <button type="button" class="suite-menu-item" id="mobile-upload-btn" role="menuitem">Upload document</button>
+            <button type="button" class="suite-menu-item" id="mobile-workspaces-btn" role="menuitem">Workspaces &amp; Sharing</button>
+            <button type="button" class="suite-menu-item hidden" id="mobile-synci-btn" role="menuitem">Synci Open Banking</button>
             <div id="mobile-suite-links"></div>
             <div class="sync-menu-sep" id="mobile-user-sep"></div>
             <div class="acct-meta mobile-user-caption" id="mobile-user-caption">{{USER_LABEL}}</div>
@@ -119,7 +126,7 @@
           <label>Provider <input type="text" name="provider" id="upload-provider-input" value="upload" /></label>
           <label>Scope
             <select name="owner_scope" id="upload-scope-select">
-              <option value="ledger">Shared with household</option>
+              <option value="ledger" data-scope-ledger-opt="1">Workspace</option>
               <option value="private">Private (only me)</option>
             </select>
           </label>
@@ -168,14 +175,14 @@
           </label>
           <label>Scope
             <select name="owner_scope" id="new-acct-scope">
-              <option value="ledger">Shared with household</option>
+              <option value="ledger" data-scope-ledger-opt="1">Workspace</option>
               <option value="private">Private (only me)</option>
             </select>
           </label>
         </div>
         <div class="form-row-2">
           <label>Channel
-            <input type="text" name="primary_channel" id="new-acct-channel" list="channel-datalist" value="upload" required placeholder="e.g. upload, synci, paperless_inbox" />
+            <input type="text" name="primary_channel" id="new-acct-channel" list="channel-datalist" value="upload" required placeholder="e.g. vnc, upload, synci" />
             <datalist id="channel-datalist">
               <option value="upload"></option>
             </datalist>
@@ -195,6 +202,13 @@
           </label>
           <label>Account ID (optional)
             <input type="text" name="account_id" id="new-acct-id" placeholder="Auto-generated if blank" />
+          </label>
+        </div>
+        <div id="new-acct-fetch-options" class="schedule-field hidden"></div>
+        <div id="new-acct-autoroute-wrap" class="triage-rule-box hidden">
+          <label class="checkbox-label">
+            <input type="checkbox" id="new-acct-autoroute" checked />
+            <span id="new-acct-autoroute-label">Auto-route future portal fetches to this account</span>
           </label>
         </div>
         <div id="new-account-error" class="form-error hidden"></div>
@@ -256,7 +270,7 @@
         <div id="move-doc-share-note" class="triage-share-note hidden">
           <label class="checkbox-label">
             <input type="checkbox" id="move-doc-confirm-share" />
-            <span>Confirm promoting from private triage to shared household account</span>
+            <span id="move-doc-confirm-share-label">Confirm promoting from private triage to shared workspace account</span>
           </label>
         </div>
         <div id="move-doc-rule-wrap" class="triage-rule-box hidden">
@@ -299,16 +313,35 @@
     </div>
   </div>
 
-  <div id="schedule-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Edit account schedule">
+  <div id="schedule-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Account settings">
     <div class="modal-card">
       <div class="modal-head">
         <div>
-          <h3>Edit Schedule</h3>
+          <h3>Account Settings</h3>
           <div id="schedule-subtitle" class="acct-meta"></div>
         </div>
         <button type="button" class="btn btn-ghost btn-xs" id="schedule-close">Close</button>
       </div>
       <form id="schedule-form" class="upload-form">
+        <div class="form-row-2">
+          <label>Display Name
+            <input type="text" id="schedule-display-name" name="display_name" required maxlength="120" />
+          </label>
+          <label>Institution
+            <input type="text" id="schedule-institution" name="institution" required maxlength="120" />
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Channel
+            <input type="text" id="schedule-channel" name="primary_channel" list="channel-datalist" required maxlength="64" />
+          </label>
+          <label>Status
+            <select id="schedule-status" name="status">
+              <option value="active">Active</option>
+              <option value="closed">Closed</option>
+            </select>
+          </label>
+        </div>
         <div class="schedule-field">
           <span class="schedule-label">Statement Cadence</span>
           <div class="filter-pills" id="schedule-cadence-pills" role="group" aria-label="Statement cadence">
@@ -330,13 +363,48 @@
             <input type="number" id="schedule-lag-input" name="lag_months" min="0" max="36" step="1" value="0" aria-label="Custom lag months" />
           </div>
         </div>
+        <div id="schedule-fetch-options-wrap" class="schedule-field hidden">
+          <span class="schedule-label">Portal Fetch Options</span>
+          <div id="schedule-fetch-options"></div>
+        </div>
         <div id="schedule-preview" class="schedule-preview" aria-live="polite">Calculating preview…</div>
         <div id="schedule-error" class="form-error hidden"></div>
         <div class="modal-actions">
+          <button type="button" class="btn btn-danger btn-xs modal-action-start hidden" id="schedule-delete-btn">Delete empty account</button>
           <button type="button" class="btn btn-ghost btn-xs" id="schedule-cancel">Cancel</button>
-          <button type="submit" class="btn btn-primary" id="schedule-submit">Save Schedule</button>
+          <button type="submit" class="btn btn-primary" id="schedule-submit">Save Changes</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="workspace-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Workspaces and sharing">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h3>Workspaces &amp; Sharing</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="workspace-close">Close</button>
+      </div>
+      <div id="workspace-modal-body" class="upload-form"></div>
+    </div>
+  </div>
+
+  <div id="join-invite-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Workspace invitation">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Workspace Invitation</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="join-invite-close">Close</button>
+      </div>
+      <div id="join-invite-body" class="upload-form"></div>
+    </div>
+  </div>
+
+  <div id="synci-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Synci Open Banking">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h3>Synci Open Banking</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="synci-close">Close</button>
+      </div>
+      <div id="synci-modal-body" class="upload-form"></div>
     </div>
   </div>
 

@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 DEFAULT_LEDGER_ID = "financial"
+# Sentinel stored in ledgers.required_group for app-ACL-managed ledgers so
+# older binaries that only check required_group fail closed on downgrade.
+ACL_REQUIRED_GROUP_SENTINEL = "__al_acl__"
+
+LedgerRole = Literal["owner", "editor", "viewer"]
+VALID_LEDGER_ROLES = frozenset({"owner", "editor", "viewer"})
+LEDGER_ROLE_RANK: dict[str, int] = {"viewer": 1, "editor": 2, "owner": 3}
 
 OwnerScope = Literal["ledger", "private", "restricted"]
 VALID_OWNER_SCOPES = frozenset({"ledger", "private", "restricted"})

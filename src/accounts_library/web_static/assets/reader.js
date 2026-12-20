@@ -2,6 +2,8 @@ import {
   api,
   archiveContentsHtml,
   archiveStripHtml,
+  buildDocUrl,
+  canEditLedger,
   debounce,
   extractionErrorBannerHtml,
   esc,
@@ -768,12 +770,17 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     state.readerOrigin = null;
   }
   state.activeDocId = docId;
-  const qp = new URLSearchParams();
-  if (highlightTerm) qp.set("highlight", highlightTerm);
-  if (proofMeta?.label) qp.set("proof_label", proofMeta.label);
-  if (proofMeta?.period) qp.set("proof_period", proofMeta.period);
-  const qs = qp.toString();
-  if (push) history.pushState({ docId }, "", `/d/${encodeURIComponent(docId)}${qs ? `?${qs}` : ""}`);
+  if (push) {
+    history.pushState(
+      { docId },
+      "",
+      buildDocUrl(docId, {
+        highlight: highlightTerm,
+        proofLabel: proofMeta?.label || "",
+        proofPeriod: proofMeta?.period || "",
+      })
+    );
+  }
   const pane = document.getElementById("main-pane");
   pane.innerHTML = `<div class="loading">Loading document…</div>`;
   let data;
@@ -918,8 +925,8 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
           <button type="button" class="${defaultMode === previewModeKey ? "active" : ""}" data-reader-mode="${previewModeKey}">${previewTabLabel}</button>
           <button type="button" class="${defaultMode === "text" ? "active" : ""}" data-reader-mode="text">${textTabLabel}</button>
         </div>` : ""}
-        <button type="button" class="btn btn-xs" id="move-doc-btn">Move / Reclassify</button>
-        ${String(doc.account_id || "").startsWith("unmapped:") ? "" : `<button type="button" class="btn btn-xs btn-danger" id="trash-doc-btn" title="Recoverable from the account's Trash tab for 30 days">Move to Trash</button>`}
+        ${canEditLedger() ? `<button type="button" class="btn btn-xs" id="move-doc-btn">Move / Reclassify</button>` : ""}
+        ${!canEditLedger() || String(doc.account_id || "").startsWith("unmapped:") ? "" : `<button type="button" class="btn btn-xs btn-danger" id="trash-doc-btn" title="Recoverable from the account's Trash tab for 30 days">Move to Trash</button>`}
         ${hasClean
           ? `<a class="btn btn-xs" href="${esc(cleanUrl)}&amp;download=1" rel="noopener">Download PDF</a>
         <a class="btn btn-xs" href="${esc(rawUrl)}" target="_blank" rel="noopener" title="The file as it was filed">Original</a>`

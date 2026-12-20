@@ -39,6 +39,7 @@ from accounts_library.sources.base import AccountSource, SourceRunner
 from accounts_library.sources.portfolio_flex import PortfolioFlexExportSource
 from accounts_library.sources.synci import (
     LocalDirectorySynciTransport,
+    SynciAccountRoute,
     SynciApiTransport,
     SynciSource,
     load_synci_routes_file,
@@ -392,30 +393,142 @@ def _get_sync_lock(source_name: str) -> threading.Lock:
         return lock
 
 
+def build_dynamic_synci_sources(
+    store: LibraryStore,
+    *,
+    ledger_id: str | None = None,
+    opener: Any = None,
+    min_interval_hours_override: float | None = None,
+) -> dict[str, AccountSource]:
+    """Build live SynciSource instances from DB-stored per-ledger encrypted Synci connections."""
+    from accounts_library.secrets import SecretDecryptionError, SecretsKeyMissingError
+
+    try:
+        rows = store.list_active_synci_connections_all(ledger_id=ledger_id)
+    except (SecretsKeyMissingError, SecretDecryptionError):
+        return {}
+    out: dict[str, AccountSource] = {}
+    for row in rows:
+        source_name = str(row["source_name"])
+        routes: dict[str, SynciAccountRoute] = {}
+        for stream_key, rspec in (row.get("routes") or {}).items():
+            routes[str(stream_key)] = SynciAccountRoute(
+                account_id=str(rspec.get("account_id") or ""),
+                owner_scope=str(rspec.get("owner_scope") or "ledger"),
+                provider=str(rspec.get("provider") or "synci"),
+                active=bool(rspec.get("active", True)),
+            )
+        cid_val = str(row["connection_id"])
+        lid_val = str(row["ledger_id"])
+        tok_sha = str(row.get("token_enc_sha256") or "") or None
+
+        def _check_active(
+            _cid: str = cid_val,
+            _lid: str = lid_val,
+            _tok_sha: str | None = tok_sha,
+        ) -> None:
+            from accounts_library.store import SynciTokenRevokedError
+
+            if not store.is_synci_connection_active(_cid, _lid, expected_token_enc_sha256=_tok_sha):
+                raise SynciTokenRevokedError(f"Synci connection {_cid!r} is inactive or revoked.")
+
+        transport = SynciApiTransport(
+            str(row["token"]),
+            opener=opener,
+            check_active=_check_active,
+        )
+        interval_hours = (
+            float(min_interval_hours_override)
+            if min_interval_hours_override is not None
+            else float(row.get("min_interval_hours", 12.0))
+        )
+        out[source_name] = SynciSource(
+            transport,
+            routes=routes,
+            ledger_id=lid_val,
+            min_interval_hours=interval_hours,
+            name=source_name,
+            check_active=_check_active,
+            expected_token_enc_sha256=tok_sha,
+        )
+    return out
+
+
 def run_feed_sync_once(
     store: LibraryStore,
     sources: dict[str, AccountSource],
     *,
     source_name: str | None = None,
+    include_dynamic_synci: bool = True,
+    ledger_id: str | None = None,
+    requesting_actor: str | None = None,
+    requesting_groups: tuple[str, ...] | None = None,
+    require_ledger_groups: bool = False,
+    requesting_min_role: str = "editor",
 ) -> list[dict[str, Any]]:
-    """Run one sync pass across all (or one named) configured AccountSources."""
-    if source_name is not None and source_name not in sources:
+    """Run one sync pass across all (or one named) configured and DB-managed AccountSources."""
+    merged: dict[str, AccountSource] = dict(sources)
+    if include_dynamic_synci:
+        for dname, dsrc in build_dynamic_synci_sources(store, ledger_id=ledger_id).items():
+            merged.setdefault(dname, dsrc)
+    if source_name is not None and source_name not in merged:
         raise KeyError(source_name)
     runner = SourceRunner(store)
     results: list[dict[str, Any]] = []
     targets = (
-        [(source_name, sources[source_name])]
+        [(source_name, merged[source_name])]
         if source_name is not None
-        else sorted(sources.items())
+        else sorted(merged.items())
     )
     for name, source in targets:
         with _get_sync_lock(name):
+            src_ledger = str(getattr(source, "ledger_id", None) or ledger_id or DEFAULT_LEDGER_ID).strip().lower()
+            if requesting_actor is not None:
+                try:
+                    store.authorize_ledger_access(
+                        requesting_actor,
+                        src_ledger,
+                        requesting_groups,
+                        require_groups=require_ledger_groups,
+                        min_role=requesting_min_role,
+                    )
+                except (PermissionError, KeyError, ValueError) as exc:
+                    raise PermissionError(f"forbidden_ledger: {exc}") from exc
+            active_source: AccountSource = source
+            if name.startswith("synci-conn:"):
+                src_transport = getattr(source, "transport", None)
+                src_opener = getattr(src_transport, "_opener", None)
+                src_interval = getattr(source, "min_interval_hours", None)
+                refreshed = build_dynamic_synci_sources(
+                    store,
+                    ledger_id=src_ledger,
+                    opener=src_opener,
+                    min_interval_hours_override=src_interval,
+                )
+                fresh_src = refreshed.get(name)
+                if fresh_src is None:
+                    results.append(
+                        {
+                            "source_name": name,
+                            "status": "skipped",
+                            "error": "Synci connection is inactive or revoked.",
+                            "ingested": 0,
+                        }
+                    )
+                    continue
+                active_source = fresh_src
             try:
-                res = runner.run(source)
+                res = runner.run(active_source)
                 results.append(asdict(res))
             except Exception as exc:
-                log.warning("Feed sync failed for %s: %s", name, exc, exc_info=True)
-                results.append({"source_name": name, "status": "error", "error": sanitize_error_text(exc)})
+                log.warning("Feed sync failed for %s: %s", name, sanitize_error_text(exc), exc_info=True)
+                results.append(
+                    {
+                        "source_name": name,
+                        "status": "error",
+                        "error": f"Source sync failed ({type(exc).__name__}).",
+                    }
+                )
     return results
 
 

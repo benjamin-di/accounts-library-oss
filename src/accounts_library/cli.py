@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -137,6 +138,14 @@ def configure_logging(level: str | None = None) -> int:
     return numeric
 
 
+def _browser_return_path(path: str) -> bool:
+    return (
+        path == "/coverage"
+        or re.fullmatch(r"/d/doc_[0-9a-f]{24}", path) is not None
+        or re.fullmatch(r"/join/[A-Za-z0-9_-]{16,128}", path) is not None
+    )
+
+
 def _build_browser_auth(data_dir: Path, public_url: str) -> Any | None:
     issuer = os.environ.get("AL_OIDC_ISSUER", "").strip()
     client_id = os.environ.get("AL_OIDC_CLIENT_ID", "").strip()
@@ -161,7 +170,7 @@ def _build_browser_auth(data_dir: Path, public_url: str) -> Any | None:
         claim_names=("person_id",),
         client_secret=os.environ.get("AL_OIDC_CLIENT_SECRET", "").strip() or None,
     )
-    return BrowserAuth(cfg, home="/")
+    return BrowserAuth(cfg, home="/", return_path=_browser_return_path)
 
 
 def _parse_person_labels(raw: str | None = None) -> dict[str, str]:
@@ -213,6 +222,7 @@ def create_app(
     job_poll_seconds: float = 3.0,
     translate_config: TranslateConfig | None = None,
     translate_transport: Any = None,
+    synci_opener: Any = None,
 ) -> Any:
     resolved_auth_mode = resolve_auth_mode(auth_mode)
     resolved_translate = translate_config if translate_config is not None else TranslateConfig.from_env()
@@ -362,7 +372,9 @@ def create_app(
                         reader_transport=reader_transport,
                     )
                 )
-            if configured_sources:
+            from accounts_library.secrets import secrets_key_configured
+
+            if configured_sources or resolved_worker_enabled or secrets_key_configured():
                 sync_task = asyncio.create_task(
                     run_feed_sync_loop(
                         store,
@@ -423,6 +435,7 @@ def create_app(
         job_poller=job_poller,
         reader_url=resolved_reader_url,
         reader_transport=reader_transport,
+        synci_opener=synci_opener,
     )
     if relay is not None:
         routes.append(Mount("/connect", app=relay.app()))
@@ -452,7 +465,7 @@ def create_app(
             await self._gzip(scope, receive, send)
 
     app = _SelectiveGZipMiddleware(app, minimum_size=500)
-    app = MCPAuthMiddleware(app, mcp_tokens, allowed_persons=resolved_allowed, path_prefix="/mcp")
+    app = MCPAuthMiddleware(app, mcp_tokens, allowed_persons=resolved_allowed, path_prefix="/mcp", store=store)
     if resolved_browser_auth is not None:
         app = resolved_browser_auth.middleware(app)
     return app
@@ -927,6 +940,30 @@ def main(argv: list[str] | None = None) -> int:
     p_dec_stamp.add_argument("--dry-run", action="store_true", help="Report matches without modifying SQLite")
     p_dec_stamp.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
 
+    p_ledgers = sub.add_parser("ledgers", help="Manage ledger memberships and user active/suspended state")
+    ledgers_sub = p_ledgers.add_subparsers(dest="ledgers_cmd", required=True)
+
+    p_led_members = ledgers_sub.add_parser("members", help="List members of a ledger")
+    p_led_members.add_argument("ledger_id", help="Ledger ID")
+    p_led_members.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_led_grant = ledgers_sub.add_parser("grant", help="Grant a person a role on a ledger")
+    p_led_grant.add_argument("ledger_id", help="Ledger ID")
+    p_led_grant.add_argument("person_id", help="Person slug")
+    p_led_grant.add_argument("--role", choices=("owner", "editor", "viewer"), default="owner")
+    p_led_grant.add_argument("--by", dest="granted_by", default="cli")
+    p_led_grant.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_led_revoke = ledgers_sub.add_parser("revoke", help="Remove a person from a ledger")
+    p_led_revoke.add_argument("ledger_id", help="Ledger ID")
+    p_led_revoke.add_argument("person_id", help="Person slug")
+    p_led_revoke.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
+    p_led_status = ledgers_sub.add_parser("user-status", help="Set a user active or suspended")
+    p_led_status.add_argument("person_id", help="Person slug")
+    p_led_status.add_argument("status", choices=("active", "suspended"))
+    p_led_status.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+
     args = parser.parse_args(argv)
     if args.cmd == "serve":
         configure_logging()
@@ -1239,6 +1276,29 @@ def main(argv: list[str] | None = None) -> int:
             summary = stamp_unstamped_documents(store, dry_run=args.dry_run)
             print(json.dumps(summary, indent=2))
             return 0
+    if args.cmd == "ledgers":
+        store = LibraryStore(args.data_dir)
+        try:
+            if args.ledgers_cmd == "members":
+                print(json.dumps({"ledger_id": args.ledger_id, "members": store.list_ledger_members(args.ledger_id)}, indent=2))
+                return 0
+            if args.ledgers_cmd == "grant":
+                res = store.set_ledger_member(
+                    args.ledger_id, args.person_id, args.role, granted_by=args.granted_by
+                )
+                print(json.dumps(res, indent=2))
+                return 0
+            if args.ledgers_cmd == "revoke":
+                removed = store.remove_ledger_member(args.ledger_id, args.person_id)
+                print(json.dumps({"ledger_id": args.ledger_id, "person_id": args.person_id, "removed": removed}, indent=2))
+                return 0
+            if args.ledgers_cmd == "user-status":
+                updated = store.set_user_status(args.person_id, args.status)
+                print(json.dumps({"person_id": args.person_id, "status": args.status, "updated": updated}, indent=2))
+                return 0
+        except (ValueError, KeyError, PermissionError) as exc:
+            print(json.dumps({"error": str(exc)}, indent=2))
+            return 2
     return 1
 
 

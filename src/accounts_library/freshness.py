@@ -629,16 +629,23 @@ def build_ledger_coverage(
     *,
     ledger_id: str = "household",
     as_of: date | None = None,
+    account_override: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     enrich_hook: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Unified server-side coverage builder shared by `/api/coverage` and MCP `library_coverage`.
 
     Attaches privacy-safe `last_clean_check_to`, `covered_unavailable_periods`, and SQL-backed
-    `feed_health` before computing the coverage matrix. Optional ``enrich_hook`` attaches
+    `feed_health` before computing the coverage matrix. Optional ``account_override`` transforms
+    account rows before enrichment (for dry-run previews); optional ``enrich_hook`` attaches
     portal ``sync_plan`` metadata when provider capabilities are available (WebUI).
     """
     today = as_of or date.today()
-    accts = store.list_accounts(person, ledger_id=ledger_id, as_of=today)
+    if account_override is not None:
+        accts = store.list_accounts(
+            person, ledger_id=ledger_id, as_of=today, account_override=account_override
+        )
+    else:
+        accts = store.list_accounts(person, ledger_id=ledger_id, as_of=today)
     try:
         clean_checks_by_acct = store.list_account_clean_checks(person, ledger_id=ledger_id)
     except Exception:

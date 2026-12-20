@@ -1731,32 +1731,54 @@ def list_extractions_internal(
 
 def account_promoted_extractions(store: LibraryStore, account_id: str, *, ledger_id: str = DEFAULT_LEDGER_ID,
                                  month: str | None = None, same_provider: bool = False,
-                                 source_kinds: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """The promoted extraction of every active document bound to an account (operator view), optionally
+                                 source_kinds: Sequence[str] | None = None,
+                                 viewer: str | None = None) -> list[dict[str, Any]]:
+    """The promoted extraction of every active document bound to an account (operator view when
+    ``viewer`` is None, otherwise restricted to bindings visible to ``viewer``), optionally
     only documents whose stated period touches `month` (YYYY-MM). With `same_provider`, also every other
     account of the same provider in the ledger (an official statement can state several of them)."""
     promoted = get_promoted_versions(store)
     if not promoted:
         return []
     lid = ledger_id.strip().lower()
+    who = viewer.strip().lower() if isinstance(viewer, str) and viewer.strip() else None
     with store._read_conn() as conn:
         accounts = [account_id.strip()]
         if same_provider:
             row = conn.execute("SELECT provider FROM accounts WHERE account_id = ? AND ledger_id = ?",
                                (account_id.strip(), lid)).fetchone()
             if row is not None and row["provider"]:
-                accounts = [r["account_id"] for r in conn.execute(
-                    "SELECT account_id FROM accounts WHERE ledger_id = ? AND provider = ?", (lid, row["provider"]))]
+                if who is not None:
+                    accounts = [
+                        r["account_id"]
+                        for r in conn.execute(
+                            """
+                            SELECT account_id FROM accounts
+                            WHERE ledger_id = ? AND provider = ?
+                              AND (owner_scope = 'ledger' OR (owner_scope = 'private' AND LOWER(owner_person) = ?))
+                            """,
+                            (lid, row["provider"], who),
+                        )
+                    ]
+                else:
+                    accounts = [r["account_id"] for r in conn.execute(
+                        "SELECT account_id FROM accounts WHERE ledger_id = ? AND provider = ?", (lid, row["provider"]))]
+        if not accounts:
+            return []
         marks = ",".join("?" for _ in accounts)
+        scope_clause = f" AND {store._binding_scope_sql('b')}" if who is not None else ""
+        params: list[Any] = [lid, *accounts]
+        if who is not None:
+            params.append(who)
         rows = conn.execute(
             f"""
             SELECT DISTINCT d.source_sha256, e.decoder, e.decoder_version, e.payload_sha256
             FROM document_bindings b
             JOIN documents d ON d.document_id = b.document_id
             JOIN extractions e ON e.source_sha256 = d.source_sha256
-            WHERE b.is_active = 1 AND b.ledger_id = ? AND b.account_id IN ({marks}) AND e.status = 'decoded'
+            WHERE b.is_active = 1 AND b.ledger_id = ? AND b.account_id IN ({marks}) AND e.status = 'decoded'{scope_clause}
             """,
-            (lid, *accounts),
+            params,
         ).fetchall()
     out: list[dict[str, Any]] = []
     kinds_by_decoder: dict[str, str] = {}
@@ -1777,7 +1799,8 @@ def account_promoted_extractions(store: LibraryStore, account_id: str, *, ledger
 
 
 def proven_periods(store: LibraryStore, account_id: str, *, ledger_id: str = DEFAULT_LEDGER_ID,
-                   subaccounts: Sequence[Mapping[str, Any]] = ()) -> dict[str, set[str]]:
+                   subaccounts: Sequence[Mapping[str, Any]] = (),
+                   viewer: str | None = None) -> dict[str, set[str]]:
     """Months the account's decoded official statements prove, per sub-account (``""``: the whole account).
 
     Statements are grouped by the account they state (IBAN or number, else the statement's own ref;
@@ -1794,7 +1817,9 @@ def proven_periods(store: LibraryStore, account_id: str, *, ledger_id: str = DEF
     from accounts_library.extraction import reconcile
 
     groups: dict[tuple[str, ...], dict[str, Any]] = {}
-    for payload in account_promoted_extractions(store, account_id, ledger_id=ledger_id, source_kinds=("official",)):
+    for payload in account_promoted_extractions(
+        store, account_id, ledger_id=ledger_id, source_kinds=("official",), viewer=viewer
+    ):
         recon = {(r["account_ref"], r["currency"]): r["ok"] for r in reconcile(payload)}
         period_start = str((payload.get("period") or {}).get("start") or "")
         for acc in payload.get("accounts") or ():

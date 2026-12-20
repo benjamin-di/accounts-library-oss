@@ -601,6 +601,7 @@ a.sync-menu-item { text-decoration: none; box-sizing: border-box; }
 .modal-card-wide { width: min(760px, 94vw); }
 .modal-head h3 { margin: 0; font-size: 15px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.modal-action-start { margin-right: auto; }
 
 .rules-modal-body { padding: 14px; max-height: 65vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .rule-row {
@@ -1099,3 +1100,42 @@ a.archive-tab:hover { border-color: var(--accent); color: var(--accent); }
   padding: 8px 12px; margin-bottom: 12px; font-size: 12px;
 }
 .archive-badge { margin-left: 4px; }
+
+/* Multi-user workspaces, sharing, and self-service Synci onboarding */
+.modal-card-wide { max-width: 640px; }
+.ws-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.ws-section:last-of-type { border-bottom: none; padding-bottom: 0; }
+.ws-section h4 { margin: 0; font-size: 14px; }
+.ws-list { display: flex; flex-direction: column; gap: 8px; }
+.ws-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2);
+}
+.ws-row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ws-inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ws-inline-form input, .ws-inline-form select { flex: 1 1 200px; min-width: 0; }
+.ws-invite-banner {
+  padding: 10px; border: 1px solid var(--accent); border-radius: 6px; background: rgba(91, 140, 255, 0.1);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ws-invite-copy-row { display: flex; gap: 8px; align-items: center; }
+.ws-invite-copy-row input { flex: 1 1 auto; font-family: var(--mono); font-size: 12px; }
+.synci-form-row { display: grid; grid-template-columns: 1fr 160px; gap: 10px; }
+.synci-stream-card {
+  padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.synci-stream-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.synci-stream-controls select, .synci-stream-controls input { flex: 1 1 200px; min-width: 0; }
+.synci-conn-row { flex-direction: column; align-items: stretch; }
+.synci-conn-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.synci-edit-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.ws-tech-id { margin-top: 4px; font-size: 12px; }
+.ws-tech-id summary { cursor: pointer; }
+.ws-err-line { color: var(--err); word-break: break-word; }
+.onboarding-card {
+  margin-top: 16px; padding: 20px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 12px; max-width: 640px;
+}
+.onboarding-card h3 { margin: 0; font-size: 16px; }
+.onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }

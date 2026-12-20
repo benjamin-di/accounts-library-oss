@@ -43,6 +43,7 @@ PUBLIC_SRC_FILES = [
     ROOT / "src/accounts_library/reading.py",
     ROOT / "src/accounts_library/requirements.py",
     ROOT / "src/accounts_library/search.py",
+    ROOT / "src/accounts_library/secrets.py",
     ROOT / "src/accounts_library/sources_config.py",
     ROOT / "src/accounts_library/store.py",
     ROOT / "src/accounts_library/subaccounts.py",
@@ -76,6 +77,7 @@ PUBLIC_STATIC_FILES = [
     ROOT / "src/accounts_library/web_static/assets/reader.js",
     ROOT / "src/accounts_library/web_static/assets/triage.js",
     ROOT / "src/accounts_library/web_static/assets/views.js",
+    ROOT / "src/accounts_library/web_static/assets/workspaces.js",
 ]
 
 PUBLIC_DOCS_AND_EXAMPLES = [
@@ -93,6 +95,7 @@ PUBLIC_TEST_FILES = [
     ROOT / "tests/test_deutsche_bank_kontoauszug_decoder.py",
     ROOT / "tests/test_extraction_and_decoders.py",
     ROOT / "tests/test_ibkr_flex_ux.py",
+    ROOT / "tests/test_multi_user_isolation.py",
     ROOT / "tests/test_paypal_decoder.py",
     ROOT / "tests/test_paypal_statement_pdf.py",
     ROOT / "tests/test_revolut_decoders.py",

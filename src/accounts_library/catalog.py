@@ -221,30 +221,9 @@ def rules_conflict(
     """Conservative overlap check between two RoutingRules on different accounts in the same ledger.
 
     Returns False if any matcher field has mutually exclusive constraints; returns True otherwise.
+    Matches runtime `RoutingRule.matches()` semantics without assuming implicit account providers.
     """
-    eff_prov_a = rule_a.provider or (
-        account_provider_a.strip().lower() if (rule_a.path_glob and "/" in rule_a.path_glob) else ""
-    )
-    eff_prov_b = rule_b.provider or (
-        account_provider_b.strip().lower() if (rule_b.path_glob and "/" in rule_b.path_glob) else ""
-    )
-    if eff_prov_a and eff_prov_b and eff_prov_a != eff_prov_b:
-        return False
-
-    # Directory-scoped path_glob rules (Synci / wiki vaults with '/') never overlap flat
-    # statement-fetch provenance rules (rel / artifact / kind / kind_prefix / doc_type).
-    def _is_dir_glob_only(r: RoutingRule) -> bool:
-        return bool(r.path_glob and "/" in r.path_glob) and not any(
-            (r.rel, r.artifact, r.kind, r.kind_prefix, r.doc_type)
-        )
-
-    def _is_flat_provenance_rule(r: RoutingRule) -> bool:
-        return not r.path_glob and any((r.rel, r.artifact, r.kind, r.kind_prefix, r.doc_type))
-
-    if (_is_dir_glob_only(rule_a) and _is_flat_provenance_rule(rule_b)) or (
-        _is_dir_glob_only(rule_b) and _is_flat_provenance_rule(rule_a)
-    ):
-        return False
+    _ = (account_provider_a, account_provider_b)
 
     for field_name in ("provider", "rel", "owner", "person", "channel"):
         va = getattr(rule_a, field_name)
@@ -255,9 +234,9 @@ def rules_conflict(
     if rule_a.doc_type and rule_b.doc_type and not _doc_types_overlap(rule_a.doc_type, rule_b.doc_type):
         return False
 
-    if rule_a.artifact and rule_b.artifact:
-        if rule_a.artifact.lstrip(".") != rule_b.artifact.lstrip("."):
-            return False
+    # `artifact` matches either provenance `artifact` OR filename extension, so two distinct
+    # `artifact` values (e.g. `stmt` and `pdf`) can both match the same file (`month.pdf` with
+    # provenance artifact `stmt`) and are conservatively NOT treated as mutually exclusive.
 
     ka = rule_a.kind or ""
     kpa = rule_a.kind_prefix or ""
@@ -362,6 +341,7 @@ class AccountSpec(BaseModel):
     between_statements: str = "carry"
     currency: str = ""
     provider: str = ""
+    fetch_options: dict[str, str] = Field(default_factory=dict)
     consumers: list[str] = Field(default_factory=list)
     routing_rules: list[RoutingRule] = Field(default_factory=list)
 
@@ -478,6 +458,21 @@ class AccountSpec(BaseModel):
     def _validate_consumers(cls, v: list[str]) -> list[str]:
         return list(dict.fromkeys(c.strip() for c in v if c and c.strip()))
 
+    @field_validator("fetch_options")
+    @classmethod
+    def _validate_fetch_options(cls, v: dict[str, Any] | None) -> dict[str, str]:
+        if not v:
+            return {}
+        out: dict[str, str] = {}
+        for k, val in v.items():
+            ck = str(k or "").strip()
+            if not ck or len(ck) > 64:
+                continue
+            cv = str(val if val is not None else "").strip()
+            if cv:
+                out[ck] = cv[:256]
+        return out
+
     @model_validator(mode="after")
     def _validate_account_invariants(self) -> AccountSpec:
         if not self.display_name.strip():
@@ -553,12 +548,15 @@ class AccountsCatalog:
         channel: str = "",
         ledger_id: str | None = None,
         actor: str = "",
+        exclude_restricted: bool = False,
     ) -> RouteResolution:
         matches: list[RouteMatch] = []
         matched_accounts: list[str] = []
         clean_actor = (actor or "").strip().lower()
         for account in self.accounts.values():
             if ledger_id is not None and account.ledger_id != ledger_id:
+                continue
+            if exclude_restricted and account.owner_scope == "restricted":
                 continue
             if (
                 clean_actor
@@ -581,6 +579,8 @@ class AccountsCatalog:
                     actor=clean_actor,
                 ):
                     eff_scope = rule.owner_scope or account.owner_scope
+                    if exclude_restricted and eff_scope == "restricted":
+                        continue
                     matches.append(
                         RouteMatch(
                             account=account,
@@ -614,6 +614,7 @@ class AccountsCatalog:
         ledger_id: str = DEFAULT_LEDGER_ID,
         actor: str = "",
         requested_account_id: str | None = None,
+        exclude_restricted: bool = False,
     ) -> dict[str, Any]:
         """Resolve an incoming file to a canonical account or quarantine it per-actor (`unmapped:<provider>:<actor>`)."""
         _ = requested_account_id  # Accepted for backwards compatibility / event context; never used as routing fallback.
@@ -630,6 +631,7 @@ class AccountsCatalog:
             channel=channel,
             ledger_id=ledger_id,
             actor=clean_actor,
+            exclude_restricted=exclude_restricted,
         )
         if res.status == "matched" and res.match is not None:
             acct = res.match.account
@@ -647,11 +649,7 @@ class AccountsCatalog:
                 "consumers": list(self.effective_consumers(acct)),
             }
         quarantine_slug = (provider or channel or "unknown").strip().lower()
-        quarantine_id = (
-            f"unmapped:{quarantine_slug}:{clean_actor}"
-            if clean_actor and clean_actor != "system"
-            else f"unmapped:{quarantine_slug}"
-        )
+        quarantine_id = quarantine_account_id(quarantine_slug, clean_actor, ledger_id=ledger_id)
         quarantine_reason = (
             f"ambiguous:{','.join(res.candidates)}" if res.status == "ambiguous" else "unmapped"
         )
@@ -668,6 +666,27 @@ class AccountsCatalog:
             "channel": channel or "upload",
             "consumers": [],
         }
+
+
+def quarantine_account_id(
+    slug: str,
+    actor: str = "",
+    *,
+    ledger_id: str = DEFAULT_LEDGER_ID,
+) -> str:
+    """Return a quarantine account_id scoped by ledger for non-default workspaces.
+
+    Default ledger (`financial`) keeps the legacy `unmapped:<slug>[:<actor>]` shape for
+    backwards compatibility; non-default ledgers include `ledger_id` so the same user
+    quarantining files in multiple workspaces never collides on `accounts.account_id`.
+    """
+    clean_slug = (slug or "unknown").strip().lower() or "unknown"
+    clean_actor = (actor or "").strip().lower()
+    clean_ledger = (ledger_id or DEFAULT_LEDGER_ID).strip().lower() or DEFAULT_LEDGER_ID
+    prefix = "unmapped" if clean_ledger == DEFAULT_LEDGER_ID else f"unmapped:{clean_ledger}"
+    if clean_actor and clean_actor != "system":
+        return f"{prefix}:{clean_slug}:{clean_actor}"
+    return f"{prefix}:{clean_slug}"
 
 
 def load_catalog_data(raw: Any) -> AccountsCatalog:

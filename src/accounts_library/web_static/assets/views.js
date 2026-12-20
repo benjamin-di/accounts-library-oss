@@ -7,6 +7,8 @@ import {
   activityEventTitle,
   buildAccountActivity,
   buildAccountUrl,
+  buildDocUrl,
+  canEditLedger,
   dotClassForAccount,
   esc,
   fmtBytes,
@@ -48,6 +50,8 @@ import {
   renderActivityRowsHtml,
   renderDiagnosticsDetailsHtml,
   setPageTitle,
+  sharedScopeOptionLabel,
+  shortAccountSlug,
   showToast,
   state,
   syncProviderLabelsFromMe,
@@ -262,7 +266,14 @@ export function openTriageWorkspace(push = true) {
   state.tab = "documents";
   state.activeDocId = null;
   closeMobileRail();
-  if (push) history.pushState({}, "", "/?triage=1");
+  if (push) {
+    const multi = (state.ledgers || []).length > 1 && Boolean(state.ledgerId);
+    history.pushState(
+      { ledgerId: state.ledgerId },
+      "",
+      multi ? `/?ledger_id=${encodeURIComponent(state.ledgerId)}&triage=1` : "/?triage=1"
+    );
+  }
   syncTabs();
   renderRail();
   renderCurrentWorkspace();
@@ -280,15 +291,16 @@ export function renderSuiteMenu() {
   const mobileList = document.getElementById("mobile-suite-links");
   if (!menu || !list) return;
   const links = Array.isArray(state.me?.suite) ? state.me.suite : [];
-  if (!links.length) {
+  const validLinks = links.filter((l) => l && l.url && /^https?:\/\//i.test(String(l.url)));
+  const otherLinks = validLinks.filter((l) => !l.current);
+  if (!otherLinks.length) {
     menu.classList.add("hidden");
     list.innerHTML = "";
     if (mobileList) mobileList.innerHTML = "";
     return;
   }
   menu.classList.remove("hidden");
-  const html = links
-    .filter((l) => l && l.url && /^https?:\/\//i.test(String(l.url)))
+  const html = validLinks
     .map(
       (l) =>
         `<a class="suite-menu-item${l.current ? " current" : ""}" href="${esc(l.url)}" role="menuitem"${l.current ? ' aria-current="page"' : ' rel="noopener"'}>${esc(l.label || l.name || l.url)}</a>`
@@ -301,13 +313,16 @@ export function renderSuiteMenu() {
 export function renderUserMenu() {
   const userMenu = document.getElementById("user-menu");
   const staticLabel = document.getElementById("user-label-static");
+  const logoutSep = document.getElementById("user-menu-logout-sep");
   const logoutForm = document.getElementById("logout-form");
   const mobileLogoutForm = document.getElementById("mobile-logout-form");
   const oidcEnabled = state.me?.oidc_enabled !== false;
   if (userMenu && staticLabel) {
-    userMenu.classList.toggle("hidden", !oidcEnabled);
-    staticLabel.classList.toggle("hidden", oidcEnabled);
-    if (!oidcEnabled) userMenu.open = false;
+    userMenu.classList.remove("hidden");
+    staticLabel.classList.add("hidden");
+  }
+  if (logoutSep) {
+    logoutSep.classList.toggle("hidden", !oidcEnabled);
   }
   if (logoutForm) {
     logoutForm.classList.toggle("hidden", !oidcEnabled);
@@ -368,15 +383,23 @@ export function applySyncButtonStates() {
 
 export function renderFeedHealthStrip(sources) {
   if (!sources || !sources.length) return "";
+  const editable = canEditLedger();
   return `<div class="feed-grid">
     ${sources.map((s) => {
+      const feedLabel = String(s.display_name || "").trim() || fmtChannel(s.source_name);
+      const isPaused = String(s.status || "").trim().toLowerCase() === "disabled";
+      const isSynci = String(s.channel || "").trim().toLowerCase() === "synci" || String(s.source_name || "").startsWith("synci-conn:");
       const ok = s.last_status === "completed" || s.last_status === "ok";
       const det = s.last_details || {};
       const findingsCount = Number(det.findings || 0);
-      const badgeCls = !ok
-        ? (s.last_status === "failed" || s.last_status === "error" ? "err" : "warn")
-        : (findingsCount > 0 ? "warn" : "ok");
-      const badgeLabel = ok && findingsCount > 0 ? `${findingsCount} finding${findingsCount === 1 ? "" : "s"}` : fmtStatus(s.last_status);
+      const badgeCls = isPaused
+        ? "warn"
+        : !ok
+          ? (s.last_status === "failed" || s.last_status === "error" ? "err" : "warn")
+          : (findingsCount > 0 ? "warn" : "ok");
+      const badgeLabel = isPaused
+        ? "Paused"
+        : (ok && findingsCount > 0 ? `${findingsCount} finding${findingsCount === 1 ? "" : "s"}` : fmtStatus(s.last_status));
       const synced = fmtRelativeTime(s.last_synced_at);
       const detailLine = det.error
         ? `Error: ${esc(det.error)}`
@@ -386,11 +409,17 @@ export function renderFeedHealthStrip(sources) {
         isSourceSyncing(s.source_name) ? "is-syncing" : "",
         !isSourceSyncing(s.source_name) && state.justSyncedSources.has(s.source_name) ? "just-synced" : "",
       ].filter(Boolean).join(" ");
+      const refreshTitle = isSynci
+        ? `Sync latest balances and statements from ${feedLabel}`
+        : `Rescan local ${feedLabel} mirror for new files`;
+      const refreshBtnHtml = editable && !isPaused
+        ? `<button type="button" class="btn btn-xs feed-refresh-btn" data-source="${esc(s.source_name)}" title="${esc(refreshTitle)}">Refresh</button>`
+        : "";
       return `<div class="${cardCls}" data-source="${esc(s.source_name)}">
         <div>
           <div class="feed-card-title">
             <span class="status-dot ${badgeCls} u-mt-0"></span>
-            <span>${esc(fmtChannel(s.source_name))}</span>
+            <span>${esc(feedLabel)}</span>
             <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
           </div>
           <div class="feed-card-meta">
@@ -398,7 +427,7 @@ export function renderFeedHealthStrip(sources) {
             <div>${detailLine}</div>
           </div>
         </div>
-        <button type="button" class="btn btn-xs feed-refresh-btn" data-source="${esc(s.source_name)}" title="Rescan local ${esc(fmtChannel(s.source_name))} mirror for new files">Refresh</button>
+        ${refreshBtnHtml}
       </div>`;
     }).join("")}
   </div>`;
@@ -678,12 +707,13 @@ function renderAccountHeaderCardHtml(acctId) {
   const ledgerUrl = baseLedgerUrl && acct.account_id
     ? `${baseLedgerUrl.replace(/\/+$/, "")}/#/accounts?lib=${encodeURIComponent(acct.account_id)}`
     : baseLedgerUrl;
-  const extraMenuItemsHtml = `
-    <button type="button" class="sync-menu-item" role="menuitem" id="acct-upload-btn">Upload file…</button>
-    <button type="button" class="sync-menu-item" role="menuitem" id="acct-schedule-btn">Edit schedule…</button>
-    <button type="button" class="sync-menu-item" role="menuitem" id="acct-rules-btn">Routing rules…</button>
-    ${ledgerUrl && docCount > 0 ? `<a class="sync-menu-item" role="menuitem" id="acct-ledger-link" href="${esc(ledgerUrl)}" target="_blank" rel="noopener">Open reconciled ledger ↗</a>` : ""}
-  `;
+  const editable = canEditLedger();
+  const extraMenuItemsHtml = [
+    editable ? `<button type="button" class="sync-menu-item" role="menuitem" id="acct-upload-btn">Upload file…</button>` : "",
+    editable ? `<button type="button" class="sync-menu-item" role="menuitem" id="acct-schedule-btn">Account settings…</button>` : "",
+    editable ? `<button type="button" class="sync-menu-item" role="menuitem" id="acct-rules-btn">Routing rules…</button>` : "",
+    ledgerUrl && docCount > 0 ? `<a class="sync-menu-item" role="menuitem" id="acct-ledger-link" href="${esc(ledgerUrl)}" target="_blank" rel="noopener">Open reconciled ledger ↗</a>` : "",
+  ].filter(Boolean).join("\n");
   setPageTitle(acct.display_name || acct.account_id);
 
   return `<section class="account-header-card">
@@ -893,7 +923,7 @@ export function bindAccountHeaderEvents(pane) {
   });
   bindSyncOverflowMenus(pane, statusEl);
   pane.querySelectorAll(".account-header-actions .feed-refresh-btn").forEach((btn) => {
-    btn.addEventListener("click", () => hooks.triggerFeedSync(btn.dataset.source, btn));
+    btn.addEventListener("click", () => hooks.triggerFeedSync(btn.dataset.source || null, btn));
   });
   pane.querySelector(".subtabs")?.addEventListener("keydown", (ev) => {
     if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
@@ -1004,7 +1034,7 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
   const acctById = new Map(state.accounts.map((a) => [a.account_id, a]));
   return docs.map((d) => {
     const cleanTitle = humanizeDocTitle(d);
-    const docUrl = `/d/${encodeURIComponent(d.document_id)}`;
+    const docUrl = buildDocUrl(d.document_id, { ledgerId: d.ledger_id });
     const rowAcct = acctById.get(d.account_id);
     const srcCtx = rowAcct && !d.secondary_channel ? { ...d, secondary_channel: rowAcct.secondary_channel } : d;
     const srcLabel = fmtChannel(d.channel, srcCtx);
@@ -1133,6 +1163,7 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
       data = await api(docsUrl);
     }
   } catch (err) {
+    if (seq !== state.renderSeq) return;
     if (append) {
       const btn = container.querySelector("#load-more-btn");
       if (btn) { btn.disabled = false; btn.textContent = "Load more documents"; }
@@ -1234,7 +1265,8 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
     // Decided from the account's unfiltered total so headings don't come and go as filters change.
     const groupByYear = !isGallery && scope.total > YEAR_GROUP_THRESHOLD;
     const colspan = filingsColspan({ subaccounts });
-    const firstPage = groupByYear ? renderYearGroupedRows(docs, { subaccounts }, "", colspan) : { html: renderFilingsTableRows(docs, { subaccounts }), last: "" };
+    const rowOpts = { subaccounts, editableSubaccounts: canEditLedger() };
+    const firstPage = groupByYear ? renderYearGroupedRows(docs, rowOpts, "", colspan) : { html: renderFilingsTableRows(docs, rowOpts), last: "" };
     const tableHtml = docs.length
       ? isGallery
         ? `<div class="screenshot-grid" id="screenshot-grid">${renderScreenshotCards(docs)}</div>`
@@ -1292,6 +1324,7 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
           });
           bodyEl.querySelector("#synci-load-more-btn")?.addEventListener("click", () => loadSynciPage(true));
         } catch (err) {
+          if (seq !== state.renderSeq) return;
           bodyEl.innerHTML = `<div class="acct-meta">Failed to load Synci captures (${esc(err.message || err.status)})</div>`;
         }
       };
@@ -1398,11 +1431,11 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
     if (grid) grid.insertAdjacentHTML("beforeend", renderScreenshotCards(docs));
     else if (tbody) {
       if (tbody.dataset.groupYear) {
-        const page = renderYearGroupedRows(docs, { subaccounts }, tbody.dataset.lastYear || "", filingsColspan({ subaccounts }));
+        const page = renderYearGroupedRows(docs, { subaccounts, editableSubaccounts: canEditLedger() }, tbody.dataset.lastYear || "", filingsColspan({ subaccounts }));
         tbody.dataset.lastYear = page.last;
         tbody.insertAdjacentHTML("beforeend", page.html);
       } else {
-        tbody.insertAdjacentHTML("beforeend", renderFilingsTableRows(docs, { subaccounts }));
+        tbody.insertAdjacentHTML("beforeend", renderFilingsTableRows(docs, { subaccounts, editableSubaccounts: canEditLedger() }));
       }
     }
     container.querySelector(".load-more-row")?.remove();
@@ -2030,8 +2063,10 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
               <td class="mono" title="${esc(d.trashed_at)}">${esc(String(d.trashed_at || "").slice(0, 10))}<div class="acct-meta">${esc(d.trashed_by || "")}</div></td>
               <td class="mono">${esc(d.days_remaining)} day${Number(d.days_remaining) === 1 ? "" : "s"}</td>
               <td class="trash-actions">
-                <button type="button" class="btn btn-xs" data-trash-restore="${esc(d.document_id)}">Restore</button>
-                <button type="button" class="btn btn-xs btn-danger" data-trash-purge="${esc(d.document_id)}">Delete forever</button>
+                ${canEditLedger()
+                  ? `<button type="button" class="btn btn-xs" data-trash-restore="${esc(d.document_id)}">Restore</button>
+                <button type="button" class="btn btn-xs btn-danger" data-trash-purge="${esc(d.document_id)}">Delete forever</button>`
+                  : `<span class="acct-meta">Read-only</span>`}
               </td>
             </tr>`).join("")
           : `<tr><td colspan="6" class="acct-meta">Trash is empty for this account.</td></tr>`}
@@ -2090,7 +2125,7 @@ function activityDocLinksHtml(documents, total) {
   if (!documents?.length) return "";
   const shown = documents.slice(0, 3);
   const more = Math.max(0, (total || documents.length) - shown.length);
-  return `<div class="activity-docs">${shown.map((d) => `<a class="doc-title-link" href="/d/${encodeURIComponent(d.id)}" data-ev-doc="${esc(d.id)}">${esc(d.title)}</a>`).join("")}${more > 0 ? `<button type="button" class="link-btn activity-more-docs" data-activity-docs="1">and ${esc(more)} more in Documents</button>` : ""}</div>`;
+  return `<div class="activity-docs">${shown.map((d) => `<a class="doc-title-link" href="${esc(buildDocUrl(d.id))}" data-ev-doc="${esc(d.id)}">${esc(d.title)}</a>`).join("")}${more > 0 ? `<button type="button" class="link-btn activity-more-docs" data-activity-docs="1">and ${esc(more)} more in Documents</button>` : ""}</div>`;
 }
 
 const ACTIVITY_ICONS = { ok: "✓", err: "✕", warn: "!", muted: "·" };
@@ -2215,8 +2250,15 @@ export async function renderAccountActivitySubpane(container, acctId, seq = stat
   draw();
 }
 
+let _allDocsLoadSeq = 0;
+
 export async function renderAllDocumentsView(append = false, seq = state.renderSeq) {
+  if (seq !== state.renderSeq) return;
   if (append && state.docLoading) return;
+  const loadSeq = ++_allDocsLoadSeq;
+  const reqLedger = String(state.ledgerId || "");
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
+  const isStaleAllDocs = () => seq !== state.renderSeq || String(state.ledgerId || "") !== reqLedger;
   state.docLoading = true;
   const pane = document.getElementById("main-pane");
   if (!append) {
@@ -2236,8 +2278,9 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
     const exclQ = (!state.familyFilter && !state.showSynciInAllDocs) ? "&exclude_family=synci_capture" : "";
     const scopeQ = state.scopeFilter && state.scopeFilter !== "all" ? `&scope=${encodeURIComponent(state.scopeFilter)}` : "";
     const ocrQ = state.failedOcrOnly ? "&failed_ocr=1" : "";
-    data = await api(`/api/documents?${ledgerParam()}${famQ}${exclQ}${scopeQ}${ocrQ}&limit=${pageLimit}&offset=${state.docOffset}`);
+    data = await api(`/api/documents?${reqLedgerQ}${famQ}${exclQ}${scopeQ}${ocrQ}&limit=${pageLimit}&offset=${state.docOffset}`);
   } catch (err) {
+    if (isStaleAllDocs()) return;
     if (append) {
       const btn = pane.querySelector("#load-more-btn");
       if (btn) { btn.disabled = false; btn.textContent = "Load more documents"; }
@@ -2248,9 +2291,9 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
     pane.querySelector("#all-docs-retry-btn")?.addEventListener("click", () => renderAllDocumentsView(false, ++state.renderSeq));
     return;
   } finally {
-    state.docLoading = false;
+    if (loadSeq === _allDocsLoadSeq) state.docLoading = false;
   }
-  if (seq !== state.renderSeq) return;
+  if (isStaleAllDocs()) return;
   const docs = data.documents || [];
   state.docHasMore = Boolean(data.has_more);
   state.docOffset += docs.length;
@@ -2271,16 +2314,33 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
       <div class="toolbar-row">
         <button type="button" class="btn btn-xs${state.showSynciInAllDocs ? " btn-primary" : ""}" id="all-toggle-synci-btn">${state.showSynciInAllDocs ? "Hide Synci captures" : "Show Synci captures"}</button>
         ${failedOcr > 0 ? `<button type="button" class="btn btn-xs${state.failedOcrOnly ? " btn-primary" : ""}" id="all-failed-ocr-filter">Failed OCR (${esc(failedOcr)})</button>` : ""}
-        ${failedOcr > 0 ? `<button type="button" class="btn btn-xs" id="all-retry-ocr-btn">Retry Failed OCR</button>` : ""}
-        ${(state.me?.automated_feeds || []).length ? `<button type="button" class="btn btn-xs" id="all-sync-btn">Sync Feeds Now</button>` : ""}
+        ${failedOcr > 0 && canEditLedger() ? `<button type="button" class="btn btn-xs" id="all-retry-ocr-btn">Retry Failed OCR</button>` : ""}
+        ${(state.me?.automated_feeds || []).length && canEditLedger() ? `<button type="button" class="btn btn-xs" id="all-sync-btn">Sync Feeds Now</button>` : ""}
       </div>
     </div>`;
+    const isNewWorkspace = getRealAccounts().length === 0 && docs.length === 0 && !state.failedOcrOnly;
+    const canManageSynci = Boolean(state.me?.synci_self_service_enabled && state.me?.ledger_role === "owner");
+    const editableWorkspace = canEditLedger();
     const tableHtml = docs.length
       ? `<div class="table-scroll"><table class="filings-table">
           <thead><tr><th>Type</th><th>Account</th><th class="col-period">Period</th><th>Document</th></tr></thead>
           <tbody id="filings-tbody">${renderFilingsTableRows(docs, { showAccount: true })}</tbody>
         </table></div>`
-      : `<div class="loading">No documents match the current filter.</div>`;
+      : (isNewWorkspace
+          ? `<div class="onboarding-card">
+              <h3>Welcome to your workspace</h3>
+              <div class="acct-meta">${editableWorkspace
+                ? "Connect your Synci Open Banking token to import your banks automatically, add an account for portal fetches, or upload your first statement."
+                : "This workspace does not have any accounts or documents yet. You currently have read-only viewer access."}</div>
+              ${editableWorkspace
+                ? `<div class="onboarding-actions">
+                ${canManageSynci ? `<button type="button" class="btn btn-primary" id="onboard-synci-btn">Connect Synci Open Banking</button>` : ""}
+                <button type="button" class="btn${canManageSynci ? "" : " btn-primary"}" id="onboard-new-acct-btn">+ New Account</button>
+                <button type="button" class="btn" id="onboard-upload-btn">Upload Statement</button>
+              </div>`
+                : ""}
+            </div>`
+          : `<div class="loading">No documents match the current filter.</div>`);
     const moreHtml = state.docHasMore
       ? `<div class="load-more-row"><button type="button" class="btn btn-xs" id="load-more-btn">Load more documents</button></div>`
       : "";
@@ -2290,6 +2350,9 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
       renderAllDocumentsView(false, ++state.renderSeq);
     });
     pane.querySelector("#all-sync-btn")?.addEventListener("click", (ev) => hooks.triggerFeedSync(null, ev.currentTarget));
+    pane.querySelector("#onboard-synci-btn")?.addEventListener("click", () => hooks.openSynciModal?.());
+    pane.querySelector("#onboard-new-acct-btn")?.addEventListener("click", () => hooks.openNewAccountModal?.());
+    pane.querySelector("#onboard-upload-btn")?.addEventListener("click", () => document.getElementById("upload-btn")?.click());
     pane.querySelector("#all-failed-ocr-filter")?.addEventListener("click", () => {
       state.failedOcrOnly = !state.failedOcrOnly;
       renderAllDocumentsView(false, ++state.renderSeq);
@@ -2338,14 +2401,16 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
 
 export async function refreshAccountsAndRail() {
   const reqLedger = state.ledgerId;
+  const reqBootSeq = state.bootSeq;
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
   const [accts, covResult] = await Promise.all([
-    api(`/api/accounts?${ledgerParam()}`),
-    api(`/api/coverage?${ledgerParam()}`).then(
+    api(`/api/accounts?${reqLedgerQ}`),
+    api(`/api/coverage?${reqLedgerQ}`).then(
       (data) => ({ ok: true, data }),
       () => ({ ok: false, data: null }),
     ),
   ]);
-  if (state.ledgerId !== reqLedger) return;
+  if (state.ledgerId !== reqLedger || state.bootSeq !== reqBootSeq) return;
   state.accounts = accts.accounts || [];
   if (covResult.ok && covResult.data) {
     state.coverage = covResult.data;
@@ -2493,8 +2558,8 @@ export function renderCoverageRows(rows) {
       return `<tr class="cov-row cov-status-${esc(st)}${fh ? ` cov-feed-${esc(fh)}` : ""}">
       <td class="cov-col-inst">${esc(r.institution)}</td>
       <td class="cov-col-acct">
-        <a href="${esc(buildAccountUrl(r.account_id))}" class="acct-link" data-open-acct="${esc(r.account_id)}">${esc(r.display_name || r.account_id)}</a>
-        <div class="acct-meta">${esc(r.account_id)} · ${esc(docCount)} ${docCount === 1 ? "doc" : "docs"}</div>
+        <a href="${esc(buildAccountUrl(r.account_id))}" class="acct-link" data-open-acct="${esc(r.account_id)}">${esc(r.display_name || shortAccountSlug(r.account_id))}</a>
+        <div class="acct-meta" title="${esc(r.account_id)}">${esc(shortAccountSlug(r.account_id))} · ${esc(docCount)} ${docCount === 1 ? "doc" : "docs"}</div>
       </td>
       <td class="cov-col-scope"><span class="badge">${esc(fmtScope(r.owner_scope))}</span></td>
       <td class="cov-col-channel">
@@ -2502,7 +2567,9 @@ export function renderCoverageRows(rows) {
         ${r.secondary_channel ? `<div class="acct-meta">+ ${esc(fmtChannel(r.secondary_channel, r))}</div>` : ""}
       </td>
       <td class="cov-col-status">
-        <div><span class="badge ${esc(statusPill.cls)}">${esc(statusPill.label)}</span>${extraFeedBadge} ${renderBackfillBadgeHtml(r, st === "current" && !feedUnhealthy)} <button type="button" class="cadence-chip" data-edit-schedule="${esc(r.account_id)}" title="Edit statement schedule">${esc(cad)}${esc(lag)}</button></div>
+        <div><span class="badge ${esc(statusPill.cls)}">${esc(statusPill.label)}</span>${extraFeedBadge} ${renderBackfillBadgeHtml(r, st === "current" && !feedUnhealthy)} ${canEditLedger()
+          ? `<button type="button" class="cadence-chip" data-edit-schedule="${esc(r.account_id)}" title="Edit statement schedule">${esc(cad)}${esc(lag)}</button>`
+          : `<span class="cadence-chip" aria-label="Statement schedule">${esc(cad)}${esc(lag)}</span>`}</div>
         ${dueNote}
       </td>
       <td class="mono cov-col-through">${esc(through)}</td>
@@ -2513,6 +2580,7 @@ export function renderCoverageRows(rows) {
 }
 
 export async function loadCoverage(seq = ++state.renderSeq, { reuseCoverage = false } = {}) {
+  const reqLedger = state.ledgerId;
   const pane = document.getElementById("main-pane");
   pane.innerHTML = `<div class="loading">Loading coverage &amp; feeds matrix…</div>`;
   try {
@@ -2524,7 +2592,7 @@ export async function loadCoverage(seq = ++state.renderSeq, { reuseCoverage = fa
       api(`/api/feeds?${ledgerParam()}`),
       api(`/api/observed?${ledgerParam()}`).catch(() => ({ providers: [] })),
     ]);
-    if (seq !== state.renderSeq) return;
+    if (seq !== state.renderSeq || state.ledgerId !== reqLedger || state.tab !== "coverage") return;
     state.coverage = cov;
     state.feeds = feeds;
     state.observed = observed;
@@ -2532,7 +2600,7 @@ export async function loadCoverage(seq = ++state.renderSeq, { reuseCoverage = fa
     state.coverageStatus = "loaded";
     renderCoverage(cov, feeds, observed);
   } catch (err) {
-    if (seq !== state.renderSeq) return;
+    if (seq !== state.renderSeq || state.ledgerId !== reqLedger || state.tab !== "coverage") return;
     state.coverageStatus = "error";
     pane.innerHTML = `<div class="loading">Unable to load coverage: ${esc(err.message)}</div>`;
   }
@@ -2726,8 +2794,9 @@ export function renderCoverage(cov, feeds, observed = state.observed) {
           <button type="button" class="filter-pill active" data-sync-subview="coverage">Coverage</button>
           <button type="button" class="filter-pill" data-sync-subview="activity">Activity &amp; Logs</button>
         </div>
-        <span id="sync-queue-controls" class="sync-queue-controls">${renderSyncQueueControlsHtml(dueQueueItems, getSyncQueueState())}</span>
-        ${autoFeeds.length ? `<button type="button" class="btn btn-xs" id="sync-feeds-btn" title="Rescan all local feed mirrors for new files">Sync All Feeds</button>` : ""}
+        <span id="sync-queue-controls" class="sync-queue-controls">${canEditLedger() ? renderSyncQueueControlsHtml(dueQueueItems, getSyncQueueState()) : ""}</span>
+        ${state.me?.synci_self_service_enabled && state.me?.ledger_role === "owner" ? `<button type="button" class="btn btn-xs${(state.me?.synci_connections_count || 0) === 0 ? " btn-primary" : ""}" id="cov-synci-btn">${(state.me?.synci_connections_count || 0) > 0 ? `Synci (${esc(state.me.synci_connections_count)})` : "Connect Synci"}</button>` : ""}
+        ${autoFeeds.length && canEditLedger() ? `<button type="button" class="btn btn-xs" id="sync-feeds-btn" title="Rescan all local feed mirrors for new files">Sync All Feeds</button>` : ""}
       </div>
     </div>
 
@@ -2786,12 +2855,17 @@ export function renderCoverage(cov, feeds, observed = state.observed) {
   pane.querySelector("#cov-open-triage-btn")?.addEventListener("click", () => {
     openTriageWorkspace(true);
   });
+  pane.querySelector("#cov-synci-btn")?.addEventListener("click", () => {
+    hooks.openSynciModal?.();
+  });
 
   pane.querySelectorAll("[data-sync-subview]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.syncSubview;
       state.tab = target === "activity" ? "activity" : "coverage";
-      history.pushState({}, "", state.tab === "activity" ? "/coverage#activity" : "/coverage");
+      const multi = (state.ledgers || []).length > 1 && Boolean(state.ledgerId);
+      const covQs = multi ? `?ledger_id=${encodeURIComponent(state.ledgerId)}` : "";
+      history.pushState({ ledgerId: state.ledgerId }, "", state.tab === "activity" ? `/coverage${covQs}#activity` : `/coverage${covQs}`);
       syncTabs();
       renderCurrentWorkspace();
     });
@@ -2842,7 +2916,9 @@ export function renderCoverage(cov, feeds, observed = state.observed) {
       state.tab = "activity";
       state.triageMode = false;
       state.activeDocId = null;
-      history.pushState({}, "", "/coverage#activity");
+      const multi = (state.ledgers || []).length > 1 && Boolean(state.ledgerId);
+      const covQs = multi ? `?ledger_id=${encodeURIComponent(state.ledgerId)}` : "";
+      history.pushState({ ledgerId: state.ledgerId }, "", `/coverage${covQs}#activity`);
       syncTabs();
       loadActivity();
     });
@@ -2881,7 +2957,7 @@ export function renderActivityContent(events, feedData) {
           <button type="button" class="filter-pill" data-sync-subview="coverage">Coverage</button>
           <button type="button" class="filter-pill active" data-sync-subview="activity">Activity &amp; Logs</button>
         </div>
-        ${(state.me?.automated_feeds || []).length ? `<button type="button" class="btn btn-primary btn-xs" id="act-sync-btn" title="Rescan all local feed mirrors for new files">Sync All Feeds</button>` : ""}
+        ${(state.me?.automated_feeds || []).length && canEditLedger() ? `<button type="button" class="btn btn-primary btn-xs" id="act-sync-btn" title="Sync all automated feeds in this workspace">Sync All Feeds</button>` : ""}
         <button type="button" class="btn btn-xs" id="act-refresh-btn">Refresh</button>
       </div>
     </div>
@@ -2900,7 +2976,9 @@ export function renderActivityContent(events, feedData) {
     btn.addEventListener("click", () => {
       const target = btn.dataset.syncSubview;
       state.tab = target === "activity" ? "activity" : "coverage";
-      history.pushState({}, "", state.tab === "activity" ? "/coverage#activity" : "/coverage");
+      const multi = (state.ledgers || []).length > 1 && Boolean(state.ledgerId);
+      const covQs = multi ? `?ledger_id=${encodeURIComponent(state.ledgerId)}` : "";
+      history.pushState({ ledgerId: state.ledgerId }, "", state.tab === "activity" ? `/coverage${covQs}#activity` : `/coverage${covQs}`);
       syncTabs();
       renderCurrentWorkspace();
     });
@@ -2914,6 +2992,7 @@ export function renderActivityContent(events, feedData) {
 }
 
 export async function loadActivity(seq = ++state.renderSeq) {
+  const reqLedger = state.ledgerId;
   setPageTitle("Activity & Logs");
   const pane = document.getElementById("main-pane");
   pane.innerHTML = `<div class="loading">Loading feed activity…</div>`;
@@ -2925,12 +3004,12 @@ export async function loadActivity(seq = ++state.renderSeq) {
       api(`/api/me?${ledgerParam()}`),
     ]);
   } catch (err) {
-    if (seq !== state.renderSeq) return;
+    if (seq !== state.renderSeq || state.ledgerId !== reqLedger) return;
     pane.innerHTML = `<div class="form-error">Could not load feed activity: ${esc(err.message || err.status)} <button type="button" class="btn btn-xs u-ml-8" id="act-load-retry-btn">Retry</button></div>`;
     pane.querySelector("#act-load-retry-btn")?.addEventListener("click", () => loadActivity(++state.renderSeq));
     return;
   }
-  if (seq !== state.renderSeq) return;
+  if (seq !== state.renderSeq || state.ledgerId !== reqLedger) return;
   state.me = meData;
   state.feeds = feedData;
   renderActivityContent(evData.events || [], feedData);
@@ -2939,7 +3018,15 @@ export async function loadActivity(seq = ++state.renderSeq) {
 
 export async function runSearch(query) {
   const host = document.getElementById("cmd-results");
+  if (!host) return;
   const mySeq = (state.searchSeq = (state.searchSeq || 0) + 1);
+  const reqLedger = String(state.ledgerId || "");
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
+  const backdrop = document.getElementById("cmd-backdrop");
+  const isStaleSearch = () =>
+    mySeq !== state.searchSeq ||
+    String(state.ledgerId || "") !== reqLedger ||
+    Boolean(backdrop && backdrop.classList.contains("hidden"));
   state.cmdIdx = -1;
   const q = String(query || "").trim();
   if (!q) {
@@ -2949,17 +3036,20 @@ export async function runSearch(query) {
   const acctMatches = getRealAccounts()
     .filter((a) => `${a.display_name || ""} ${a.institution || ""} ${a.account_id || ""}`.toLowerCase().includes(q.toLowerCase()))
     .slice(0, 4);
+  if (state.searchAccountId && !state.accounts.some((a) => a.account_id === state.searchAccountId)) {
+    state.searchAccountId = "";
+  }
   const acctQ = state.searchAccountId ? `&account_id=${encodeURIComponent(state.searchAccountId)}` : "";
   const famQ = state.searchFamily ? `&family=${encodeURIComponent(state.searchFamily)}` : "";
   let data;
   try {
-    data = await api(`/api/search?q=${encodeURIComponent(q)}&${ledgerParam()}${acctQ}${famQ}&limit=20`);
+    data = await api(`/api/search?q=${encodeURIComponent(q)}&${reqLedgerQ}${acctQ}${famQ}&limit=20`);
   } catch (err) {
-    if (mySeq !== state.searchSeq) return;
+    if (isStaleSearch()) return;
     host.innerHTML = `<div class="loading">Search failed: ${esc(err.message)}</div>`;
     return;
   }
-  if (mySeq !== state.searchSeq) return;
+  if (isStaleSearch()) return;
   const hits = data.hits || [];
   if (!hits.length && !acctMatches.length) {
     host.innerHTML = `<div class="loading">No matches.</div>`;
@@ -2979,7 +3069,7 @@ export async function runSearch(query) {
     .join("");
   const hitsHtml = hits
     .map(
-      (h, idx) => `<a class="doc-row${idx === 0 && !acctMatches.length ? " active" : ""}" href="/d/${encodeURIComponent(h.document_id)}?highlight=${encodeURIComponent(q)}" data-doc="${esc(h.document_id)}">
+      (h, idx) => `<a class="doc-row${idx === 0 && !acctMatches.length ? " active" : ""}" href="${esc(buildDocUrl(h.document_id, { ledgerId: h.ledger_id, highlight: q }))}" data-doc="${esc(h.document_id)}">
         <div>
           <div><b>${esc(humanizeDocTitle(h))}</b> <span class="acct-meta">${esc(acctNameById.get(h.account_id) || h.account_id)}</span></div>
           <div class="acct-meta">${esc(h.snippet).replace(/\x01/g, '<mark class="hit-mark">').replace(/\x02/g, "</mark>")}</div>

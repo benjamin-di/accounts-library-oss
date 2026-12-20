@@ -13,8 +13,10 @@ import {
   activitySkippedSummary,
   humanizeActivityReason,
   buildAccountUrl,
+  buildDocUrl,
   periodFilterQuery,
   stripExtractionManifest,
+  closeAllModals,
   closeTopModal,
   docFormat,
   docYear,
@@ -40,8 +42,19 @@ import {
   renderRedlineDiffHtml,
   splitGfmRow,
   quietFeedReason,
+  canEditLedger,
+  isAclManagedLedger,
+  fmtScope,
+  sharedScopeOptionLabel,
+  sharedTargetNoun,
+  shortAccountSlug,
+  isOpaqueUuidId,
+  getProviderOptionSpecs,
+  renderProviderOptionsFieldsHtml,
+  workspaceRootUrl,
   state,
 } from "../../src/accounts_library/web_static/assets/core.js";
+import { renderActionControlHtml } from "../../src/accounts_library/web_static/assets/jobs.js";
 
 test("esc escapes HTML metacharacters", () => {
   assert.equal(esc('<script>"&\'</script>'), "&lt;script&gt;&quot;&amp;&#39;&lt;/script&gt;");
@@ -895,4 +908,113 @@ test("fromArchiveBadgeHtml marks only files unpacked from a ZIP", () => {
   assert.match(fromArchiveBadgeHtml(child), /a\/b\.pdf/);
   assert.equal(fromArchiveBadgeHtml({ parent_document_id: null, provenance_json: "{}" }), "");
   assert.equal(fromArchiveBadgeHtml({ parent_document_id: "doc_x", provenance_json: "{}" }), "");
+});
+
+test("multi-user workspace helpers handle viewer gating, scope labels, UUID display, and provider options", () => {
+  const prevMe = state.me;
+  try {
+    state.me = { ledger_role: "viewer", ledger_acl_managed: true, ledger_member_count: 2 };
+    assert.equal(canEditLedger(), false);
+    assert.equal(isAclManagedLedger(), true);
+    assert.equal(fmtScope("ledger"), "Workspace");
+    assert.equal(sharedScopeOptionLabel(), "Workspace (shared with members)");
+    assert.equal(sharedTargetNoun(), "workspace");
+
+    state.me = { ledger_role: "owner", ledger_acl_managed: true, ledger_member_count: 1 };
+    assert.equal(sharedScopeOptionLabel(), "Workspace (default)");
+
+    state.me = { ledger_role: "viewer", ledger_acl_managed: true, ledger_member_count: 2 };
+    // Viewer gets neutral channel label in action control (no fetch/upload buttons).
+    const viewerHtml = renderActionControlHtml({ account_id: "personal-abc:ibkr", provider: "ibkr", channel: "vnc" });
+    assert.match(viewerHtml, /Website/);
+    assert.doesNotMatch(viewerHtml, /<button/);
+    assert.doesNotMatch(viewerHtml, /data-fetch-account=/);
+
+    state.me = { ledger_role: "owner", ledger_acl_managed: false, ledger_member_count: 2 };
+    assert.equal(canEditLedger(), true);
+    assert.equal(isAclManagedLedger(), false);
+    assert.equal(fmtScope("ledger"), "Shared");
+    assert.equal(sharedScopeOptionLabel(), "Shared with household");
+    assert.equal(sharedTargetNoun(), "household");
+
+    assert.equal(shortAccountSlug("personal-1234567890ab:ibkr-main"), "ibkr-main");
+    assert.equal(shortAccountSlug("ws-abcdef123456:revolut-eur"), "revolut-eur");
+    assert.equal(shortAccountSlug("ibkr-hk"), "ibkr-hk");
+    assert.equal(isOpaqueUuidId("u_1234567890abcdef"), true);
+    assert.equal(isOpaqueUuidId("personal-1234567890ab"), true);
+    assert.equal(isOpaqueUuidId("alice"), false);
+
+    state.me = {
+      ...state.me,
+      fetch_capabilities: {
+        ibkr: {
+          options: [
+            { name: "region", label: "Region", choices: ["global", "hk", "ie", "uk"], default: "global", description: "IBKR portal region" },
+          ],
+        },
+      },
+    };
+    const specs = getProviderOptionSpecs("ibkr");
+    assert.equal(specs.length, 1);
+    assert.equal(specs[0].name, "region");
+    const optsHtml = renderProviderOptionsFieldsHtml("ibkr", { region: "hk" });
+    assert.match(optsHtml, /data-fetch-opt="region"/);
+    assert.match(optsHtml, /<option value="hk" selected>hk<\/option>/);
+    assert.equal(renderProviderOptionsFieldsHtml("unknown_prov", {}), "");
+  } finally {
+    state.me = prevMe;
+  }
+});
+
+test("workspaceRootUrl and buildAccountUrl preserve ledger_id when user has multiple workspaces", () => {
+  const prevLedgers = state.ledgers;
+  const prevLedgerId = state.ledgerId;
+  const prevTriage = state.triageMode;
+  try {
+    state.triageMode = false;
+    state.ledgers = [{ ledger_id: "financial" }];
+    state.ledgerId = "financial";
+    assert.equal(workspaceRootUrl(), "/");
+    assert.equal(buildAccountUrl("bank-a"), "/?account=bank-a");
+
+    state.ledgers = [{ ledger_id: "financial" }, { ledger_id: "personal-abc" }];
+    state.ledgerId = "personal-abc";
+    assert.equal(workspaceRootUrl(), "/?ledger_id=personal-abc");
+    assert.equal(buildAccountUrl("bank-a"), "/?ledger_id=personal-abc&account=bank-a");
+    state.triageMode = true;
+    assert.equal(buildAccountUrl(""), "/?ledger_id=personal-abc&triage=1");
+  } finally {
+    state.ledgers = prevLedgers;
+    state.ledgerId = prevLedgerId;
+    state.triageMode = prevTriage;
+  }
+});
+
+test("buildDocUrl preserves ledger_id and query params for new-tab document links", () => {
+  const prevLedgerId = state.ledgerId;
+  try {
+    state.ledgerId = "";
+    assert.equal(buildDocUrl("doc_1"), "/d/doc_1");
+    assert.equal(buildDocUrl("doc_1", { ledgerId: "personal-abc" }), "/d/doc_1?ledger_id=personal-abc");
+    state.ledgerId = "ws-team-1";
+    assert.equal(buildDocUrl("doc_1"), "/d/doc_1?ledger_id=ws-team-1");
+    assert.equal(
+      buildDocUrl("doc_1", { highlight: "dividend tax" }),
+      "/d/doc_1?ledger_id=ws-team-1&highlight=dividend+tax"
+    );
+    const strip = archiveStripHtml(ARCHIVE, "doc_tx", "/api/documents/doc_zip/raw?ledger_id=ws-team-1");
+    assert.match(strip, /href="\/d\/doc_zip\?ledger_id=ws-team-1"/);
+    assert.match(strip, /href="\/d\/doc_hold\?ledger_id=ws-team-1"/);
+  } finally {
+    state.ledgerId = prevLedgerId;
+  }
+});
+
+test("closeAllModals closes every stacked modal in LIFO order", () => {
+  const closed = [];
+  pushModal("m1", () => closed.push("m1"));
+  pushModal("m2", () => closed.push("m2"));
+  assert.equal(closeAllModals(), true);
+  assert.deepEqual(closed, ["m2", "m1"]);
+  assert.equal(closeAllModals(), false);
 });

@@ -7,17 +7,24 @@ and document ingest from raw bytes so HTTP and MCP surfaces cannot drift.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from typing import Any
 
 from accounts_library.catalog import AccountsCatalog
 from accounts_library.channels import NON_PRIMARY_CHANNELS, RUNNER_DELIVERY_CHANNELS
-from accounts_library.ingest import clean_doc_title, extract_routing_facts, route_capture_file
+from accounts_library.ingest import (
+    clean_doc_title,
+    extract_routing_facts,
+    extract_routing_rel_path,
+    route_capture_file,
+)
 from accounts_library.models import (
+    ACL_REQUIRED_GROUP_SENTINEL,
     DEFAULT_LEDGER_ID,
     VALID_ACCOUNT_STATUSES,
     DocumentRecord,
+    scope_is_subset,
     validate_account_class,
     validate_channel,
 )
@@ -27,10 +34,19 @@ from accounts_library.policy import (
     resolve_account_id,
     resolve_owner_scope,
 )
-from accounts_library.store import LibraryStore
+from accounts_library.store import (
+    AccountExistsError,
+    LibraryStore,
+    extract_fetch_options,
+    sanitize_fetch_options,
+    validate_provenance_scalar,
+)
 
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 _ACCOUNT_ID_RE = re.compile(r"[a-z0-9][a-z0-9._:-]{0,127}")
+_VALID_ACQUISITION_CADENCES = frozenset(
+    {"daily", "monthly", "quarterly", "annual", "none", "event", "on_demand", "ad_hoc", "archive_only"}
+)
 
 
 class ServiceError(Exception):
@@ -60,10 +76,21 @@ class ServiceError(Exception):
 
 
 def slugify_account_id(provider: str, institution: str, display_name: str) -> str:
-    """Derive a stable account_id slug from provider/institution and display_name."""
-    base = f"{provider or institution}-{display_name}".strip().lower()
-    slug = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
-    return slug[:120]
+    """Derive a stable account_id slug from provider/institution and display_name.
+
+    Avoids doubling the prefix when ``display_name`` already starts with the provider/institution
+    token (e.g. ``revolut`` + ``Revolut (IT)`` -> ``revolut-it``, not ``revolut-revolut-it``).
+    """
+    prefix = re.sub(r"[^a-z0-9]+", "-", (provider or institution or "").strip().lower()).strip("-")
+    name_slug = re.sub(r"[^a-z0-9]+", "-", (display_name or "").strip().lower()).strip("-")
+    if prefix and name_slug:
+        if name_slug == prefix or name_slug.startswith(f"{prefix}-"):
+            slug = name_slug
+        else:
+            slug = f"{prefix}-{name_slug}"
+    else:
+        slug = prefix or name_slug
+    return slug[:120].rstrip("-")
 
 
 def can_view_account(acct: dict[str, Any], person: str) -> bool:
@@ -135,7 +162,11 @@ def create_account(
     cadence: str = "on_demand",
     acquisition_cadence: str | None = None,
     lag_months: Any = 0,
+    fetch_options: dict[str, Any] | None = None,
     idempotent: bool = False,
+    authorize_actor_ledger: bool = False,
+    actor_groups: Iterable[str] | None = None,
+    require_ledger_groups: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Validate and create an account; returns `(account_dict, created)`.
 
@@ -159,7 +190,29 @@ def create_account(
 
     clean_provider = (provider or "").strip().lower()
     raw_acct_id = (account_id or "").strip()
-    resolved_id = raw_acct_id or slugify_account_id(clean_provider, clean_institution, clean_display_name)
+    if raw_acct_id:
+        resolved_id = raw_acct_id
+    else:
+        base_slug = slugify_account_id(clean_provider, clean_institution, clean_display_name)
+        # Namespace auto-derived account IDs on ACL-managed ledgers so separate tenants
+        # never collide on identical bank/account names (e.g. two users with "IBKR Margin").
+        is_acl_ledger = False
+        try:
+            with store._read_conn() as _conn:
+                _lrow = _conn.execute(
+                    "SELECT required_group FROM ledgers WHERE ledger_id = ?",
+                    (lid,),
+                ).fetchone()
+                is_acl_ledger = (
+                    _lrow is not None
+                    and str(_lrow["required_group"] or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+                )
+        except Exception:
+            is_acl_ledger = False
+        if is_acl_ledger and base_slug:
+            resolved_id = f"{lid}:{base_slug}"[:120].rstrip("-:.")
+        else:
+            resolved_id = base_slug
     if not resolved_id or resolved_id.lower().startswith("unmapped:") or not _ACCOUNT_ID_RE.fullmatch(resolved_id.lower()):
         raise ServiceError("invalid_account_id", 400)
 
@@ -185,13 +238,25 @@ def create_account(
     clean_currency = (currency or "").strip().upper()
     close_cadence, clean_lag = _normalize_cadence_and_lag(cadence, lag_months)
     clean_acq = (acquisition_cadence or close_cadence).strip().lower() or close_cadence
+    if clean_acq not in _VALID_ACQUISITION_CADENCES:
+        raise ServiceError(
+            "invalid_cadence",
+            400,
+            detail=f"Invalid acquisition_cadence {acquisition_cadence!r}.",
+        )
+    try:
+        clean_fetch_options = sanitize_fetch_options(fetch_options) if fetch_options is not None else {}
+    except ValueError as exc:
+        raise ServiceError("invalid_fetch_options", 400, detail=str(exc)) from exc
 
-    existing = store.get_account_row(resolved_id)
-    if existing is not None:
-        if not idempotent:
-            raise ServiceError("account_exists", 409, extra={"account_id": resolved_id})
+    def _handle_existing(existing: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         existing_lid = str(existing.get("ledger_id") or "").strip().lower()
         existing_scope = str(existing.get("owner_scope") or "").strip().lower()
+        if not idempotent:
+            # Never leak that an account_id exists in another ledger or another person's private scope.
+            if existing_lid == lid and can_view_account(existing, person):
+                raise ServiceError("account_exists", 409, extra={"account_id": resolved_id})
+            raise ServiceError("account_unavailable", 403, detail="Account cannot be created.")
         # A matching id only counts as "already created" when it is the same kind of account:
         # never hand a private request a shared account (its documents would become household-visible).
         if existing_lid == lid and existing_scope == raw_scope and can_view_account(existing, person):
@@ -215,13 +280,26 @@ def create_account(
             lag_months=clean_lag,
             currency=clean_currency,
             provider=clean_provider,
+            fetch_profile=({"options": clean_fetch_options} if clean_fetch_options else None),
+            actor=person,
+            insert_only=True,
+            authorize_actor_ledger=authorize_actor_ledger,
+            actor_groups=actor_groups,
+            require_ledger_groups=require_ledger_groups,
         )
         store.export_catalog_yaml()
+    except AccountExistsError as exc:
+        return _handle_existing(exc.existing)
     except PermissionError as exc:
+        msg = str(exc)
+        if msg.startswith("forbidden_ledger:"):
+            raise ServiceError("forbidden_ledger", 403, detail=msg.split(":", 1)[1].strip()) from exc
         raise ServiceError("forbidden_scope", 403) from exc
     except ValueError as exc:
         raise ServiceError("invalid_request", 400, detail=str(exc)) from exc
-    return asdict(rec), True
+    out = asdict(rec)
+    out["fetch_options"] = extract_fetch_options(out.get("fetch_profile_json"))
+    return out, True
 
 
 def update_account(
@@ -233,6 +311,9 @@ def update_account(
     display_name: str | None = None,
     institution: str | None = None,
     status: str | None = None,
+    authorize_actor_ledger: bool = False,
+    actor_groups: Iterable[str] | None = None,
+    require_ledger_groups: bool = False,
 ) -> dict[str, Any]:
     """Update editable account metadata (`display_name`, `institution`, `status`) with caller authz."""
     clean_id = (account_id or "").strip()
@@ -266,10 +347,18 @@ def update_account(
             display_name=display_name,
             institution=institution,
             status=status,
+            actor=person if authorize_actor_ledger else None,
+            actor_groups=actor_groups,
+            require_ledger_groups=require_ledger_groups,
         )
         store.export_catalog_yaml()
     except KeyError as exc:
         raise ServiceError("not_found", 404, detail="Account not found.") from exc
+    except PermissionError as exc:
+        msg = str(exc)
+        if msg.startswith("forbidden_ledger:"):
+            raise ServiceError("forbidden_ledger", 403, detail=msg.split(":", 1)[1].strip()) from exc
+        raise ServiceError("forbidden_scope", 403, detail=msg) from exc
     except ValueError as exc:
         raise ServiceError("invalid_request", 400, detail=str(exc)) from exc
     return updated
@@ -300,6 +389,9 @@ def ingest_document_bytes(
     allow_ingest_run: bool = True,
     restricted_route_to_triage: bool = False,
     authorize_ledger: Callable[[str], None] | None = None,
+    authorize_actor_ledger: bool = False,
+    actor_groups: Iterable[str] | None = None,
+    require_ledger_groups: bool = False,
 ) -> tuple[DocumentRecord, bool]:
     """Shared non-HTTP document ingest from raw bytes (used by web upload and MCP add_document)."""
     if not raw:
@@ -313,28 +405,71 @@ def ingest_document_bytes(
         prov = {**prov, "run_id": run_id.strip()}
     prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
 
-    eff_provider = str(provider or prov.get("provider") or prov_meta.get("provider") or "upload").strip().lower()
+    def _valid_prov_scalar(key: str, *candidates: Any) -> str:
+        for raw_val in candidates:
+            ok, clean_val = validate_provenance_scalar(key, raw_val)
+            if ok and isinstance(clean_val, str) and clean_val:
+                return clean_val
+        return ""
+
+    explicit_provider = provider.strip().lower() if isinstance(provider, str) and provider.strip() else ""
+    prov_provider = _valid_prov_scalar("provider", prov.get("provider")).lower()
+    prov_meta_provider = _valid_prov_scalar("provider", prov_meta.get("provider")).lower()
+    eff_provider = explicit_provider or prov_provider or prov_meta_provider or "upload"
     raw_scope_str = owner_scope if isinstance(owner_scope, str) else None
     explicit_scope = raw_scope_str.strip().lower() if raw_scope_str and raw_scope_str.strip() else None
-    prov_owner = str(prov.get("owner") or prov_meta.get("owner") or "").strip().lower()
-    prov_owner_scope = str(prov.get("owner_scope") or prov_meta.get("owner_scope") or "").strip().lower()
-    if explicit_scope == "restricted" or prov_owner == "restricted" or prov_owner_scope == "restricted":
+    prov_scope_vals = {
+        v.strip().lower()
+        for v in (
+            prov.get("owner"),
+            prov.get("owner_scope"),
+            prov_meta.get("owner"),
+            prov_meta.get("owner_scope"),
+        )
+        if isinstance(v, str) and v.strip()
+    }
+    if explicit_scope == "restricted" or "restricted" in prov_scope_vals:
         raise ServiceError("forbidden_scope", 403)
+    requested_scope: str | None = None
+    if explicit_scope is not None:
+        try:
+            requested_scope = resolve_owner_scope(
+                {},
+                actor=person,
+                explicit_scope=explicit_scope,
+                default_personal=(raw_scope_str == "personal"),
+            )
+        except PermissionError as exc:
+            raise ServiceError("forbidden_scope", 403) from exc
+        except ValueError as exc:
+            raise ServiceError("invalid_scope", 400) from exc
+    elif prov_scope_vals & {"private", "personal", "private_unscoped"}:
+        requested_scope = "private"
+        explicit_scope = "private"
 
     explicit_acct = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
-    effective_run_id = str(prov.get("run_id") or "").strip() if allow_ingest_run else ""
+    raw_prov_run_id = prov.get("run_id")
+    effective_run_id = (
+        raw_prov_run_id.strip()
+        if allow_ingest_run and isinstance(raw_prov_run_id, str)
+        else ""
+    )
 
     if isinstance(channel, str) and channel.strip():
         eff_channel = channel.strip()
-    elif allow_provenance_channel_override and prov.get("provider"):
+    elif allow_provenance_channel_override and prov_provider:
         eff_channel = "statement-fetch"
     else:
         eff_channel = default_channel.strip()
 
+    prov_ledger = prov.get("ledger_id") if isinstance(prov.get("ledger_id"), str) else None
     if allow_provenance_ledger_override:
-        eff_ledger = str(ledger_id or prov.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        eff_ledger = str(ledger_id or prov_ledger or DEFAULT_LEDGER_ID).strip().lower()
     else:
         eff_ledger = str(ledger_id or DEFAULT_LEDGER_ID).strip().lower()
+
+    if authorize_ledger is not None:
+        authorize_ledger(eff_ledger)
 
     if require_existing_writable_account and explicit_acct is not None:
         if explicit_acct.lower().startswith("unmapped:"):
@@ -344,8 +479,13 @@ def ingest_document_bytes(
             raise ServiceError("not_found", 404, detail="Account not found.")
         if not can_write_account(acct_row, person):
             raise ServiceError("forbidden_account", 403, detail="Account is not writable.")
+        acct_scope = str(acct_row.get("owner_scope") or "ledger").strip().lower()
+        if requested_scope is None:
+            requested_scope = acct_scope
+        elif not scope_is_subset(requested_scope, acct_scope):
+            raise ServiceError("forbidden_scope", 403, detail="Requested scope widens target account scope.")
         if explicit_scope is None:
-            explicit_scope = str(acct_row.get("owner_scope") or "ledger").strip().lower()
+            explicit_scope = requested_scope
 
     eff_role = "unmapped"
     allowed_consumers: list[str] | None = None
@@ -353,11 +493,18 @@ def ingest_document_bytes(
     routed_info: dict[str, Any] | None = None
     live_catalog = catalog if catalog is not None else store.build_live_catalog()
 
-    if force_catalog_routing or (live_catalog is not None and (eff_channel in RUNNER_DELIVERY_CHANNELS or not explicit_acct)):
+    if force_catalog_routing or (
+        live_catalog is not None
+        and (
+            not explicit_acct
+            or (eff_channel in RUNNER_DELIVERY_CHANNELS and not require_existing_writable_account)
+        )
+    ):
         facts = extract_routing_facts(prov)
         routed = route_capture_file(
             live_catalog,
             filename=clean_filename,
+            rel_path=extract_routing_rel_path(clean_filename, prov),
             provider=eff_provider,
             rel=facts["rel"],
             artifact=facts["artifact"],
@@ -368,6 +515,7 @@ def ingest_document_bytes(
             ledger_id=eff_ledger,
             actor=person,
             requested_account_id=explicit_acct,
+            exclude_restricted=restricted_route_to_triage,
         )
         if restricted_route_to_triage and str(routed.get("owner_scope") or "").strip().lower() == "restricted":
             # A human caller must not learn that a restricted rule matched: quarantine like an unmatched file.
@@ -384,9 +532,21 @@ def ingest_document_bytes(
             }
         routed_info = routed
         resolved_acct = str(routed["account_id"])
-        scope = str(routed["owner_scope"])
+        if require_existing_writable_account and explicit_acct is not None and resolved_acct != explicit_acct:
+            raise ServiceError("forbidden_account", 403, detail="Catalog rule conflicts with selected account.")
+        routed_scope = str(routed["owner_scope"]).strip().lower()
+        if requested_scope is not None:
+            if not scope_is_subset(requested_scope, routed_scope):
+                if routed.get("status") == "matched":
+                    raise ServiceError("forbidden_scope", 403, detail="Requested scope widens matched account scope.")
+                # Unmatched/quarantined files always fail closed to private.
+                scope = routed_scope
+            else:
+                scope = requested_scope
+        else:
+            scope = routed_scope
         eff_role = str(routed["accounting_role"])
-        allowed_consumers = list(routed.get("consumers") or [])
+        allowed_consumers = [] if scope == "private" else list(routed.get("consumers") or [])
         routed_family = routed.get("artifact_family")
         if routed.get("quarantine_reason"):
             prov = {**prov, "quarantine_reason": routed["quarantine_reason"]}
@@ -429,7 +589,10 @@ def ingest_document_bytes(
         if primary_ch and primary_ch not in NON_PRIMARY_CHANNELS:
             eff_role = "archive"
 
-    eff_period = str(period or prov.get("period") or prov_meta.get("period") or "").strip()
+    explicit_period = period.strip() if isinstance(period, str) and period.strip() else ""
+    eff_period = explicit_period or _valid_prov_scalar(
+        "period", prov.get("period"), prov_meta.get("period")
+    )
     doc_title = clean_doc_title(title) or clean_doc_title(prov_meta.get("title"))
     period_start, period_end = parse_period_range(eff_period)
     if period_end is None:
@@ -437,26 +600,39 @@ def ingest_document_bytes(
         period_start = period_start or fn_start
         period_end = fn_end
 
-    if authorize_ledger is not None:
-        authorize_ledger(eff_ledger)
-
-    return store.ingest_bytes(
-        raw,
-        filename=clean_filename,
-        title=doc_title,
-        account_id=resolved_acct,
-        owner_scope=scope,
-        uploaded_by=person,
-        provider=eff_provider,
-        channel=eff_channel,
-        ledger_id=eff_ledger,
-        artifact_family=family,
-        period_start=period_start,
-        period_end=period_end,
-        period_label=eff_period,
-        accounting_role=eff_role,
-        allowed_consumers=allowed_consumers,
-        provenance=prov,
-        ingest_run_id=effective_run_id or None,
-        ensure_ingest_run=bool(effective_run_id),
-    )
+    try:
+        return store.ingest_bytes(
+            raw,
+            filename=clean_filename,
+            title=doc_title,
+            account_id=resolved_acct,
+            owner_scope=scope,
+            uploaded_by=person,
+            provider=eff_provider,
+            channel=eff_channel,
+            ledger_id=eff_ledger,
+            artifact_family=family,
+            period_start=period_start,
+            period_end=period_end,
+            period_label=eff_period,
+            accounting_role=eff_role,
+            allowed_consumers=allowed_consumers,
+            provenance=prov,
+            ingest_run_id=effective_run_id or None,
+            ensure_ingest_run=bool(effective_run_id),
+            authorize_actor_ledger=authorize_actor_ledger,
+            actor_groups=actor_groups,
+            require_ledger_groups=require_ledger_groups,
+            require_existing_writable_account=bool(
+                require_existing_writable_account and not resolved_acct.lower().startswith("unmapped:")
+            ),
+        )
+    except KeyError as exc:
+        raise ServiceError("not_found", 404, detail="Account not found.") from exc
+    except PermissionError as exc:
+        msg = str(exc)
+        if msg.startswith("forbidden_ledger:"):
+            raise ServiceError("forbidden_ledger", 403, detail=msg.split(":", 1)[1].strip()) from exc
+        if msg.startswith("forbidden_account:"):
+            raise ServiceError("forbidden_account", 403, detail=msg.split(":", 1)[1].strip()) from exc
+        raise ServiceError("forbidden_scope", 403, detail=msg) from exc

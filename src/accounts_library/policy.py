@@ -20,8 +20,43 @@ _MAX_PLAUSIBLE_YEAR = 2099
 
 # Anchored date/range patterns so arbitrary numeric substrings (e.g. account numbers or year 2600)
 # are never misparsed as valid dates.
+_RANGE_SEP = r"(?:_to_|-to-|\.\.|\s+to\s+)"
 _RANGE_RE = re.compile(
-    r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?:_to_|-to-|\.\.|\s+to\s+)(\d{4})-(\d{2})-(\d{2})(?!\d)",
+    rf"(?<!\d)(\d{{4}})-(\d{{2}})-(\d{{2}}){_RANGE_SEP}(\d{{4}})-(\d{{2}})-(\d{{2}})(?!\d)",
+    re.IGNORECASE,
+)
+_YM_RANGE_RE = re.compile(
+    rf"(?<!\d)(\d{{4}})-(\d{{2}}){_RANGE_SEP}(\d{{4}})-(\d{{2}})(?!\d)(?!-\d{{2}}(?!\d))",
+    re.IGNORECASE,
+)
+_STRUCTURED_PERIOD_TOK = (
+    r"(?:\d{4}-\d{2}-\d{2}(?!\d)"
+    r"|\d{4}-\d{2}(?!\d)(?!-\d{2}(?!\d))"
+    r"|\d{4}-Q\d+(?!\d))"
+)
+_COMPACT_DATE_TOK = (
+    r"(?:(?:199\d|20\d{2})\d{4}(?!\d)"
+    r"|(?:199\d|20\d{2})\d{2}(?!\d)"
+    r"|(?:199\d|20\d{2})(?!\d)(?!-\d{2}(?!\d)))"
+)
+_ANY_DATE_OR_NUM_TOK = (
+    rf"(?:{_STRUCTURED_PERIOD_TOK}"
+    r"|\d{8}(?!\d)"
+    r"|\d{6}(?!\d)"
+    r"|\d{4}(?!\d)(?!-\d{2}(?!\d)))"
+)
+_COMPACT_PAIR_RHS = (
+    rf"(?:{_COMPACT_DATE_TOK}"
+    r"|\d{8}(?!\d)"
+    r"|\d{6}(?!\d))"
+)
+_UNSUPPORTED_RANGE_RE = re.compile(
+    rf"(?<!\d)(?:"
+    rf"{_STRUCTURED_PERIOD_TOK}{_RANGE_SEP}{_ANY_DATE_OR_NUM_TOK}"
+    rf"|{_ANY_DATE_OR_NUM_TOK}{_RANGE_SEP}{_STRUCTURED_PERIOD_TOK}"
+    rf"|{_COMPACT_DATE_TOK}{_RANGE_SEP}{_COMPACT_PAIR_RHS}"
+    rf"|{_COMPACT_PAIR_RHS}{_RANGE_SEP}{_COMPACT_DATE_TOK}"
+    rf")",
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
@@ -50,7 +85,7 @@ def parse_period_range(period: str | None) -> tuple[str | None, str | None]:
     if not text:
         return None, None
 
-    # 1. Explicit {start}_to_{end} (or .. / " to ") range
+    # 1. Explicit {start}_to_{end} (or .. / " to ") YYYY-MM-DD range
     ranges = list(_RANGE_RE.finditer(text))
     if ranges:
         m = ranges[-1]
@@ -58,6 +93,26 @@ def parse_period_range(period: str | None) -> tuple[str | None, str | None]:
         end_iso = _validate_ymd(int(m.group(4)), int(m.group(5)), int(m.group(6)))
         if start_iso is not None and end_iso is not None and start_iso <= end_iso:
             return start_iso, end_iso
+        return None, None
+
+    # 1a. Explicit {start}_to_{end} (or .. / " to ") YYYY-MM range
+    ym_ranges = list(_YM_RANGE_RE.finditer(text))
+    if ym_ranges:
+        m = ym_ranges[-1]
+        y1, m1, y2, m2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        if (
+            _MIN_PLAUSIBLE_YEAR <= y1 <= _MAX_PLAUSIBLE_YEAR
+            and _MIN_PLAUSIBLE_YEAR <= y2 <= _MAX_PLAUSIBLE_YEAR
+            and 1 <= m1 <= 12
+            and 1 <= m2 <= 12
+            and (y1, m1) <= (y2, m2)
+        ):
+            return date(y1, m1, 1).isoformat(), date(y2, m2, calendar.monthrange(y2, m2)[1]).isoformat()
+        return None, None
+
+    # 1b. Reject any mixed-granularity or unsupported range tokens (e.g. 2024-01_to_2024-02-12,
+    # 2024-Q1_to_2024-03, 2024-01_to_20240315) before single-date fallback.
+    if _UNSUPPORTED_RANGE_RE.search(text):
         return None, None
 
     # 2. Explicit YYYY-MM-DD token(s)

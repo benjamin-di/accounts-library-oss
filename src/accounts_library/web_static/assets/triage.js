@@ -2,7 +2,9 @@ import {
   PROVIDER_LABELS,
   api,
   buildAccountSelectOptionsHtml,
+  buildDocUrl,
   buildFamilyOptionsHtml,
+  canEditLedger,
   esc,
   extractRuleMatchers,
   fmtBytes,
@@ -16,13 +18,16 @@ import {
   getTriageCount,
   hooks,
   humanizeDocTitle,
-  ledgerParam,
   parseProvenance,
   popModal,
   pushAccountUrl,
   pushModal,
   renderMatcherPillsHtml,
+  renderProviderOptionsFieldsHtml,
   setPageTitle,
+  sharedScopeOptionLabel,
+  sharedTargetNoun,
+  shortAccountSlug,
   showToast,
   state,
 } from "./core.js";
@@ -33,7 +38,7 @@ export function renderTriageCardsHtml(docs) {
     const matchers = extractRuleMatchers(d, prov);
     const hasMatchers = Object.keys(matchers).length > 0;
     const cleanTitle = humanizeDocTitle(d);
-    const docUrl = `/d/${encodeURIComponent(d.document_id)}`;
+    const docUrl = buildDocUrl(d.document_id, { ledgerId: d.ledger_id });
     const provObj = {
       provider: prov.provider || d.provider,
       rel: prov.rel,
@@ -105,15 +110,15 @@ export function renderTriageCardsHtml(docs) {
         <div class="triage-share-note hidden">
           <label class="checkbox-label">
             <input type="checkbox" class="triage-confirm-share" />
-            <span>Confirm: Promoting from private triage to shared household account</span>
+            <span>Confirm: Promoting from private triage to shared ${esc(sharedTargetNoun())} account</span>
           </label>
         </div>
         <div class="form-error triage-card-error hidden"></div>
         <div class="triage-form-footer">
-          <span class="acct-meta mono">${esc(d.account_id || "")}</span>
+          <span class="acct-meta mono" title="${esc(d.account_id || "")}">${esc(shortAccountSlug(d.account_id || ""))}</span>
           <div class="toolbar-row">
-            ${canDiscard ? `<button type="button" class="btn btn-ghost btn-xs btn-danger-ghost triage-discard-btn" data-discard-doc="${esc(d.document_id)}">Discard</button>` : ""}
-            <button type="submit" class="btn btn-primary btn-xs triage-submit-btn">Assign &amp; Save</button>
+            ${canDiscard && canEditLedger() ? `<button type="button" class="btn btn-ghost btn-xs btn-danger-ghost triage-discard-btn" data-discard-doc="${esc(d.document_id)}">Discard</button>` : ""}
+            ${canEditLedger() ? `<button type="submit" class="btn btn-primary btn-xs triage-submit-btn">Assign &amp; Save</button>` : `<span class="acct-meta">Read-only</span>`}
           </div>
         </div>
       </form>
@@ -164,17 +169,19 @@ export function bindTriageCards(container, docsById) {
           dryRunBox.textContent = "";
           return;
         }
+        const startSeq = state.renderSeq;
+        const startLedger = String(state.ledgerId || "");
         try {
           const preview = await api(`/api/accounts/${encodeURIComponent(targetId)}/rules`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              ledger_id: state.ledgerId,
+              ledger_id: startLedger,
               ...matchers,
               dry_run: true,
             }),
           });
-          if (acctSel.value !== targetId) return;
+          if (acctSel.value !== targetId || state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
           if (preview?.conflict) {
             dryRunBox.textContent = `Conflict: ${preview.conflict.detail || "Overlaps existing rule"}`;
           } else {
@@ -182,6 +189,7 @@ export function bindTriageCards(container, docsById) {
           }
           dryRunBox.classList.remove("hidden");
         } catch {
+          if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
           dryRunBox.classList.add("hidden");
         }
       }
@@ -209,12 +217,18 @@ export function bindTriageCards(container, docsById) {
       }
       disarmDiscard();
       discardBtn.disabled = true;
+      const startSeq = state.renderSeq;
+      const startLedger = String(state.ledgerId || "");
+      const startLedgerQ = `ledger_id=${encodeURIComponent(startLedger || "financial")}`;
       try {
-        await api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`, { method: "DELETE" });
+        await api(`/api/documents/${encodeURIComponent(docId)}?${startLedgerQ}`, { method: "DELETE" });
+        if (String(state.ledgerId || "") !== startLedger) return;
         showToast("Quarantined document discarded");
         await hooks.refreshAccountsAndRail();
+        if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
         await renderTriageView(false, ++state.renderSeq);
       } catch (err) {
+        if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
         discardBtn.disabled = false;
         showToast(`Could not discard: ${err.message || err.status}`, "err");
       }
@@ -261,7 +275,7 @@ export function bindTriageCards(container, docsById) {
       const needsShareConfirm = Boolean(targetAcct && targetAcct.owner_scope === "ledger" && doc.owner_scope === "private");
       const confirmShare = Boolean(confirmShareCb?.checked);
       if (needsShareConfirm && !confirmShare) {
-        errBox.textContent = "Please check the confirmation box before sharing this private document with the household.";
+        errBox.textContent = `Please check the confirmation box before sharing this private document with the ${sharedTargetNoun()}.`;
         errBox.classList.remove("hidden");
         return;
       }
@@ -271,6 +285,8 @@ export function bindTriageCards(container, docsById) {
       const origLabel = submitBtn.textContent;
       submitBtn.disabled = true;
       submitBtn.textContent = "Saving…";
+      const startSeq = state.renderSeq;
+      const startLedger = String(state.ledgerId || "");
 
       try {
         if (saveRule) {
@@ -278,7 +294,7 @@ export function bindTriageCards(container, docsById) {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              ledger_id: state.ledgerId,
+              ledger_id: startLedger,
               ...matchers,
               artifact_family: artifactFamily,
               accounting_role: accountingRole,
@@ -288,21 +304,57 @@ export function bindTriageCards(container, docsById) {
           });
           const applied = Number(ruleRes?.applied_count ?? 0);
           const merged = Number(ruleRes?.merged_count ?? 0);
+          const hasPerDocLists =
+            Array.isArray(ruleRes?.applied_document_ids) ||
+            Array.isArray(ruleRes?.merged_document_ids) ||
+            Array.isArray(ruleRes?.merged_source_document_ids) ||
+            Array.isArray(ruleRes?.skipped_document_ids) ||
+            Array.isArray(ruleRes?.skipped_pinned_document_ids);
+          const appliedIds = Array.isArray(ruleRes?.applied_document_ids) ? ruleRes.applied_document_ids : [];
+          const mergedIds = Array.isArray(ruleRes?.merged_document_ids) ? ruleRes.merged_document_ids : [];
+          const mergedSourceIds = Array.isArray(ruleRes?.merged_source_document_ids) ? ruleRes.merged_source_document_ids : [];
+          const mergedMap = ruleRes?.merged_document_map && typeof ruleRes.merged_document_map === "object"
+            ? ruleRes.merged_document_map
+            : null;
+          const skippedIds = Array.isArray(ruleRes?.skipped_document_ids)
+            ? ruleRes.skipped_document_ids
+            : (Array.isArray(ruleRes?.skipped_pinned_document_ids) ? ruleRes.skipped_pinned_document_ids : []);
+          const docApplied = appliedIds.includes(docId);
+          const docMerged =
+            mergedSourceIds.includes(docId) ||
+            mergedIds.includes(docId) ||
+            Boolean(mergedMap && Object.prototype.hasOwnProperty.call(mergedMap, docId));
+          const docSkipped = skippedIds.includes(docId);
           const familyChanged = artifactFamily !== (doc.artifact_family || "other");
-          if ((applied === 0 && merged === 0) || (familyChanged && merged === 0)) {
+          const needsFallbackPatch = hasPerDocLists
+            ? ((!docApplied && !docMerged) || (docApplied && familyChanged))
+            : ((applied === 0 && merged === 0) || (familyChanged && merged === 0));
+          if (docSkipped) {
+            if (String(state.ledgerId || "") !== startLedger) return;
+            showToast("Rule saved · document was skipped (pinned or already moved)");
+          } else if (needsFallbackPatch) {
+            if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
+            const patchPayload = {
+              ledger_id: startLedger,
+              expected_source_ledger_id: startLedger,
+              require_unmapped: !docApplied,
+              account_id: targetAccountId,
+              artifact_family: artifactFamily,
+              accounting_role: accountingRole,
+              confirm_share: confirmShare,
+            };
+            if (docApplied) {
+              patchPayload.expected_source_account_id = targetAccountId;
+            }
             await api(`/api/documents/${encodeURIComponent(docId)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                ledger_id: state.ledgerId,
-                account_id: targetAccountId,
-                artifact_family: artifactFamily,
-                accounting_role: accountingRole,
-                confirm_share: confirmShare,
-              }),
+              body: JSON.stringify(patchPayload),
             });
+            if (String(state.ledgerId || "") !== startLedger) return;
             showToast(applied > 0 ? `Rule saved: ${applied} applied, ${merged} merged` : "Rule saved and document assigned");
           } else {
+            if (String(state.ledgerId || "") !== startLedger) return;
             showToast(`Rule saved: ${applied} applied, ${merged} merged`);
           }
         } else {
@@ -310,18 +362,23 @@ export function bindTriageCards(container, docsById) {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              ledger_id: state.ledgerId,
+              ledger_id: startLedger,
+              expected_source_ledger_id: startLedger,
+              require_unmapped: true,
               account_id: targetAccountId,
               artifact_family: artifactFamily,
               accounting_role: accountingRole,
               confirm_share: confirmShare,
             }),
           });
+          if (String(state.ledgerId || "") !== startLedger) return;
           showToast(patchRes?.merged ? "Document merged into existing record" : "Document assigned");
         }
         await hooks.refreshAccountsAndRail();
+        if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
         await renderTriageView(false, ++state.renderSeq);
       } catch (err) {
+        if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
         submitBtn.disabled = false;
         submitBtn.textContent = origLabel;
         let msg = err.message || `HTTP ${err.status}`;
@@ -340,9 +397,17 @@ export function bindTriageCards(container, docsById) {
   });
 }
 
+let _triageLoadSeq = 0;
+
 export async function renderTriageView(append = false, seq = state.renderSeq) {
+  if (seq !== state.renderSeq || !state.triageMode) return;
   if (append && state.triageLoading) return;
+  const loadSeq = ++_triageLoadSeq;
   state.triageLoading = true;
+  const reqLedger = String(state.ledgerId || "");
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
+  const isStaleTriage = () =>
+    seq !== state.renderSeq || String(state.ledgerId || "") !== reqLedger || !state.triageMode;
   const pane = document.getElementById("main-pane");
   if (!append) {
     state.triageOffset = 0;
@@ -353,8 +418,9 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
   }
   let data;
   try {
-    data = await api(`/api/documents?triage=1&${ledgerParam()}&limit=50&offset=${state.triageOffset}`);
+    data = await api(`/api/documents?triage=1&${reqLedgerQ}&limit=50&offset=${state.triageOffset}`);
   } catch (err) {
+    if (isStaleTriage()) return;
     if (append) {
       const btn = pane.querySelector("#triage-load-more-btn");
       if (btn) { btn.disabled = false; btn.textContent = "Load more documents"; }
@@ -365,9 +431,9 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
     pane.querySelector("#triage-retry-btn")?.addEventListener("click", () => renderTriageView(false, ++state.renderSeq));
     return;
   } finally {
-    state.triageLoading = false;
+    if (loadSeq === _triageLoadSeq) state.triageLoading = false;
   }
-  if (seq !== state.renderSeq) return;
+  if (isStaleTriage()) return;
 
   const docs = data.documents || [];
   state.triageHasMore = Boolean(data.has_more);
@@ -383,7 +449,7 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
         <div class="acct-meta">${esc(triageCount)} quarantined document(s) waiting for account mapping</div>
       </div>
       <div class="toolbar-row">
-        <button type="button" class="btn btn-xs" id="triage-new-account-btn">+ New Account</button>
+        ${canEditLedger() ? `<button type="button" class="btn btn-xs" id="triage-new-account-btn">+ New Account</button>` : ""}
         <button type="button" class="btn btn-xs" id="triage-refresh-btn">Refresh</button>
       </div>
     </div>`;
@@ -401,7 +467,10 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
 
     pane.innerHTML = `${headerHtml}${bodyHtml}${moreHtml}`;
     pane.querySelector("#triage-refresh-btn")?.addEventListener("click", async () => {
+      const startSeq = state.renderSeq;
+      const startLedger = String(state.ledgerId || "");
       await hooks.refreshAccountsAndRail();
+      if (state.renderSeq !== startSeq || String(state.ledgerId || "") !== startLedger || !state.triageMode) return;
       await renderTriageView(false, ++state.renderSeq);
     });
     pane.querySelector("#triage-new-account-btn")?.addEventListener("click", () => {
@@ -429,22 +498,63 @@ export async function renderTriageView(append = false, seq = state.renderSeq) {
   pane.querySelector("#triage-load-more-btn")?.addEventListener("click", () => renderTriageView(true, seq));
 }
 
+export function syncNewAccountProviderControls() {
+  const provEl = document.getElementById("new-acct-provider");
+  const optsHost = document.getElementById("new-acct-fetch-options");
+  const arWrap = document.getElementById("new-acct-autoroute-wrap");
+  const arCb = document.getElementById("new-acct-autoroute");
+  const arLabel = document.getElementById("new-acct-autoroute-label");
+  const prov = String(provEl?.value || "").trim().toLowerCase();
+  if (optsHost) {
+    const html = renderProviderOptionsFieldsHtml(prov, {}, "new-acct-opt");
+    if (html) {
+      optsHost.innerHTML = `<span class="schedule-label">Portal Fetch Options</span>${html}`;
+      optsHost.classList.remove("hidden");
+    } else {
+      optsHost.innerHTML = "";
+      optsHost.classList.add("hidden");
+    }
+  }
+  const policies = state.me?.policies || {};
+  const caps = state.me?.fetch_capabilities || {};
+  const isPortal = Boolean(prov && prov !== "upload" && (prov in policies || prov in caps));
+  const chEl = document.getElementById("new-acct-channel");
+  if (chEl && chEl.dataset.userEdited !== "1") {
+    chEl.value = isPortal ? "vnc" : "upload";
+  }
+  if (arWrap && arCb && arLabel) {
+    arWrap.classList.toggle("hidden", !isPortal);
+    if (isPortal) {
+      const label = PROVIDER_LABELS[prov] || prov;
+      arLabel.textContent = `Auto-route future ${label} portal fetches to this account`;
+      arCb.checked = true;
+    } else {
+      arCb.checked = false;
+    }
+  }
+}
+
 export function openNewAccountModal({ provider = "", institution = "", onCreated = null } = {}) {
   const backdrop = document.getElementById("new-account-backdrop");
   const form = document.getElementById("new-account-form");
   const errBox = document.getElementById("new-account-error");
   if (!backdrop || !form) return;
   form.reset();
+  const scopeOpt = form.querySelector('option[data-scope-ledger-opt="1"]');
+  if (scopeOpt) scopeOpt.textContent = sharedScopeOptionLabel();
   if (errBox) {
     errBox.textContent = "";
     errBox.classList.add("hidden");
   }
   const provEl = document.getElementById("new-acct-provider");
   const instEl = document.getElementById("new-acct-institution");
+  const chEl = document.getElementById("new-acct-channel");
+  if (chEl) chEl.dataset.userEdited = "0";
   if (provEl && provider) provEl.value = provider;
   if (instEl && (institution || PROVIDER_LABELS[provider])) {
     instEl.value = institution || PROVIDER_LABELS[provider] || "";
   }
+  syncNewAccountProviderControls();
   state.newAccountCallback = typeof onCreated === "function" ? onCreated : null;
   backdrop.classList.remove("hidden");
   pushModal("new-account-backdrop", () => {
@@ -454,6 +564,8 @@ export function openNewAccountModal({ provider = "", institution = "", onCreated
   instEl?.focus();
 }
 
+let _rulesModalSeq = 0;
+
 export async function openAccountRulesModal(accountId) {
   const backdrop = document.getElementById("rules-backdrop");
   const titleEl = document.getElementById("rules-modal-title");
@@ -461,17 +573,27 @@ export async function openAccountRulesModal(accountId) {
   const bodyEl = document.getElementById("rules-modal-body");
   if (!backdrop || !bodyEl) return;
 
+  const renderSeq = ++_rulesModalSeq;
+  const modalLedgerId = String(state.ledgerId || "");
+  const modalLedgerQ = `ledger_id=${encodeURIComponent(modalLedgerId || "financial")}`;
+  const isStale = () =>
+    renderSeq !== _rulesModalSeq ||
+    String(state.ledgerId || "") !== modalLedgerId ||
+    backdrop.classList.contains("hidden");
+
   const acct = state.accounts.find((a) => a.account_id === accountId);
   if (titleEl) titleEl.textContent = "Routing Rules";
-  if (subEl) subEl.textContent = acct ? `${acct.display_name || acct.account_id} (${acct.account_id})` : accountId;
+  if (subEl) subEl.textContent = acct ? `${acct.display_name || shortAccountSlug(acct.account_id)} (${shortAccountSlug(acct.account_id)})` : shortAccountSlug(accountId);
   bodyEl.innerHTML = `<div class="loading">Loading routing rules…</div>`;
   backdrop.classList.remove("hidden");
   pushModal("rules-backdrop", () => {
+    ++_rulesModalSeq;
     backdrop.classList.add("hidden");
   });
 
   try {
-    const data = await api(`/api/accounts/${encodeURIComponent(accountId)}/rules?${ledgerParam()}`);
+    const data = await api(`/api/accounts/${encodeURIComponent(accountId)}/rules?${modalLedgerQ}`);
+    if (isStale()) return;
     const rules = data.rules || [];
     if (!rules.length) {
       bodyEl.innerHTML = `<div class="acct-meta">No routing rules saved for this account yet.</div>`;
@@ -489,22 +611,25 @@ export async function openAccountRulesModal(accountId) {
             ${ruleObj.owner_scope ? `<span class="badge">${esc(fmtScope(ruleObj.owner_scope))}</span>` : ""}
           </div>
         </div>
-        <button type="button" class="btn btn-xs btn-danger rule-delete-btn" data-rule-id="${esc(r.rule_id)}">Delete</button>
+        ${canEditLedger() ? `<button type="button" class="btn btn-xs btn-danger rule-delete-btn" data-rule-id="${esc(r.rule_id)}">Delete</button>` : ""}
       </div>`;
     }).join("");
 
     bodyEl.querySelectorAll(".rule-delete-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (isStale()) return;
         const ruleId = btn.dataset.ruleId;
         btn.disabled = true;
         btn.textContent = "Deleting…";
         try {
-          await api(`/api/accounts/${encodeURIComponent(accountId)}/rules/${encodeURIComponent(ruleId)}?${ledgerParam()}`, {
+          await api(`/api/accounts/${encodeURIComponent(accountId)}/rules/${encodeURIComponent(ruleId)}?${modalLedgerQ}`, {
             method: "DELETE",
           });
+          if (isStale()) return;
           showToast("Routing rule deleted");
           await openAccountRulesModal(accountId);
         } catch (err) {
+          if (isStale()) return;
           btn.disabled = false;
           btn.textContent = "Delete";
           showToast(`Delete failed: ${err.message || err.status}`);
@@ -512,14 +637,20 @@ export async function openAccountRulesModal(accountId) {
       });
     });
   } catch (err) {
+    if (isStale()) return;
     bodyEl.innerHTML = `<div class="form-error">Could not load rules: ${esc(err.message || err.status)}</div>`;
   }
 }
+
+let _moveSubacctSeq = 0;
 
 export async function syncMoveDocSubaccountPicker(accountId, doc) {
   const wrap = document.getElementById("move-doc-subacct-wrap");
   const sel = document.getElementById("move-doc-subacct-select");
   if (!wrap || !sel) return;
+  const reqSeq = ++_moveSubacctSeq;
+  const reqLedgerId = String(state.ledgerId || "");
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedgerId || "financial")}`;
   const acctId = String(accountId || "").trim();
   if (!acctId || acctId === "__new__" || acctId.startsWith("unmapped:")) {
     wrap.classList.add("hidden");
@@ -535,10 +666,16 @@ export async function syncMoveDocSubaccountPicker(accountId, doc) {
     sel.innerHTML = "";
     if (state.moveDocContext) state.moveDocContext.subaccountPayloadByKey = new Map();
     try {
-      const ov = await api(`/api/accounts/${encodeURIComponent(acctId)}/data?${ledgerParam()}&include_preview=0`);
-      if (!state.moveDocContext || document.getElementById("move-doc-account-select")?.value !== acctId) return;
+      const ov = await api(`/api/accounts/${encodeURIComponent(acctId)}/data?${reqLedgerQ}&include_preview=0`);
+      if (
+        reqSeq !== _moveSubacctSeq ||
+        String(state.ledgerId || "") !== reqLedgerId ||
+        !state.moveDocContext ||
+        document.getElementById("move-doc-account-select")?.value !== acctId
+      ) return;
       subs = Array.isArray(ov?.subaccounts) ? ov.subaccounts : [];
     } catch {
+      if (reqSeq !== _moveSubacctSeq || String(state.ledgerId || "") !== reqLedgerId) return;
       subs = [];
     }
   }
@@ -653,10 +790,19 @@ export function openMoveDocumentModal(doc) {
     errBox.textContent = "";
     errBox.classList.add("hidden");
   }
+  const submitBtn = document.getElementById("move-doc-submit");
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Save Changes";
+  }
 
   const psEl = document.getElementById("move-doc-period-start");
   const peEl = document.getElementById("move-doc-period-end");
   const confirmCb = document.getElementById("move-doc-confirm-share");
+  const confirmLbl = document.getElementById("move-doc-confirm-share-label");
+  if (confirmLbl) {
+    confirmLbl.textContent = `Confirm promoting from private triage to shared ${sharedTargetNoun()} account`;
+  }
   if (psEl) psEl.value = doc.period_start || "";
   if (peEl) peEl.value = doc.period_end || "";
   if (confirmCb) confirmCb.checked = false;

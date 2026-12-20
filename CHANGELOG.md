@@ -2,6 +2,45 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.79.1] - 2026-12-20
+
+_Changes since public version 4.74.2._
+
+### Security
+
+- Upgrade `pillow` to `>=13,<14` (`CVE-2026-112393`).
+- Fail closed on fresh multi-user bootstrap: configure the default ledger group explicitly with `AL_DEFAULT_LEDGER_GROUP` when `AL_AUTO_PROVISION_PERSONAL_LEDGER=1` so newly admitted users receive an isolated personal workspace instead of automatic shared-ledger access.
+- Revoke and wipe a departing member's personal Synci credentials on leave or removal, revalidate connection liveness and token fingerprint before outbound requests and inside write transactions, and revoke pending invites created by a demoted or removed owner.
+- Enforce transactional authorization across document uploads, cross-workspace moves, duplicate merges, routing rules, sync metadata commits (`capture_events`, `provider_sync_state`, `coverage_marks`, `observed_portals`, `accounts.last_synced_at`), and VNC/push ingest callbacks; require explicit sharing confirmation and scrub private provenance when widening scope or crossing workspaces.
+
+### Added
+
+- Multi-user workspaces with OIDC `(issuer, sub)` identity resolution, additive per-ledger RBAC (`owner`/`editor`/`viewer`), single-use share invite links (`/join/<token>`), auto-provisioned personal workspaces, and empty workspace cleanup.
+- Self-service AES-256-GCM encrypted Synci Open Banking connections (`AL_SECRETS_KEY`) with stream discovery, atomic route saving (`PUT /api/synci/connections/{id}/routes`) supporting inline account creation, and full-pull recovery for newly mapped routes.
+- Per-account fetch options, viewer-role UI gating, and empty-account deletion.
+
+### Fixed
+
+- Disambiguate colliding Synci connection slugs across discovery and polling using persisted slug history, and derive connection sync timestamps strictly from real poll writes.
+- Preserve multi-workspace `?ledger_id=...` URLs and browser history cleanly, close stacked modals on workspace switch, bind modal actions to their originating workspace, and discard stale asynchronous SPA responses after switching workspaces.
+- Align `rules_conflict` conservatively with runtime `RoutingRule.matches` semantics, preserve unedited destination period labels on duplicate merges, and clear derived period labels when explicitly clearing end dates.
+
+### Upgrade
+
+- Action required: Operators running a shared default ledger with `AL_AUTO_PROVISION_PERSONAL_LEDGER=1` should set `AL_DEFAULT_LEDGER_GROUP` explicitly. Existing single-user installations require no changes; set `AL_SECRETS_KEY` only if enabling self-service encrypted Synci connections.
+- Rollback: Compatible with `4.74.2` for single-user deployments (schema additions are non-destructive; multi-user ACL workspaces require `>=4.75.0`).
+
+## [4.74.3] - 2026-12-12
+
+### Fixed
+
+- Return to the requested document or coverage page after browser sign-in. Exclude search terms and other query data from sign-in links.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 4.74.2. Restore the preceding application and its locked dependencies together.
+
 ## [4.74.2] - 2026-12-12
 
 _Changes since public version 4.64.0._
