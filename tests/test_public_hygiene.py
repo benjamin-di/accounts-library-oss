@@ -111,6 +111,11 @@ PUBLIC_TEST_FILES = [
     ROOT / "tests/test_slice3_standalone_and_mcp.py",
     ROOT / "tests/test_slice4_sources_and_bridge.py",
     ROOT / "tests/js/core.test.mjs",
+    ROOT / "tests/js/coverage_ui.test.mjs",
+    ROOT / "tests/js/job_tray_ux.test.mjs",
+    ROOT / "tests/js/legs_ux.test.mjs",
+    ROOT / "tests/js/other_login_ux.test.mjs",
+    ROOT / "tests/js/subaccounts_ux.test.mjs",
 ]
 
 _RFC1918_RE = re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
@@ -164,6 +169,12 @@ def test_public_overlay_pyproject_matches_root() -> None:
             assert "--extra oidc" in line, (
                 f"publish/overlay/Dockerfile must install --extra oidc for multi-user OIDC Compose startup: {line}"
             )
+    overlay_makefile = ROOT / "publish/overlay/Makefile"
+    if overlay_makefile.is_file():
+        mk_text = overlay_makefile.read_text(encoding="utf-8")
+        assert "node --test tests/js/*.test.mjs" in mk_text, (
+            "publish/overlay/Makefile must run all exported JS suites via `node --test tests/js/*.test.mjs`"
+        )
 
 
 def _git_check_export_ignored(rel_paths: list[str]) -> dict[str, bool]:

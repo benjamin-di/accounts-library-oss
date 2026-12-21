@@ -309,10 +309,10 @@ def document_evidence_class(
     role = str(doc.get("accounting_role") or "").strip().lower()
     if role == "skip":
         return "non_evidence"
-    if channel == "synci" or family == "synci_capture":
-        return "synci"
     if family in NON_EVIDENCE_FAMILIES:
         return "non_evidence"
+    if channel == "synci" or family == "synci_capture":
+        return "synci"
     if _doc_is_zip(doc):
         return "non_evidence"
 

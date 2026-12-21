@@ -11,4 +11,4 @@ check-tests:
 	uv run pytest -q $(TEST_ARGS)
 
 check-js:
-	node --test tests/js/core.test.mjs
+	node --test tests/js/*.test.mjs

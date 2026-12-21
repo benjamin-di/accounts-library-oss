@@ -311,6 +311,21 @@ def test_v4_fixture_migrates_cleanly_to_v5(tmp_path: Path) -> None:
     data_dir = tmp_path / "v4-db"
     data_dir.mkdir(parents=True, exist_ok=True)
     _build_v4_fixture_db(data_dir / "library.db")
+    # Add an unrelated user/audit trigger with a trg_ prefix before migration to confirm
+    # v4->v5 migration only drops known multiuser compatibility triggers, never unrelated triggers.
+    pre_conn = sqlite3.connect(data_dir / "library.db")
+    try:
+        pre_conn.execute(
+            """
+            CREATE TRIGGER trg_audit_jobs AFTER INSERT ON jobs
+            BEGIN
+                SELECT 1;
+            END
+            """
+        )
+        pre_conn.commit()
+    finally:
+        pre_conn.close()
 
     store = LibraryStore(data_dir)
     assert SCHEMA_VERSION == 5
@@ -328,6 +343,9 @@ def test_v4_fixture_migrates_cleanly_to_v5(tmp_path: Path) -> None:
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "pending_captures" not in tables
         assert "close_hints" not in tables
+
+        triggers = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+        assert "trg_audit_jobs" in triggers, f"unrelated trigger trg_audit_jobs was dropped during v4->v5 migration: {triggers}"
 
         job = conn.execute("SELECT kind, status FROM jobs WHERE document_id = 'doc_0123456789abcdef'").fetchone()
         assert job is not None and job["kind"] == "extract" and job["status"] == "pending"

@@ -5,6 +5,10 @@ import {
   PROVIDER_LABELS,
   TERMINAL_JOB_STATES,
   api,
+  applyHouseholdEligibilityToAccounts,
+  applyHouseholdEligibilityToMe,
+  applyServerLedgers,
+  canCommitSlice,
   canEditLedger,
   esc,
   fmtChannel,
@@ -18,10 +22,13 @@ import {
   formatJobBadge,
   isOtherLoginJob,
   hooks,
+  isMembershipDenialError,
   isPortalRow,
   isSafeSameOriginUrl,
   isUnmappedAccount,
   ledgerParam,
+  markSliceCommitted,
+  nextSliceSeq,
   partitionTrayJobs,
   persistDismissedJobIds,
   popModal,
@@ -668,32 +675,119 @@ export async function refreshLibraryAfterIngest() {
   const mySeq = ++_ingestRefreshSeq;
   const startBootSeq = state.bootSeq;
   const reqLedger = String(state.ledgerId || "");
+  const targetLedgerId = state.ledgerId;
   const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
-  const isStale = () =>
-    mySeq !== _ingestRefreshSeq ||
-    state.bootSeq !== startBootSeq ||
-    String(state.ledgerId || "") !== reqLedger;
+  const isSameContext = () =>
+    state.bootSeq === startBootSeq &&
+    state.ledgerId === targetLedgerId &&
+    String(state.ledgerId || "") === reqLedger;
+  const isStale = () => mySeq !== _ingestRefreshSeq || !isSameContext();
   try {
-    const [me, accts, cov] = await Promise.all([
-      api(`/api/me?${reqLedgerQ}`),
-      api(`/api/accounts?${reqLedgerQ}`),
-      api(`/api/coverage?${reqLedgerQ}`),
+    const meSeq = nextSliceSeq("me");
+    const accountsSeq = nextSliceSeq("accounts");
+    const coverageSeq = nextSliceSeq("coverage");
+    const startLedgerEpoch = state.ledgerListEpoch || 0;
+    let denialPromise = null;
+    let identityReloadPromise = null;
+    let meCommittedEarly = false;
+    const handleDenial = (err) => {
+      if (
+        !denialPromise &&
+        isMembershipDenialError(err) &&
+        isSameContext() &&
+        typeof hooks.handleWorkspaceAccessDenied === "function"
+      ) {
+        denialPromise = Promise.resolve(hooks.handleWorkspaceAccessDenied(targetLedgerId, err));
+      }
+      return denialPromise;
+    };
+    const watchDenial = (p) =>
+      p.catch(async (err) => {
+        const dp = handleDenial(err);
+        if (dp) await dp;
+        throw err;
+      });
+    const meReq = api(`/api/me?${reqLedgerQ}`).then(
+      (meVal) => {
+        if (
+          !denialPromise &&
+          isSameContext() &&
+          canCommitSlice("me", meSeq) &&
+          (!reqLedger ||
+            !meVal?.active_ledger_id ||
+            String(meVal.active_ledger_id).trim().toLowerCase() === reqLedger.toLowerCase())
+        ) {
+          markSliceCommitted("me", meSeq);
+          meCommittedEarly = true;
+          const applied = applyServerLedgers(applyHouseholdEligibilityToMe(meVal, targetLedgerId, meSeq), startLedgerEpoch);
+          if (applied?.identityChanged) {
+            identityReloadPromise = applied.reloadPromise || Promise.resolve();
+            return meVal;
+          }
+          if (typeof hooks.syncRoleAndScopeControls === "function") hooks.syncRoleAndScopeControls();
+        }
+        return meVal;
+      },
+      async (err) => {
+        const dp = handleDenial(err);
+        if (dp) await dp;
+        throw err;
+      },
+    );
+    const results = await Promise.allSettled([
+      meReq,
+      watchDenial(api(`/api/accounts?${reqLedgerQ}`)),
+      watchDenial(api(`/api/coverage?${reqLedgerQ}`)),
     ]);
+    if (identityReloadPromise) {
+      await identityReloadPromise;
+      return;
+    }
+    if (denialPromise) {
+      await denialPromise;
+      return;
+    }
+    if (results.some((r) => r.status === "rejected")) {
+      return;
+    }
+    const [me, accts, cov] = results.map((r) => r.value);
     if (isStale()) return;
     if (reqLedger && me?.active_ledger_id && String(me.active_ledger_id).trim().toLowerCase() !== reqLedger.toLowerCase()) {
       return;
     }
-    state.me = me;
-    state.ledgers = me.ledgers || [];
-    state.accounts = accts.accounts || [];
-    state.coverage = cov;
-    state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
-    state.coverageStatus = "loaded";
-    hooks.renderRail();
-    if (!state.activeDocId) {
+    const meCurrent = !meCommittedEarly && canCommitSlice("me", meSeq);
+    const meApplied = meCommittedEarly || meCurrent;
+    const accountsCurrent = canCommitSlice("accounts", accountsSeq);
+    const coverageCurrent = canCommitSlice("coverage", coverageSeq);
+    if (!meApplied && !accountsCurrent && !coverageCurrent) return;
+    if (meCurrent) {
+      markSliceCommitted("me", meSeq);
+      const applied = applyServerLedgers(applyHouseholdEligibilityToMe(me, targetLedgerId, meSeq), startLedgerEpoch);
+      if (applied?.identityChanged) {
+        if (applied.reloadPromise) await applied.reloadPromise;
+        return;
+      }
+    }
+    if (accountsCurrent) {
+      markSliceCommitted("accounts", accountsSeq);
+      state.accounts = applyHouseholdEligibilityToAccounts(accts.accounts || [], targetLedgerId, accountsSeq);
+    }
+    if (coverageCurrent) {
+      markSliceCommitted("coverage", coverageSeq);
+      state.coverage = cov;
+      state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
+      state.coverageStatus = "loaded";
+    }
+    if (typeof hooks.renderRail === "function") hooks.renderRail();
+    if (typeof hooks.syncRoleAndScopeControls === "function") hooks.syncRoleAndScopeControls();
+    if (!state.activeDocId && typeof hooks.renderCurrentWorkspace === "function") {
       await hooks.renderCurrentWorkspace({ reuseCoverage: true });
     }
-  } catch { /* ignore background refresh errors */ }
+  } catch (err) {
+    if (isSameContext() && isMembershipDenialError(err) && typeof hooks.handleWorkspaceAccessDenied === "function") {
+      await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+    }
+  }
 }
 
 
@@ -1153,10 +1247,20 @@ export async function pollFetchJobs(immediate = false) {
     }
   } catch (err) {
     if (isStalePoll()) return;
-    if (state.sessionExpired || err?.status === 401) {
+    if (state.sessionExpired || err?.status === 401 || err?.status === 404) {
       if (state.fetchJobsTimer) {
         clearTimeout(state.fetchJobsTimer);
         state.fetchJobsTimer = null;
+      }
+      return;
+    }
+    if (err?.status === 403 && isMembershipDenialError(err)) {
+      if (state.fetchJobsTimer) {
+        clearTimeout(state.fetchJobsTimer);
+        state.fetchJobsTimer = null;
+      }
+      if (typeof hooks.handleWorkspaceAccessDenied === "function") {
+        await hooks.handleWorkspaceAccessDenied(reqLedger, err);
       }
       return;
     }

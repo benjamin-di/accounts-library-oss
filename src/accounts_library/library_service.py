@@ -489,6 +489,7 @@ def ingest_document_bytes(
 
     eff_role = "unmapped"
     allowed_consumers: list[str] | None = None
+    fallback_consumers: list[str] | None = None
     routed_family: str | None = None
     routed_info: dict[str, Any] | None = None
     live_catalog = catalog if catalog is not None else store.build_live_catalog()
@@ -546,7 +547,18 @@ def ingest_document_bytes(
         else:
             scope = routed_scope
         eff_role = str(routed["accounting_role"])
-        allowed_consumers = [] if scope == "private" else list(routed.get("consumers") or [])
+        if scope == "private":
+            # Private scope already enforces empty effective consumers in LibraryStore.ingest_bytes;
+            # keep allowed_consumers=None so promoting a quarantined doc into private preserves its
+            # explicit_consumer_scope intent independently of effective visibility.
+            allowed_consumers = None
+            fallback_consumers = None
+        elif routed.get("status") == "matched":
+            allowed_consumers = None
+            fallback_consumers = list(routed.get("consumers") or [])
+        else:
+            allowed_consumers = []
+            fallback_consumers = None
         routed_family = routed.get("artifact_family")
         if routed.get("quarantine_reason"):
             prov = {**prov, "quarantine_reason": routed["quarantine_reason"]}
@@ -617,6 +629,7 @@ def ingest_document_bytes(
             period_label=eff_period,
             accounting_role=eff_role,
             allowed_consumers=allowed_consumers,
+            fallback_consumers=fallback_consumers,
             provenance=prov,
             ingest_run_id=effective_run_id or None,
             ensure_ingest_run=bool(effective_run_id),

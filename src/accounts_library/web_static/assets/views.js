@@ -3,11 +3,15 @@ import {
   FAMILY_LABELS,
   PROVIDER_LABELS,
   api,
+  applyHouseholdEligibilityToAccounts,
+  applyHouseholdEligibilityToMe,
+  applyServerLedgers,
   activityClock,
   activityEventTitle,
   buildAccountActivity,
   buildAccountUrl,
   buildDocUrl,
+  canCommitSlice,
   canEditLedger,
   dotClassForAccount,
   esc,
@@ -35,11 +39,14 @@ import {
   hooks,
   humanizeDocTitle,
   isAutoRow,
+  isMembershipDenialError,
   isPortalRow,
   isUnmappedAccount,
   ledgerParam,
+  markSliceCommitted,
   mergeAndSortActivity,
   monthLabel,
+  nextSliceSeq,
   normalizeSourceFilter,
   orderFamilies,
   periodFilterQuery,
@@ -77,14 +84,18 @@ import { openDocument } from "./reader.js";
 export function renderLedgerSwitcher() {
   const sel = document.getElementById("ledger-switcher");
   if (!sel) return;
-  if (state.ledgers.length <= 1) {
+  const ledgers = state.ledgers || [];
+  sel.innerHTML = ledgers
+    .map((l) => `<option value="${esc(l.ledger_id)}"${l.ledger_id === state.ledgerId ? " selected" : ""}>${esc(l.display_name || l.ledger_id)}</option>`)
+    .join("");
+  if ("value" in sel) {
+    sel.value = state.ledgerId || "";
+  }
+  if (ledgers.length <= 1) {
     sel.classList.add("hidden");
     return;
   }
   sel.classList.remove("hidden");
-  sel.innerHTML = state.ledgers
-    .map((l) => `<option value="${esc(l.ledger_id)}"${l.ledger_id === state.ledgerId ? " selected" : ""}>${esc(l.display_name || l.ledger_id)}</option>`)
-    .join("");
 }
 
 export function populateMetadataDropdowns() {
@@ -132,32 +143,68 @@ export function populateMetadataDropdowns() {
   }
 }
 
-export function populateUploadModalAccounts(preselectId = null) {
+export function populateUploadModalAccounts(preselectId = null, { preserveSelection = false } = {}) {
   const sel = document.getElementById("upload-account-select");
   if (!sel) return;
+  const upBackdrop = document.getElementById("upload-backdrop");
+  const provInput = document.getElementById("upload-provider-input");
+  const scopeSelect = document.getElementById("upload-scope-select");
+  const isUploadOpen = Boolean(upBackdrop && !upBackdrop.classList?.contains?.("hidden"));
+  const keepUserSelection = preserveSelection || (preselectId == null && isUploadOpen);
+  const prevAccount = sel.value || "";
+  const prevProvider = provInput ? provInput.value : "";
+  const prevScope = scopeSelect ? scopeSelect.value : "";
+  const awaitingReselect = sel.dataset?.requiresAccountReselect === "1";
+
   const real = getRealAccounts();
   const active = real.filter((a) => a.status !== "closed");
   const closed = real.filter((a) => a.status === "closed");
   const opt = (a) =>
     `<option value="${esc(a.account_id)}" data-provider="${esc(a.provider || "upload")}" data-scope="${esc(a.owner_scope === "private" ? "private" : "ledger")}">${esc(a.institution)} — ${esc(a.display_name || a.account_id)}</option>`;
-  sel.innerHTML =
+  const optionsHtml =
     `<optgroup label="Active Accounts">${active.map(opt).join("")}</optgroup>` +
     (closed.length ? `<optgroup label="Closed Archive">${closed.map(opt).join("")}</optgroup>` : "");
+  if (keepUserSelection && prevAccount && real.some((a) => a.account_id === prevAccount)) {
+    sel.innerHTML = optionsHtml;
+    if (sel.dataset) delete sel.dataset.requiresAccountReselect;
+    sel.value = prevAccount;
+    if (provInput && prevProvider) provInput.value = prevProvider;
+    if (scopeSelect && prevScope) scopeSelect.value = prevScope;
+    return;
+  }
+  if (keepUserSelection && (prevAccount || awaitingReselect)) {
+    sel.innerHTML = `<option value="" disabled selected>Select an account…</option>${optionsHtml}`;
+    if (sel.dataset) sel.dataset.requiresAccountReselect = "1";
+    sel.value = "";
+    if (provInput && prevProvider) provInput.value = prevProvider;
+    if (scopeSelect && prevScope) scopeSelect.value = prevScope;
+    return;
+  }
+  sel.innerHTML = optionsHtml;
+  if (sel.dataset) delete sel.dataset.requiresAccountReselect;
   const target = preselectId || state.selectedAccountId;
   if (target && real.some((a) => a.account_id === target)) {
     sel.value = target;
   }
-  syncUploadDefaultsFromSelect();
+  syncUploadDefaultsFromSelect({ force: !keepUserSelection });
 }
 
-export function syncUploadDefaultsFromSelect() {
+export function syncUploadDefaultsFromSelect({ force = false } = {}) {
   const sel = document.getElementById("upload-account-select");
   const provInput = document.getElementById("upload-provider-input");
   const scopeSelect = document.getElementById("upload-scope-select");
-  if (!sel || !sel.selectedOptions.length) return;
-  const chosen = sel.selectedOptions[0];
-  if (provInput && chosen.dataset.provider) provInput.value = chosen.dataset.provider;
-  if (scopeSelect && chosen.dataset.scope) scopeSelect.value = chosen.dataset.scope;
+  if (!sel || !sel.value) return;
+  if (sel.dataset) delete sel.dataset.requiresAccountReselect;
+  const chosen =
+    (sel.selectedOptions && sel.selectedOptions[0]) ||
+    Array.from(sel.options || []).find((o) => o.value === sel.value);
+  if (!chosen || !chosen.value) return;
+  if (provInput && chosen.dataset?.provider && (force || provInput.dataset?.userEdited !== "1")) {
+    provInput.value = chosen.dataset.provider;
+  }
+  if (scopeSelect && chosen.dataset?.scope && (force || scopeSelect.dataset?.userEdited !== "1")) {
+    scopeSelect.value = chosen.dataset.scope;
+  }
 }
 
 export function renderAccountGroupHtml(list) {
@@ -687,7 +734,7 @@ function renderBackfillBadgeHtml(row, isCurrentHead) {
   return `<span class="badge warn" title="${esc(title)}">${esc(label)}</span>`;
 }
 
-function renderAccountHeaderCardHtml(acctId) {
+export function renderAccountHeaderCardHtml(acctId) {
   const acct = state.accounts.find((a) => a.account_id === acctId);
   if (!acct) return "";
   const cov = state.coverageMap.get(acctId) || acct;
@@ -704,9 +751,9 @@ function renderAccountHeaderCardHtml(acctId) {
   const nextDueHtml = accountNextDueHtml(cov);
   const lastCheckHtml = accountLastCheckHtml(cov);
   const baseLedgerUrl = externalLedgerUrl();
-  const ledgerUrl = baseLedgerUrl && acct.account_id
+  const ledgerUrl = baseLedgerUrl && accountExternalLedgerAllowed(acct)
     ? `${baseLedgerUrl.replace(/\/+$/, "")}/#/accounts?lib=${encodeURIComponent(acct.account_id)}`
-    : baseLedgerUrl;
+    : "";
   const editable = canEditLedger();
   const extraMenuItemsHtml = [
     editable ? `<button type="button" class="sync-menu-item" role="menuitem" id="acct-upload-btn">Upload file…</button>` : "",
@@ -810,6 +857,7 @@ export function refreshAccountHeaderInPlace() {
   bindAccountHeaderEvents(nextCard);
   refreshMonthGridInPlace();
 }
+hooks.refreshAccountHeaderInPlace = refreshAccountHeaderInPlace;
 
 // The grid's due and closed bounds come from /api/coverage, which can arrive after the account first
 // renders; redraw the grid in place (keeping the list) when it does.
@@ -901,6 +949,10 @@ export function bindAccountHeaderEvents(pane) {
   pane.querySelector("#acct-upload-btn")?.addEventListener("click", (ev) => {
     const det = ev.currentTarget.closest("details");
     if (det) det.open = false;
+    if (typeof hooks.openUploadModal === "function") {
+      hooks.openUploadModal();
+      return;
+    }
     populateUploadModalAccounts(state.selectedAccountId);
     const upBackdrop = document.getElementById("upload-backdrop");
     upBackdrop?.classList.remove("hidden");
@@ -1560,6 +1612,36 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
   }
 }
 
+
+export function accountExternalLedgerAllowed(acct) {
+  if (!acct || !acct.account_id) return false;
+  if (typeof acct.external_ledger_eligible === "boolean") {
+    return acct.external_ledger_eligible;
+  }
+  const scope = String(acct.owner_scope || "").trim().toLowerCase();
+  if (scope !== "ledger") return false;
+  let consumers = [];
+  if (Array.isArray(acct.consumers)) {
+    consumers = acct.consumers;
+  } else if (typeof acct.consumers_json === "string" && acct.consumers_json.trim()) {
+    try {
+      const parsed = JSON.parse(acct.consumers_json);
+      if (Array.isArray(parsed)) consumers = parsed;
+    } catch (_) {
+      return false;
+    }
+  }
+  const normalized = consumers.map((c) => String(c || "").trim().toLowerCase()).filter(Boolean);
+  if (state.me?.ledger_acl_managed) {
+    return normalized.includes("household-workspaces");
+  }
+  const targetConsumer = String(state.me?.external_ledger_consumer || "").trim().toLowerCase();
+  if (targetConsumer) {
+    return normalized.includes(targetConsumer);
+  }
+  const nonWs = normalized.filter((c) => c !== "household-workspaces");
+  return nonWs.length === 1;
+}
 
 function externalLedgerUrl() {
   const configured = /^https?:\/\//i.test(String(state.me?.external_ledger_url || ""))
@@ -2400,24 +2482,68 @@ export async function renderAllDocumentsView(append = false, seq = state.renderS
 }
 
 export async function refreshAccountsAndRail() {
+  const accountsSeq = nextSliceSeq("accounts");
+  const coverageSeq = nextSliceSeq("coverage");
   const reqLedger = state.ledgerId;
   const reqBootSeq = state.bootSeq;
   const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
-  const [accts, covResult] = await Promise.all([
-    api(`/api/accounts?${reqLedgerQ}`),
-    api(`/api/coverage?${reqLedgerQ}`).then(
-      (data) => ({ ok: true, data }),
-      () => ({ ok: false, data: null }),
-    ),
-  ]);
-  if (state.ledgerId !== reqLedger || state.bootSeq !== reqBootSeq) return;
-  state.accounts = accts.accounts || [];
-  if (covResult.ok && covResult.data) {
-    state.coverage = covResult.data;
-    state.coverageMap = new Map((covResult.data.rows || []).map((r) => [r.account_id, r]));
-    state.coverageStatus = "loaded";
-  } else if (!covResult.ok) {
-    state.coverageStatus = "error";
+  const isSameContext = () => state.ledgerId === reqLedger && state.bootSeq === reqBootSeq;
+  let denialPromise = null;
+  const handleDenial = (err) => {
+    if (
+      !denialPromise &&
+      isMembershipDenialError(err) &&
+      isSameContext() &&
+      typeof hooks.handleWorkspaceAccessDenied === "function"
+    ) {
+      denialPromise = Promise.resolve(hooks.handleWorkspaceAccessDenied(reqLedger, err));
+    }
+    return denialPromise;
+  };
+  const acctsReq = api(`/api/accounts?${reqLedgerQ}`).catch(async (err) => {
+    const dp = handleDenial(err);
+    if (dp) await dp;
+    throw err;
+  });
+  const covReq = api(`/api/coverage?${reqLedgerQ}`).then(
+    (data) => ({ ok: true, data, denied: false }),
+    async (err) => {
+      const dp = handleDenial(err);
+      if (dp) {
+        await dp;
+        return { ok: false, data: null, denied: true };
+      }
+      return { ok: false, data: null, denied: isMembershipDenialError(err) };
+    },
+  );
+  const [acctsRes, covRes] = await Promise.allSettled([acctsReq, covReq]);
+  if (denialPromise) {
+    await denialPromise;
+    return;
+  }
+  if (acctsRes.status === "rejected") {
+    if (isMembershipDenialError(acctsRes.reason)) return;
+    throw acctsRes.reason;
+  }
+  const accts = acctsRes.value;
+  const covResult = covRes.status === "fulfilled" ? covRes.value : { ok: false, data: null, denied: false };
+  if (covResult.denied || !isSameContext()) return;
+  const accountsCurrent = canCommitSlice("accounts", accountsSeq);
+  const coverageCurrent = canCommitSlice("coverage", coverageSeq);
+  if (!accountsCurrent && !coverageCurrent) return;
+  if (accountsCurrent) {
+    markSliceCommitted("accounts", accountsSeq);
+    state.accounts = applyHouseholdEligibilityToAccounts(accts.accounts || [], reqLedger, accountsSeq);
+  }
+  if (coverageCurrent) {
+    if (covResult.ok && covResult.data) {
+      markSliceCommitted("coverage", coverageSeq);
+      state.coverage = covResult.data;
+      state.coverageMap = new Map((covResult.data.rows || []).map((r) => [r.account_id, r]));
+      state.coverageStatus = "loaded";
+    } else if (!covResult.ok) {
+      state.coverageStatus = "error";
+    }
   }
   populateUploadModalAccounts();
   renderRail();
@@ -2581,29 +2707,100 @@ export function renderCoverageRows(rows) {
 
 export async function loadCoverage(seq = ++state.renderSeq, { reuseCoverage = false } = {}) {
   const reqLedger = state.ledgerId;
+  const startBootSeq = state.bootSeq;
+  const reusingCoverage = Boolean(reuseCoverage && state.coverage);
+  const covSeq = reusingCoverage ? (state.coverageCommittedSeq || 0) : nextSliceSeq("coverage");
+  const feedsSeq = nextSliceSeq("feeds");
+  const observedSeq = nextSliceSeq("observed");
   const pane = document.getElementById("main-pane");
   pane.innerHTML = `<div class="loading">Loading coverage &amp; feeds matrix…</div>`;
-  try {
-    const covPromise = reuseCoverage && state.coverage
+  const isSameContext = () => state.bootSeq === startBootSeq && state.ledgerId === reqLedger;
+  let denialPromise = null;
+  const handleDenial = (err) => {
+    if (
+      !denialPromise &&
+      isMembershipDenialError(err) &&
+      isSameContext() &&
+      typeof hooks.handleWorkspaceAccessDenied === "function"
+    ) {
+      denialPromise = Promise.resolve(hooks.handleWorkspaceAccessDenied(reqLedger, err));
+    }
+    return denialPromise;
+  };
+  const covPromise = (
+    reusingCoverage
       ? Promise.resolve(state.coverage)
-      : api(`/api/coverage?${ledgerParam()}`);
-    const [cov, feeds, observed] = await Promise.all([
-      covPromise,
-      api(`/api/feeds?${ledgerParam()}`),
-      api(`/api/observed?${ledgerParam()}`).catch(() => ({ providers: [] })),
-    ]);
-    if (seq !== state.renderSeq || state.ledgerId !== reqLedger || state.tab !== "coverage") return;
+      : api(`/api/coverage?${ledgerParam(reqLedger)}`)
+  ).catch(async (err) => {
+    const dp = handleDenial(err);
+    if (dp) await dp;
+    throw err;
+  });
+  const feedsPromise = api(`/api/feeds?${ledgerParam(reqLedger)}`).catch(async (err) => {
+    const dp = handleDenial(err);
+    if (dp) await dp;
+    throw err;
+  });
+  const observedPromise = api(`/api/observed?${ledgerParam(reqLedger)}`).catch(async (err) => {
+    const dp = handleDenial(err);
+    if (dp) {
+      await dp;
+      throw err;
+    }
+    if (isMembershipDenialError(err)) throw err;
+    return { providers: [] };
+  });
+  const results = await Promise.allSettled([covPromise, feedsPromise, observedPromise]);
+  if (denialPromise) {
+    await denialPromise;
+    return;
+  }
+  const denied = results.find((r) => r.status === "rejected" && isMembershipDenialError(r.reason));
+  if (denied) return;
+  const firstErr = results.find((r) => r.status === "rejected")?.reason;
+  if (firstErr) {
+    if (!isSameContext()) return;
+    const covStillLatest = !reusingCoverage && canCommitSlice("coverage", covSeq);
+    const feedsStillLatest = canCommitSlice("feeds", feedsSeq);
+    if (covStillLatest) {
+      state.coverageStatus = "error";
+      renderRail();
+      refreshAccountHeaderInPlace();
+    }
+    if (seq !== state.renderSeq || state.tab !== "coverage") return;
+    if (!feedsStillLatest) return;
+    pane.innerHTML = `<div class="loading">Unable to load coverage: ${esc(firstErr.message)}</div>`;
+    return;
+  }
+  const [cov, feeds, observed] = results.map((r) => r.value);
+  if (!isSameContext()) return;
+  const covCurrent = !reusingCoverage && canCommitSlice("coverage", covSeq);
+  const feedsCurrent = canCommitSlice("feeds", feedsSeq);
+  const observedCurrent = canCommitSlice("observed", observedSeq);
+  if (covCurrent) {
+    markSliceCommitted("coverage", covSeq);
     state.coverage = cov;
-    state.feeds = feeds;
-    state.observed = observed;
     state.coverageMap = new Map((cov.rows || []).map((r) => [r.account_id, r]));
     state.coverageStatus = "loaded";
-    renderCoverage(cov, feeds, observed);
-  } catch (err) {
-    if (seq !== state.renderSeq || state.ledgerId !== reqLedger || state.tab !== "coverage") return;
-    state.coverageStatus = "error";
-    pane.innerHTML = `<div class="loading">Unable to load coverage: ${esc(err.message)}</div>`;
+    renderRail();
+    refreshAccountHeaderInPlace();
+    if (typeof hooks.renderFetchJobTray === "function") hooks.renderFetchJobTray();
   }
+  if (feedsCurrent) {
+    markSliceCommitted("feeds", feedsSeq);
+    state.feeds = feeds;
+  }
+  if (observedCurrent) {
+    markSliceCommitted("observed", observedSeq);
+    state.observed = observed;
+  }
+  if (seq !== state.renderSeq || state.tab !== "coverage") return;
+  if (!covCurrent && !feedsCurrent && !observedCurrent && !(reusingCoverage && state.coverage)) return;
+  renderCoverage(
+    covCurrent ? cov : (state.coverage || cov),
+    feedsCurrent ? feeds : (state.feeds || feeds),
+    observedCurrent ? observed : (state.observed || observed),
+  );
 }
 
 export function renderSyncQueueControlsHtml(dueQueueItems = [], queueState = getSyncQueueState()) {
@@ -2992,35 +3189,126 @@ export function renderActivityContent(events, feedData) {
 }
 
 export async function loadActivity(seq = ++state.renderSeq) {
-  const reqLedger = state.ledgerId;
   setPageTitle("Activity & Logs");
+  const startBootSeq = state.bootSeq;
+  const eventsSeq = nextSliceSeq("events");
+  const feedsSeq = nextSliceSeq("feeds");
+  const meSeq = nextSliceSeq("me");
+  const reqLedger = state.ledgerId;
+  const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
+  const startLedgerEpoch = state.ledgerListEpoch || 0;
   const pane = document.getElementById("main-pane");
   pane.innerHTML = `<div class="loading">Loading feed activity…</div>`;
-  let evData, feedData, meData;
-  try {
-    [evData, feedData, meData] = await Promise.all([
-      api(`/api/events?${ledgerParam()}`),
-      api(`/api/feeds?${ledgerParam()}`),
-      api(`/api/me?${ledgerParam()}`),
-    ]);
-  } catch (err) {
-    if (seq !== state.renderSeq || state.ledgerId !== reqLedger) return;
-    pane.innerHTML = `<div class="form-error">Could not load feed activity: ${esc(err.message || err.status)} <button type="button" class="btn btn-xs u-ml-8" id="act-load-retry-btn">Retry</button></div>`;
+  const isSameContext = () => state.bootSeq === startBootSeq && state.ledgerId === reqLedger;
+  let denialPromise = null;
+  let identityReloadPromise = null;
+  let meCommittedEarly = false;
+  const handleDenial = (err) => {
+    if (
+      !denialPromise &&
+      isMembershipDenialError(err) &&
+      isSameContext() &&
+      typeof hooks.handleWorkspaceAccessDenied === "function"
+    ) {
+      denialPromise = Promise.resolve(hooks.handleWorkspaceAccessDenied(reqLedger, err));
+    }
+    return denialPromise;
+  };
+  const watchDenial = (p) =>
+    p.catch(async (err) => {
+      const dp = handleDenial(err);
+      if (dp) await dp;
+      throw err;
+    });
+  const meReq = api(`/api/me?${reqLedgerQ}`).then(
+    (meData) => {
+      if (
+        !denialPromise &&
+        isSameContext() &&
+        canCommitSlice("me", meSeq) &&
+        (!reqLedger ||
+          !meData?.active_ledger_id ||
+          String(meData.active_ledger_id).trim().toLowerCase() === String(reqLedger).toLowerCase())
+      ) {
+        markSliceCommitted("me", meSeq);
+        meCommittedEarly = true;
+        const applied = applyServerLedgers(applyHouseholdEligibilityToMe(meData, reqLedger, meSeq), startLedgerEpoch);
+        if (applied?.identityChanged) {
+          identityReloadPromise = applied.reloadPromise || Promise.resolve();
+          return meData;
+        }
+        if (typeof hooks.syncRoleAndScopeControls === "function") {
+          hooks.syncRoleAndScopeControls();
+        }
+      }
+      return meData;
+    },
+    async (err) => {
+      const dp = handleDenial(err);
+      if (dp) await dp;
+      throw err;
+    },
+  );
+  const results = await Promise.allSettled([
+    watchDenial(api(`/api/events?${reqLedgerQ}`)),
+    watchDenial(api(`/api/feeds?${reqLedgerQ}`)),
+    meReq,
+  ]);
+  const [evRes, feedRes, meRes] = results;
+  if (identityReloadPromise) {
+    await identityReloadPromise;
+    return;
+  }
+  if (denialPromise) {
+    await denialPromise;
+    return;
+  }
+  const denied = results.find((r) => r.status === "rejected" && isMembershipDenialError(r.reason));
+  if (denied) return;
+  if (!isSameContext()) return;
+  if (!meCommittedEarly && meRes.status === "fulfilled" && canCommitSlice("me", meSeq)) {
+    const meData = meRes.value;
+    if (
+      !reqLedger ||
+      !meData?.active_ledger_id ||
+      String(meData.active_ledger_id).trim().toLowerCase() === String(reqLedger).toLowerCase()
+    ) {
+      markSliceCommitted("me", meSeq);
+      const applied = applyServerLedgers(applyHouseholdEligibilityToMe(meData, reqLedger, meSeq), startLedgerEpoch);
+      if (applied?.identityChanged) {
+        if (applied.reloadPromise) await applied.reloadPromise;
+        return;
+      }
+      if (typeof hooks.syncRoleAndScopeControls === "function") {
+        hooks.syncRoleAndScopeControls();
+      }
+    }
+  }
+  const firstErr = [evRes, feedRes, meRes].find((r) => r.status === "rejected")?.reason;
+  if (firstErr) {
+    if (seq !== state.renderSeq || state.ledgerId !== reqLedger || !canCommitSlice("events", eventsSeq)) return;
+    pane.innerHTML = `<div class="form-error">Could not load feed activity: ${esc(firstErr.message || firstErr.status)} <button type="button" class="btn btn-xs u-ml-8" id="act-load-retry-btn">Retry</button></div>`;
     pane.querySelector("#act-load-retry-btn")?.addEventListener("click", () => loadActivity(++state.renderSeq));
     return;
   }
-  if (seq !== state.renderSeq || state.ledgerId !== reqLedger) return;
-  state.me = meData;
-  state.feeds = feedData;
-  renderActivityContent(evData.events || [], feedData);
+  const evData = evRes.value;
+  const feedData = feedRes.value;
+  const feedsCurrent = canCommitSlice("feeds", feedsSeq);
+  if (feedsCurrent) {
+    markSliceCommitted("feeds", feedsSeq);
+    state.feeds = feedData;
+  }
+  if (seq !== state.renderSeq || !canCommitSlice("events", eventsSeq)) return;
+  markSliceCommitted("events", eventsSeq);
+  renderActivityContent(evData.events || [], feedsCurrent ? feedData : (state.feeds || feedData));
 }
 
 
 export async function runSearch(query) {
   const host = document.getElementById("cmd-results");
   if (!host) return;
-  const mySeq = (state.searchSeq = (state.searchSeq || 0) + 1);
   const reqLedger = String(state.ledgerId || "");
+  const mySeq = nextSliceSeq("search");
   const reqLedgerQ = `ledger_id=${encodeURIComponent(reqLedger || "financial")}`;
   const backdrop = document.getElementById("cmd-backdrop");
   const isStaleSearch = () =>
@@ -3031,6 +3319,10 @@ export async function runSearch(query) {
   const q = String(query || "").trim();
   if (!q) {
     host.innerHTML = `<div class="loading">Type to search statements, amounts, accounts, or filenames…</div>`;
+    return;
+  }
+  if (!reqLedger) {
+    host.innerHTML = `<div class="loading">Loading workspace…</div>`;
     return;
   }
   const acctMatches = getRealAccounts()

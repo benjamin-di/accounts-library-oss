@@ -10,6 +10,9 @@ DEFAULT_LEDGER_ID = "financial"
 # Sentinel stored in ledgers.required_group for app-ACL-managed ledgers so
 # older binaries that only check required_group fail closed on downgrade.
 ACL_REQUIRED_GROUP_SENTINEL = "__al_acl__"
+# Dedicated internal consumer for multi-user Household Accounts workspaces.
+# Hard-restricted to ACL-managed ledgers (required_group == ACL_REQUIRED_GROUP_SENTINEL).
+WORKSPACES_CONSUMER = "household-workspaces"
 
 LedgerRole = Literal["owner", "editor", "viewer"]
 VALID_LEDGER_ROLES = frozenset({"owner", "editor", "viewer"})

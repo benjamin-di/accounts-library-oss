@@ -188,6 +188,7 @@ export const state = {
   accountsLoaded: false,
   ledgerId: "",
   ledgers: [],
+  ledgerListEpoch: 0,
   accounts: [],
   coverage: null,
   coverageMap: new Map(),
@@ -262,6 +263,23 @@ export const state = {
   syncingAll: false,
   justSyncedSources: new Set(),
   toastTimer: null,
+  bootSeq: 0,
+  bootedLedgerId: "",
+  dataRefreshSeq: 0,
+  meSeq: 0,
+  meCommittedSeq: 0,
+  accountsSeq: 0,
+  accountsCommittedSeq: 0,
+  coverageSeq: 0,
+  coverageCommittedSeq: 0,
+  observedSeq: 0,
+  observedCommittedSeq: 0,
+  feedsSeq: 0,
+  feedsCommittedSeq: 0,
+  eventsSeq: 0,
+  eventsCommittedSeq: 0,
+  searchSeq: 0,
+  hhEligibilityOverlay: null,
 };
 
 export const ACTIVE_JOB_STATES = new Set(["ready", "starting", "waiting", "saving"]);
@@ -1178,8 +1196,8 @@ export function showToast(msg, variant = "info") {
   }, durationMs);
 }
 
-export function ledgerParam() {
-  return `ledger_id=${encodeURIComponent(state.ledgerId)}`;
+export function ledgerParam(ledgerId = state.ledgerId) {
+  return `ledger_id=${encodeURIComponent(ledgerId)}`;
 }
 
 const _NUM_CELL_RE = /^[(\s+-]*(?:[€$£¥]|CHF|EUR|USD|HKD|GBP|JPY|AUD|CAD|SGD)?\s*(?:\d{1,3}(?:[.,'\s]\d{3})+|\d+)(?:[.,]\d+)?\s*(?:%|CR|DR|[€$£¥])?[)\s]*$/i;
@@ -1661,6 +1679,257 @@ export function renderRedlineDiffHtml(diff, curDoc, prevId) {
   return `<div class="diff-panel">${head}<div class="diff-panel-body">${linesHtml.join("")}</div></div>`;
 }
 
+export function noteLedgerListMutation() {
+  state.ledgerListEpoch = (state.ledgerListEpoch || 0) + 1;
+}
+
+export function nextSliceSeq(slice) {
+  const key = `${slice}Seq`;
+  state[key] = (state[key] || 0) + 1;
+  return state[key];
+}
+
+export function canCommitSlice(slice, seq) {
+  const key = `${slice}CommittedSeq`;
+  return seq > (state[key] || 0);
+}
+
+export function markSliceCommitted(slice, seq) {
+  const key = `${slice}CommittedSeq`;
+  if (seq > (state[key] || 0)) {
+    state[key] = seq;
+  }
+}
+
+export function nextDataRefreshSeq() {
+  state.dataRefreshSeq = (state.dataRefreshSeq || 0) + 1;
+  return state.dataRefreshSeq;
+}
+
+export function recordHouseholdEligibilityOverlay(ledgerId, payload, seqOpts = null) {
+  if (!ledgerId || !payload || payload.acl_managed === false) return;
+  const accountsById = new Map();
+  for (const entry of Array.isArray(payload.accounts) ? payload.accounts : []) {
+    if (entry && entry.account_id) {
+      accountsById.set(entry.account_id, Boolean(payload.connected && entry.eligible && entry.connected));
+    }
+  }
+  const meSeq = Number.isFinite(seqOpts?.meSeq) ? Number(seqOpts.meSeq) : (state.meSeq || 0);
+  const accountsSeq = Number.isFinite(seqOpts?.accountsSeq)
+    ? Number(seqOpts.accountsSeq)
+    : (state.accountsSeq || 0);
+  state.hhEligibilityOverlay = {
+    ledgerId,
+    connected: Boolean(payload.connected),
+    externalLedgerUrl: String(payload.external_ledger_url || ""),
+    accountsById,
+    meSeq,
+    accountsSeq,
+  };
+}
+
+export function applyHouseholdEligibilityToMe(meObj, ledgerId, reqMeSeq) {
+  const ov = state.hhEligibilityOverlay;
+  if (!meObj || !ov || ov.ledgerId !== ledgerId || reqMeSeq > ov.meSeq) return meObj;
+  if ((meObj.external_ledger_url || "") === ov.externalLedgerUrl) return meObj;
+  return { ...meObj, external_ledger_url: ov.externalLedgerUrl };
+}
+
+export function applyHouseholdEligibilityToAccounts(accountsList, ledgerId, reqAccountsSeq) {
+  const ov = state.hhEligibilityOverlay;
+  if (!Array.isArray(accountsList) || !ov || ov.ledgerId !== ledgerId || reqAccountsSeq > ov.accountsSeq) {
+    return accountsList;
+  }
+  return accountsList.map((acct) => {
+    if (!acct || !acct.account_id) return acct;
+    let nextEligible;
+    if (ov.accountsById.has(acct.account_id)) {
+      nextEligible = ov.accountsById.get(acct.account_id);
+    } else if (!ov.connected) {
+      nextEligible = false;
+    } else {
+      return acct;
+    }
+    if (acct.external_ledger_eligible === nextEligible) return acct;
+    return { ...acct, external_ledger_eligible: nextEligible };
+  });
+}
+
+export function invalidateAllDataSlices() {
+  nextDataRefreshSeq();
+  nextSliceSeq("me");
+  nextSliceSeq("accounts");
+  nextSliceSeq("coverage");
+  nextSliceSeq("observed");
+  nextSliceSeq("feeds");
+  nextSliceSeq("events");
+  nextSliceSeq("search");
+  state.meCommittedSeq = state.meSeq;
+  state.accountsCommittedSeq = state.accountsSeq;
+  state.coverageCommittedSeq = state.coverageSeq;
+  state.observedCommittedSeq = state.observedSeq;
+  state.feedsCommittedSeq = state.feedsSeq;
+  state.eventsCommittedSeq = state.eventsSeq;
+}
+
+export function isExplicitLedgerDenialError(err) {
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  const bodyErr = String(err?.body?.error || "").toLowerCase();
+  const detail = String(err?.body?.detail || "").toLowerCase();
+  return (
+    status === 401 ||
+    bodyErr === "forbidden_ledger" ||
+    msg.includes("forbidden_ledger") ||
+    detail.includes("forbidden_ledger")
+  );
+}
+
+export function isMembershipDenialError(err) {
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  const detail = String(err?.body?.detail || err?.body?.error || "").toLowerCase();
+  return (
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    msg.includes("forbidden_ledger") ||
+    detail.includes("forbidden_ledger")
+  );
+}
+
+export function resetLedgerScopedState({ clearUploadFiles = true } = {}) {
+  closeAllModals();
+  if (typeof hooks.closeLedgerModals === "function") {
+    hooks.closeLedgerModals();
+  }
+  if (typeof hooks.resetUploadDraft === "function") {
+    hooks.resetUploadDraft({ clearFiles: clearUploadFiles });
+  }
+  if (state.searchTimer) {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = null;
+  }
+  state.searchAccountId = "";
+  state.searchFamily = "";
+  state.cmdIdx = -1;
+  const cmdInput = document.getElementById("cmd-input");
+  if (cmdInput) cmdInput.value = "";
+  const cmdResults = document.getElementById("cmd-results");
+  if (cmdResults) {
+    cmdResults.innerHTML = `<div class="loading">Type to search statements, amounts, accounts, or filenames…</div>`;
+  }
+  invalidateAllDataSlices();
+  state.hhEligibilityOverlay = null;
+  if (state.me && typeof state.me === "object") {
+    state.me = {
+      ...state.me,
+      active_ledger_id: "",
+      ledger_role: "viewer",
+      external_ledger_url: "",
+    };
+  }
+  state.accounts = [];
+  state.coverage = null;
+  state.observed = null;
+  state.coverageMap = new Map();
+  state.coverageStatus = "loading";
+  state.feeds = null;
+  state.fetchJobs = [];
+  state.renderSeq = (state.renderSeq || 0) + 1;
+}
+
+export function applyServerLedgers(me, startLedgerEpoch, { fromBoot = false } = {}) {
+  const prevPersonId = String(
+    state.me?.person_id || (fromBoot || state.activeDocId || state.accountsLoaded ? state.personId : "") || ""
+  ).trim();
+  const nextPersonId = String(me?.person_id || "").trim();
+  const identityChanged = Boolean(prevPersonId && nextPersonId && prevPersonId !== nextPersonId);
+  if (nextPersonId) {
+    state.personId = nextPersonId;
+  }
+  if (identityChanged) {
+    if (!fromBoot) {
+      resetLedgerScopedState({ clearUploadFiles: true });
+    }
+    state.activeDocId = null;
+    state.readerOrigin = null;
+    state.selectedAccountId = null;
+    state.accountOverview = null;
+    state.accountsLoaded = false;
+    state.triageMode = false;
+    state.familyFilter = "";
+    state.channelFilter = "";
+    state.legFilter = "";
+    state.periodFilter = "";
+    state.docOffset = 0;
+    state.listScrollCache?.clear?.();
+    state.restoreListKey = null;
+    state.bootedLedgerId = "";
+    state.me = me;
+    state.ledgers = me?.ledgers || [];
+    const pane = typeof document !== "undefined" ? document.getElementById("main-pane") : null;
+    if (pane && !fromBoot) {
+      pane.innerHTML = `<div class="loading">Session changed — reloading…</div>`;
+    }
+    if (typeof history?.replaceState === "function") {
+      history.replaceState({}, "", "/");
+    }
+    const cmdPh = typeof document !== "undefined" ? document.getElementById("cmd-placeholder") : null;
+    if (cmdPh && state.me?.stats?.documents != null) {
+      cmdPh.textContent = `Search ${state.me.stats.documents} documents, amounts, filenames…`;
+    }
+    if (!fromBoot) {
+      state.bootSeq = (state.bootSeq || 0) + 1;
+      if (typeof hooks.handleIdentityChanged === "function") {
+        return {
+          identityChanged: true,
+          reloadPromise: Promise.resolve(hooks.handleIdentityChanged(me)),
+        };
+      }
+    }
+    return { identityChanged: true, reloadPromise: null };
+  }
+
+  const prevDefault = state.me?.default_ledger_id;
+  const prevLedgers = state.ledgers;
+  if ((state.ledgerListEpoch || 0) !== startLedgerEpoch) {
+    const serverRoles = new Map();
+    for (const sl of Array.isArray(me?.ledgers) ? me.ledgers : []) {
+      if (sl?.ledger_id && sl?.role) {
+        serverRoles.set(String(sl.ledger_id), sl.role);
+      }
+    }
+    if (me?.active_ledger_id && me?.ledger_role) {
+      serverRoles.set(String(me.active_ledger_id), me.ledger_role);
+    }
+    const baseLedgers = Array.isArray(prevLedgers) ? prevLedgers : (me.ledgers || []);
+    const keptLedgers = baseLedgers.map((l) => {
+      const lid = l?.ledger_id ? String(l.ledger_id) : "";
+      if (lid && serverRoles.has(lid) && l.role !== serverRoles.get(lid)) {
+        return { ...l, role: serverRoles.get(lid) };
+      }
+      return l;
+    });
+    const hasPrevDefault = Boolean(prevDefault && keptLedgers.some((l) => l.ledger_id === prevDefault));
+    state.me = hasPrevDefault
+      ? { ...me, ledgers: keptLedgers, default_ledger_id: prevDefault }
+      : { ...me, ledgers: keptLedgers };
+    state.ledgers = keptLedgers;
+  } else {
+    state.me = me;
+    state.ledgers = me.ledgers || [];
+  }
+  const cmdPh = typeof document !== "undefined" ? document.getElementById("cmd-placeholder") : null;
+  if (cmdPh && state.me?.stats?.documents != null) {
+    cmdPh.textContent = `Search ${state.me.stats.documents} documents, amounts, filenames…`;
+  }
+  if (typeof hooks.reconcileOpenWorkspaceModalForMe === "function") {
+    hooks.reconcileOpenWorkspaceModalForMe();
+  }
+  return { identityChanged: false, reloadPromise: null };
+}
+
 export const hooks = {};
 
 export function debounce(fn, waitMs = 150) {
@@ -1773,8 +2042,14 @@ export function closeTopModal() {
 
 export function closeAllModals() {
   let closed = false;
-  while (closeTopModal()) {
+  while (_modalStack.length > 0) {
+    const top = _modalStack.pop();
     closed = true;
+    try {
+      top.closeFn();
+    } catch {
+      // ignore close errors during workspace teardown
+    }
   }
   return closed;
 }

@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.80.0] - 2026-12-21
+
+### Added
+
+- Support explicit per-ledger and per-account opt-in for named downstream consumers (including `household-workspaces`) with dedicated internal read-only endpoints (`/internal/v1/owners/ledgers`, `/internal/v1/ledgers/{ledger_id}/accounts`, `/internal/v1/ledgers/{ledger_id}/extractions`) authenticated via `AL_CONSUMER_TOKENS_JSON`.
+- Add WebUI opt-in toggles on ledgers and accounts so users explicitly enable or revoke downstream workspace sync without affecting legacy single-consumer access.
+- Add `make rollback-check` (`scripts/rollback-check.py`) validating rollback compatibility and state preservation with `4.79.2`.
+
+### Fixed
+
+- Enforce fail-closed validation across SQLite triggers and runtime queries for malformed, BLOB-valued, JSON-null, or NUL-containing consumer JSON arrays, and ensure rollback compatibility views are cleaned up during v4-to-v5 upgrades.
+
+### Upgrade
+
+- Action required: Optional — to enable the `household-workspaces` consumer, configure `AL_CONSUMER_TOKENS_JSON` with a dedicated read-only consumer token; existing single-consumer (`AL_INTERNAL_CONSUMER_TOKEN`) setups require no changes.
+- Rollback: Compatible with `4.79.2` (additive `ledgers.consumers_json` and `accounts.consumers_json` columns, rollback-safe compatibility triggers, and `consumer-exclusions.<digest>.json` sidecar files preserve existing `AL_INTERNAL_CONSUMER_TOKEN` behavior and denied-consumer boundaries on downgrade).
+
 ## [4.79.2] - 2026-12-21
 
 ### Fixed

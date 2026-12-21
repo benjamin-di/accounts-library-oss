@@ -196,7 +196,67 @@ def store_extraction_conn(
             now,
         ),
     )
-    return payload_sha, cur.rowcount > 0
+    inserted = cur.rowcount > 0
+    if inserted:
+        # Only bump consumer grant epochs when the newly stored (decoder, decoder_version)
+        # is currently promoted so unpromoted extraction writes never invalidate feed cursors.
+        is_promoted = (
+            conn.execute(
+                """
+                SELECT 1
+                FROM decoder_promotions p
+                WHERE p.decoder = ?
+                  AND p.decoder_version = ?
+                  AND p.id = (
+                      SELECT MAX(p2.id) FROM decoder_promotions p2 WHERE p2.decoder = p.decoder
+                  )
+                LIMIT 1
+                """,
+                (validated["decoder"], int(validated["decoder_version"])),
+            ).fetchone()
+            is not None
+        )
+        if not is_promoted:
+            return payload_sha, inserted
+        # A newly stored extraction for an existing bound document can immediately appear
+        # in list_promoted_extractions without changing decoder_promotions.id.
+        vis_rows = conn.execute(
+            """
+            SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                   b.explicit_consumer_scope,
+                   b.explicit_allowed_consumers_json
+            FROM document_bindings b
+            JOIN documents d ON d.document_id = b.document_id
+            WHERE b.source_sha256 = ?
+              AND b.is_active = 1
+              AND b.owner_scope = 'ledger'
+              AND b.accounting_role IN ('bind', 'archive')
+              AND d.ledger_id = b.ledger_id
+              AND d.owner_scope = 'ledger'
+              AND d.accounting_role IN ('bind', 'archive')
+              AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+            """,
+            (validated["source_sha256"],),
+        ).fetchall()
+        consumers_by_ledger: dict[str, set[str]] = {}
+        for vr in vis_rows:
+            v_lid = str(vr["ledger_id"] or "").strip().lower()
+            if not v_lid:
+                continue
+            eff_cons = store._effective_binding_consumers_conn(
+                conn,
+                ledger_id=v_lid,
+                account_id=str(vr["account_id"] or ""),
+                allowed_consumers=store._parse_consumers_json(vr["allowed_consumers_json"]),
+                explicit_consumer_scope=vr["explicit_consumer_scope"],
+                explicit_allowed_consumers_json=vr["explicit_allowed_consumers_json"],
+            )
+            if eff_cons:
+                consumers_by_ledger.setdefault(v_lid, set()).update(eff_cons)
+        for v_lid, v_cons in consumers_by_ledger.items():
+            if v_cons:
+                store._bump_consumer_grant_epoch_conn(conn, ledger_id=v_lid, consumers=v_cons)
+    return payload_sha, inserted
 
 
 def get_extraction_row(
@@ -1547,24 +1607,31 @@ def list_extractions_internal(
 
     safe_limit = max(1, min(int(limit), 1000))
 
-    with store._read_snapshot() as conn:
+    with store._read_snapshot_reconciled(require_epoch_consistent=True) as conn:
+        # Bumps on every decoder promotion AND every consumer grant/visibility change for this
+        # (ledger, consumer) so cursor-paginated consumers restart cleanly whenever rows before
+        # the cursor become newly visible and epochs stay monotonic across ledger revocation too.
+        promo_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM decoder_promotions").fetchone()[0])
+        grant_epoch = store._get_consumer_grant_epoch_conn(
+            conn, ledger_id=lid, consumer=clean_consumer
+        )
+        promotion_epoch = promo_id + grant_epoch
+
         if not store._ledger_allows_consumer(conn, lid, clean_consumer):
-            return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": 0}
+            return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": promotion_epoch}
+
         granted_accounts = store._list_consumer_account_ids_conn(conn, lid, clean_consumer)
         if not granted_accounts:
-            return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": 0}
+            return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": promotion_epoch}
         if account_id is not None and account_id.strip():
             target_acct = account_id.strip()
             if target_acct not in granted_accounts:
-                return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": 0}
+                return {"extractions": [], "next_cursor": None, "has_more": False, "promotion_epoch": promotion_epoch}
             scoped_accounts = {target_acct}
         else:
             scoped_accounts = granted_accounts
 
         promoted = get_promoted_versions(store, conn=conn)
-        # Bumps on every promotion: a consumer paging by cursor re-reads from the start when it changes,
-        # because a newly promoted version serves extraction rows that were stored before the cursor.
-        promotion_epoch = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM decoder_promotions").fetchone()[0])
         if not promoted:
             return {
                 "extractions": [],
@@ -1612,7 +1679,9 @@ def list_extractions_internal(
 
         rows = conn.execute(
             f"""
-            SELECT b.binding_id, b.account_id, b.allowed_consumers_json, b.owner_scope, b.accounting_role,
+            SELECT b.binding_id, b.account_id, b.allowed_consumers_json,
+                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
+                   b.owner_scope, b.accounting_role,
                    d.document_id, d.source_sha256, d.captured_at,
                    d.period_start, d.period_end, d.period_label,
                    e.seq AS seq, e.decoder, e.decoder_version, e.status, e.payload_sha256, e.created_at

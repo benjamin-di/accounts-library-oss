@@ -1139,3 +1139,6 @@ a.archive-tab:hover { border-color: var(--accent); color: var(--accent); }
 }
 .onboarding-card h3 { margin: 0; font-size: 16px; }
 .onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.ws-hh-list { margin-top: 8px; }
+.ws-hh-toggle-label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.ws-hh-note { margin-top: 6px; }

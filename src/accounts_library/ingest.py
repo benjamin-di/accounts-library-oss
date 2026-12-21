@@ -826,7 +826,17 @@ def commit_manifest(
         account_id = str(routed["account_id"])
         scope = str(routed["owner_scope"])
         accounting_role = str(routed["accounting_role"])
-        allowed_consumers = list(routed.get("consumers") or [])
+        if routed.get("status") == "matched":
+            allowed_consumers: list[str] | None = None
+            fallback_consumers: list[str] | None = list(routed.get("consumers") or [])
+        elif scope not in ("ledger",):
+            # Automatic private quarantine already enforces empty effective consumers in
+            # LibraryStore.ingest_bytes without marking deliberate per-document withholding.
+            allowed_consumers = None
+            fallback_consumers = None
+        else:
+            allowed_consumers = []
+            fallback_consumers = None
         primary_channel = str(routed.get("primary_channel") or "").strip().lower()
         if (
             routed["status"] == "matched"
@@ -885,6 +895,7 @@ def commit_manifest(
                 title=clean_doc_title(prov.get("title")) or clean_doc_title(prov_meta.get("title")),
                 accounting_role=accounting_role,
                 allowed_consumers=allowed_consumers,
+                fallback_consumers=fallback_consumers,
                 provenance=enriched_prov,
                 authorize_background_actor=authorize_background_actor,
             )

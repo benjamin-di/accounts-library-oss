@@ -64,10 +64,12 @@ from accounts_library.mcp_server import (
     get_identity_actor_header,
 )
 from accounts_library.models import (
+    ACL_REQUIRED_GROUP_SENTINEL,
     DEFAULT_ACCOUNT_CLASSES,
     DEFAULT_CHANNELS,
     DEFAULT_LEDGER_ID,
     VALID_ACCOUNT_STATUSES,
+    WORKSPACES_CONSUMER,
     DocumentRecord,
     scope_is_subset,
     validate_account_class,
@@ -110,6 +112,8 @@ from accounts_library.store import (
     SynciTokenRevokedError,
     TrashRestoreConflictError,
     is_month_key,
+    normalize_consumer_name,
+    resolve_default_external_ledger_consumer,
     sanitize_fetch_options,
     sanitize_period_repair_history,
     validate_provenance_scalar,
@@ -848,10 +852,16 @@ def build_web_routes(
         groups: tuple[str, ...] | None,
         *,
         min_role: str = "viewer",
+        allow_inactive: bool = False,
     ) -> Response | None:
         try:
             store.authorize_ledger_access(
-                person, ledger_id, groups, require_groups=require_ledger_groups, min_role=min_role
+                person,
+                ledger_id,
+                groups,
+                require_groups=require_ledger_groups,
+                min_role=min_role,
+                allow_inactive=allow_inactive,
             )
         except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
@@ -1006,6 +1016,119 @@ def build_web_routes(
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
         return _json({"default_ledger_id": ledger_id, "ledger": info})
+
+    async def _api_ledger_household_connect_get(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        try:
+            state_data = await anyio.to_thread.run_sync(
+                lambda: store.get_ledger_household_connect(
+                    ledger_id,
+                    consumer=WORKSPACES_CONSUMER,
+                    actor=person,  # type: ignore[arg-type]
+                    groups=groups,
+                    require_groups=require_ledger_groups,
+                    require_owner=True,
+                )
+            )
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
+        ext_url = (
+            raw_ext_ledger
+            if (raw_ext_ledger.startswith(("https://", "http://")) and state_data.get("connected"))
+            else ""
+        )
+        return _json(
+            {
+                **state_data,
+                "can_manage": bool(state_data.get("can_manage")),
+                "external_ledger_url": ext_url,
+            }
+        )
+
+    async def _api_ledger_household_connect_post(request: Request) -> Response:
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(
+            person, ledger_id, groups, min_role="owner", allow_inactive=True
+        ):  # type: ignore[arg-type]
+            return lerr
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        raw_enabled = body.get("enabled")
+        if not isinstance(raw_enabled, bool):
+            return _json({"error": "invalid_request", "detail": "enabled must be a boolean"}, 400)
+        if "account_id" in body:
+            raw_account_id = body["account_id"]
+            if not isinstance(raw_account_id, str) or not raw_account_id.strip():
+                return _json({"error": "invalid_request", "detail": "account_id must be a non-empty string"}, 400)
+            account_id: str | None = raw_account_id.strip()
+        else:
+            account_id = None
+
+        def _toggle() -> dict[str, Any]:
+            if account_id is not None:
+                return store.set_account_consumer_enabled(
+                    ledger_id,
+                    account_id,
+                    consumer=WORKSPACES_CONSUMER,
+                    enabled=raw_enabled,
+                    actor=person,  # type: ignore[arg-type]
+                    require_owner=True,
+                )
+            return store.set_ledger_consumer_enabled(
+                ledger_id,
+                consumer=WORKSPACES_CONSUMER,
+                enabled=raw_enabled,
+                actor=person,  # type: ignore[arg-type]
+                require_owner=True,
+            )
+
+        try:
+            state_data = await anyio.to_thread.run_sync(_toggle)
+        except KeyError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError as exc:
+            return _json({"error": "forbidden_ledger", "detail": str(exc)}, 403)
+        except PinnedDocumentError as exc:
+            return _json({"error": "pinned_by_consumer", "detail": str(exc)}, 409)
+        except ValueError as exc:
+            return _json({"error": str(exc) or "invalid_request"}, 400)
+
+        catalog_export_pending = False
+        try:
+            await anyio.to_thread.run_sync(store.export_catalog_yaml)
+        except Exception:
+            catalog_export_pending = True
+            log.warning(
+                "household-connect committed for ledger=%s but catalog YAML export failed; reconciliation needed",
+                ledger_id,
+            )
+
+        raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
+        ext_url = (
+            raw_ext_ledger
+            if (raw_ext_ledger.startswith(("https://", "http://")) and state_data.get("connected"))
+            else ""
+        )
+        return _json(
+            {
+                **state_data,
+                "can_manage": True,
+                "external_ledger_url": ext_url,
+                "catalog_export_pending": catalog_export_pending,
+            }
+        )
 
     async def _api_ledger_members(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -2056,9 +2179,34 @@ def build_web_routes(
             }
         )
         raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
+        raw_ext_consumer = os.environ.get("AL_EXTERNAL_LEDGER_CONSUMER", "").strip()
+        configured_ext_consumer = normalize_consumer_name(raw_ext_consumer) if raw_ext_consumer else ""
+        active_consumers = {
+            str(c).strip().lower()
+            for c in (active_ledger_info.get("consumers") or ())
+            if isinstance(c, str) and c.strip()
+        }
+        active_ledger_status = str(active_ledger_info.get("status") or "").strip().lower()
+        resolved_ext_consumer = ""
+        if ledger_id == DEFAULT_LEDGER_ID:
+            if active_consumers:
+                resolved_ext_consumer = resolve_default_external_ledger_consumer(
+                    active_consumers, configured_ext_consumer
+                )
+                ext_ledger_allowed = bool(resolved_ext_consumer)
+            else:
+                ext_ledger_allowed = not configured_ext_consumer
+        else:
+            ext_ledger_allowed = (
+                str(active_ledger_info.get("required_group") or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+                and active_ledger_status == "active"
+                and WORKSPACES_CONSUMER in active_consumers
+            )
+            if ext_ledger_allowed:
+                resolved_ext_consumer = WORKSPACES_CONSUMER
         external_ledger_url = (
             raw_ext_ledger
-            if (raw_ext_ledger.startswith(("https://", "http://")) and ledger_id == DEFAULT_LEDGER_ID)
+            if (raw_ext_ledger.startswith(("https://", "http://")) and ext_ledger_allowed)
             else ""
         )
         known_channels: set[str] = set(DEFAULT_CHANNELS) | acct_channels
@@ -2098,6 +2246,7 @@ def build_web_routes(
                 "person_labels": effective_labels,
                 "suite": suite_items,
                 "external_ledger_url": external_ledger_url,
+                "external_ledger_consumer": resolved_ext_consumer,
                 "oidc_enabled": browser_auth is not None,
             }
         )
@@ -5002,11 +5151,21 @@ def build_web_routes(
         sanitized_results = [{k: v for k, v in r.items() if k != "checkpoint"} for r in results]
         return _json({"ok": True, "actor": person, "results": sanitized_results})
 
+    def _resolve_internal_ledger_id(raw_ledger: str | None, consumer: str) -> tuple[str, Response | None]:
+        cleaned = (raw_ledger or "").strip().lower()
+        if consumer == WORKSPACES_CONSUMER:
+            if not cleaned:
+                return "", _json({"error": "ledger_id_required"}, 400)
+            return cleaned, None
+        return (cleaned or DEFAULT_LEDGER_ID), None
+
     async def _internal_cas(request: Request) -> Response:
-        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(request.query_params.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         try:
             digest = validate_sha256(request.path_params["sha256"])
         except ValueError:
@@ -5025,10 +5184,12 @@ def build_web_routes(
         return Response(content=data, media_type="application/octet-stream", headers=API_SECURITY_HEADERS)
 
     async def _internal_alias(request: Request) -> Response:
-        ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (request.query_params.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(request.query_params.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         legacy_path = (request.query_params.get("path") or "").strip()
         if not legacy_path:
             return _json({"error": "missing_path"}, 400)
@@ -5041,10 +5202,12 @@ def build_web_routes(
 
     async def _internal_bindings(request: Request) -> Response:
         qp = request.query_params
-        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(qp.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         since = (qp.get("since") or "").strip() or None
         account_id = (qp.get("account_id") or "").strip() or None
         raw_exclude = qp.getlist("exclude_channels") if hasattr(qp, "getlist") else ([qp.get("exclude_channels")] if qp.get("exclude_channels") else [])
@@ -5084,10 +5247,12 @@ def build_web_routes(
 
     async def _internal_extractions(request: Request) -> Response:
         qp = request.query_params
-        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(qp.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         raw_sha = (qp.get("sha256") or "").strip().lower() or None
         if raw_sha is not None:
             try:
@@ -5115,12 +5280,42 @@ def build_web_routes(
             return _json({"error": "invalid_cursor"}, 400)
         return _json({"ledger_id": ledger_id, "consumer": consumer, **payload})
 
+    async def _internal_ledgers_for_owner(request: Request) -> Response:
+        """Cross-ledger discovery endpoint exclusively for the `household-workspaces` consumer.
+
+        By design this is the sole `/internal/*` route that operates across ledgers (returning only
+        ACL-managed ledgers owned by `(issuer, sub)` that have opted into `household-workspaces`);
+        every other `/internal/*` route requires an explicit `ledger_id`.
+        """
+        qp = request.query_params
+        consumer = (qp.get("consumer") or WORKSPACES_CONSUMER).strip().lower()
+        if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
+            return _json({"error": "unauthorized"}, 401)
+        if consumer != WORKSPACES_CONSUMER:
+            return _json({"error": "forbidden_consumer"}, 403)
+        if "ledger_id" in qp:
+            return _json({"error": "invalid_request", "detail": "ledger_id is not supported on discovery"}, 400)
+        issuer = (qp.get("issuer") or "").strip().rstrip("/")
+        subject = (qp.get("sub") or "").strip()
+        if not issuer or not subject:
+            return _json({"error": "invalid_request", "detail": "issuer and sub are required"}, 400)
+        ledgers = await anyio.to_thread.run_sync(
+            lambda: store.list_owner_ledgers_for_consumer(
+                issuer=issuer,
+                subject=subject,
+                consumer=consumer,
+            )
+        )
+        return _json({"consumer": consumer, "ledgers": ledgers})
+
     async def _internal_accounts(request: Request) -> Response:
         qp = request.query_params
-        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(qp.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         accounts = await anyio.to_thread.run_sync(
             lambda: store.list_accounts_internal(ledger_id=ledger_id, consumer=consumer)
         )
@@ -5129,10 +5324,12 @@ def build_web_routes(
     async def _internal_coverage(request: Request) -> Response:
         """Statement coverage per account and requirement for one internal consumer (read-only)."""
         qp = request.query_params
-        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(qp.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         raw_as_of = (qp.get("as_of") or "").strip()
         as_of: date | None = None
         if raw_as_of:
@@ -5147,10 +5344,12 @@ def build_web_routes(
 
     async def _internal_pins_list(request: Request) -> Response:
         qp = request.query_params
-        ledger_id = ((qp.get("ledger_id") or "").strip() or DEFAULT_LEDGER_ID).lower()
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        ledger_id, lerr = _resolve_internal_ledger_id(qp.get("ledger_id"), consumer)
+        if lerr is not None:
+            return lerr
         raw_ref = (qp.get("ref") or "").strip()
         pin_ref: str | None = None
         if raw_ref:
@@ -5176,7 +5375,9 @@ def build_web_routes(
             return _json({"error": "invalid_request", "detail": "ledger_id must be a string"}, 400)
         body_ledger = raw_ledger.strip() if isinstance(raw_ledger, str) else ""
         qp_ledger = (qp.get("ledger_id") or "").strip()
-        ledger_id = (body_ledger or qp_ledger or DEFAULT_LEDGER_ID).lower()
+        ledger_id, lerr = _resolve_internal_ledger_id(body_ledger or qp_ledger, consumer)
+        if lerr is not None:
+            return lerr
         try:
             pin_ref = normalize_pin_ref(body.get("ref"))
             sha256s = normalize_sha256_list(body.get("sha256"))
@@ -5205,7 +5406,9 @@ def build_web_routes(
             return _json({"error": "invalid_request", "detail": "ledger_id must be a string"}, 400)
         body_ledger = raw_ledger.strip() if isinstance(raw_ledger, str) else ""
         qp_ledger = (qp.get("ledger_id") or "").strip()
-        ledger_id = (body_ledger or qp_ledger or DEFAULT_LEDGER_ID).lower()
+        ledger_id, lerr = _resolve_internal_ledger_id(body_ledger or qp_ledger, consumer)
+        if lerr is not None:
+            return lerr
         try:
             pin_ref = normalize_pin_ref(body.get("ref"))
             raw_shas = body.get("sha256")
@@ -5307,6 +5510,8 @@ def build_web_routes(
         Route("/api/ledgers/{ledger_id}", _api_ledger_patch, methods=["PATCH"]),
         Route("/api/ledgers/{ledger_id}", _api_ledger_delete, methods=["DELETE"]),
         Route("/api/ledgers/{ledger_id}/default", _api_ledger_set_default, methods=["POST"]),
+        Route("/api/ledgers/{ledger_id}/household-connect", _api_ledger_household_connect_get, methods=["GET"]),
+        Route("/api/ledgers/{ledger_id}/household-connect", _api_ledger_household_connect_post, methods=["POST"]),
         Route("/api/ledgers/{ledger_id}/members", _api_ledger_members, methods=["GET"]),
         Route("/api/ledgers/{ledger_id}/members/{person_id}", _api_ledger_member_patch, methods=["PATCH"]),
         Route("/api/ledgers/{ledger_id}/members/{person_id}", _api_ledger_member_delete, methods=["DELETE"]),
@@ -5353,6 +5558,7 @@ def build_web_routes(
         Route("/internal/alias", _internal_alias, methods=["GET"]),
         Route("/internal/bindings", _internal_bindings, methods=["GET"]),
         Route("/internal/v1/extractions", _internal_extractions, methods=["GET"]),
+        Route("/internal/ledgers/for-owner", _internal_ledgers_for_owner, methods=["GET"]),
         Route("/internal/accounts", _internal_accounts, methods=["GET"]),
         Route("/internal/coverage", _internal_coverage, methods=["GET"]),
         Route("/internal/pins", _internal_pins_list, methods=["GET"]),

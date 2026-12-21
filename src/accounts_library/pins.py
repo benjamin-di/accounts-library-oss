@@ -38,6 +38,8 @@ def normalize_consumer_name(consumer: Any) -> str:
     """Validate and normalize an internal consumer name (lowercase, stripped)."""
     if not isinstance(consumer, str):
         raise ValueError("consumer is required")
+    if "\x00" in consumer:
+        raise ValueError("consumer must not contain NUL characters")
     cleaned = consumer.strip().lower()
     if not cleaned:
         raise ValueError("consumer is required")

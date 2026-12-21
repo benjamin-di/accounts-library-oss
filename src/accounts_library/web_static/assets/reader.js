@@ -21,6 +21,7 @@ import {
   highlightTermsInHtml,
   hooks,
   humanizeDocTitle,
+  isExplicitLedgerDenialError,
   isUnmappedAccount,
   ledgerParam,
   parseNumericForSort,
@@ -782,12 +783,21 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     );
   }
   const pane = document.getElementById("main-pane");
+  const targetLedgerId = state.ledgerId;
   pane.innerHTML = `<div class="loading">Loading document…</div>`;
   let data;
   try {
     data = await (prefetchedDocPromise || api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`));
   } catch (err) {
     if (seq !== state.renderSeq) return;
+    if (
+      isExplicitLedgerDenialError(err) &&
+      state.ledgerId === targetLedgerId &&
+      typeof hooks.handleWorkspaceAccessDenied === "function"
+    ) {
+      await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+      return;
+    }
     pane.innerHTML = `<div class="loading">Unable to load document: ${esc(err.message)}</div>`;
     return;
   }
@@ -967,6 +977,14 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       }
     } catch (err) {
       if (seq !== state.renderSeq) return;
+      if (
+        isExplicitLedgerDenialError(err) &&
+        state.ledgerId === targetLedgerId &&
+        typeof hooks.handleWorkspaceAccessDenied === "function"
+      ) {
+        await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+        return;
+      }
       host.innerHTML = `<div class="loading">Could not render preview (${esc(err.message)}). Switch to Extracted Text or Download.</div>`;
     }
   }
@@ -986,6 +1004,15 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     try {
       await api(`/api/documents/${encodeURIComponent(docId)}?${ledgerParam()}`, { method: "DELETE" });
     } catch (err) {
+      if (
+        clickSeq === state.renderSeq &&
+        isExplicitLedgerDenialError(err) &&
+        state.ledgerId === targetLedgerId &&
+        typeof hooks.handleWorkspaceAccessDenied === "function"
+      ) {
+        await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+        return;
+      }
       btn.disabled = false;
       showToast(`Could not move to Trash: ${err.message}`, "err");
       return;
@@ -1133,6 +1160,14 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         diff = await api(`/api/documents/${encodeURIComponent(docId)}/diff/${encodeURIComponent(prevId)}?${ledgerParam()}`);
       } catch (err) {
         if (seq !== state.renderSeq) return;
+        if (
+          isExplicitLedgerDenialError(err) &&
+          state.ledgerId === targetLedgerId &&
+          typeof hooks.handleWorkspaceAccessDenied === "function"
+        ) {
+          await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+          return;
+        }
         drawer.textContent = `Redline diff failed: ${err.message}`;
         return;
       }

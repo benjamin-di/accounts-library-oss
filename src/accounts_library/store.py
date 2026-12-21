@@ -17,14 +17,26 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import tempfile
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None  # type: ignore[assignment]
 
 import yaml
 
@@ -59,6 +71,7 @@ from accounts_library.models import (
     VALID_COVERAGE_MARK_STATES,
     VALID_LEDGER_ROLES,
     VALID_OWNER_SCOPES,
+    WORKSPACES_CONSUMER,
     AccountRecord,
     CaptureEventRecord,
     DocumentBindingRecord,
@@ -291,6 +304,20 @@ def _iso_age_seconds(prev_iso: str, now_iso: str) -> float:
         return math.inf
 
 
+_CATALOG_EXPORT_PATH_LOCKS_GUARD = threading.Lock()
+_CATALOG_EXPORT_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _catalog_export_path_lock(dest: Path) -> threading.Lock:
+    key = str(dest.resolve())
+    with _CATALOG_EXPORT_PATH_LOCKS_GUARD:
+        lock = _CATALOG_EXPORT_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CATALOG_EXPORT_PATH_LOCKS[key] = lock
+        return lock
+
+
 log = logging.getLogger(__name__)
 
 TRASH_RETENTION_DAYS = 30
@@ -298,6 +325,26 @@ TRASH_RETENTION_DAYS = 30
 # binding it was trashed from, the document has no active binding, and no newer superseded binding exists
 # (which a rollback build could create by reclassifying and then superseding the document). Rows left
 # behind by other code paths are ignored and swept by `purge_expired_trash`.
+_UNICODE_LOWER_MAP_ROWS: tuple[tuple[str, str, str], ...] | None = None
+
+
+def _get_unicode_lower_map_rows() -> tuple[tuple[str, str, str], ...]:
+    """Return exact (char, lower, sigma_class) rows reproducing Python str.lower() in pure SQLite."""
+    global _UNICODE_LOWER_MAP_ROWS
+    if _UNICODE_LOWER_MAP_ROWS is None:
+        rows: list[tuple[str, str, str]] = []
+        for cp in range(sys.maxunicode + 1):
+            ch = chr(cp)
+            lo = ch.lower()
+            is_cased = (ch + "\u03a3").lower() == lo + "\u03c2"
+            is_ign = (not is_cased) and ("a" + ch + "\u03a3").lower() == "a" + lo + "\u03c2"
+            cls = "c" if is_cased else ("i" if is_ign else "")
+            if (cp >= 128 and lo != ch) or cls:
+                rows.append((ch, lo, cls))
+        _UNICODE_LOWER_MAP_ROWS = tuple(rows)
+    return _UNICODE_LOWER_MAP_ROWS
+
+
 _LIVE_TRASH_FROM_SQL = """
     FROM document_trash t
     JOIN documents d ON d.document_id = t.document_id
@@ -876,12 +923,134 @@ def _merge_provenance(existing_raw: str | None, incoming: dict[str, Any] | None)
     return json.dumps(merged, sort_keys=True)
 
 
+def _validate_consumer_values(values: Iterable[Any] | None, *, label: str = "consumer") -> list[str] | None:
+    """Materialize an optional consumer iterable once and reject mappings, scalar strings, non-strings, blanks, and NUL bytes."""
+    if values is None:
+        return None
+    if isinstance(values, (Mapping, str, bytes, bytearray)):
+        raise ValueError(
+            f"{label} must be a sequence or iterable of consumer names, not {type(values).__name__}."
+        )
+    items = list(values)
+    validated: list[str] = []
+    for c in items:
+        if not isinstance(c, str):
+            raise ValueError(f"{label} entries must be non-empty strings, not {type(c).__name__}.")
+        if "\x00" in c:
+            raise ValueError(f"{label} must not contain NUL characters.")
+        if not c.strip():
+            raise ValueError(f"{label} entries must be non-empty strings.")
+        validated.append(c)
+    return validated
+
+
+def _is_strict_consumers_json_raw(raw_json: Any) -> bool:
+    """True when `raw_json` is a valid JSON array containing only non-blank text strings
+    (and not consisting solely of NUL-bearing strings)."""
+    if raw_json is None or not isinstance(raw_json, str) or not raw_json.strip():
+        return False
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return False
+    if not isinstance(parsed, list):
+        return False
+    had_nul = False
+    had_clean = False
+    for v in parsed:
+        if not isinstance(v, str):
+            return False
+        if "\x00" in v:
+            had_nul = True
+            continue
+        if not v.strip():
+            return False
+        had_clean = True
+    return not (had_nul and not had_clean)
+
+
+def _parse_strict_consumers_json_raw(raw_json: Any) -> list[str]:
+    """Parse a stored JSON consumer array strictly, failing closed to [] on non-lists,
+    non-text/blank elements, or NUL-only arrays."""
+    if not _is_strict_consumers_json_raw(raw_json):
+        return []
+    parsed = json.loads(raw_json)
+    return [v.strip() for v in parsed if "\x00" not in v]
+
+
+def _consumer_listed_strict(raw_json: Any, consumer: str) -> bool:
+    """True when `raw_json` is a strict JSON array of non-blank strings containing `consumer`."""
+    if not isinstance(consumer, str) or "\x00" in consumer:
+        return False
+    wanted = consumer.strip().lower()
+    if not wanted:
+        return False
+    return any(v.lower() == wanted for v in _parse_strict_consumers_json_raw(raw_json))
+
+
+def _parse_explicit_consumer_scope(raw: Any) -> int | None:
+    """Return 0 (implicit) or 1 (explicit), or None when the stored scope flag is malformed."""
+    if type(raw) is int and raw in (0, 1):
+        return raw
+    return None
+
+
+def _binding_scope_listed_strict(row: sqlite3.Row, consumer: str) -> bool:
+    """True when a binding row's effective and (if explicit) explicit allowlists strictly list `consumer`."""
+    if not _consumer_listed_strict(row["allowed_consumers_json"], consumer):
+        return False
+    scope_flag = _parse_explicit_consumer_scope(row["explicit_consumer_scope"])
+    if scope_flag == 0:
+        return True
+    if scope_flag == 1:
+        return _consumer_listed_strict(row["explicit_allowed_consumers_json"], consumer)
+    return False
+
+
 def _consumer_listed(values: Any, consumer: str) -> bool:
     """True when `consumer` appears in a stored consumer list, compared case-insensitively."""
     if not isinstance(values, list):
         return False
-    wanted = (consumer or "").strip().lower()
-    return bool(wanted) and any(isinstance(v, str) and v.strip().lower() == wanted for v in values)
+    if not isinstance(consumer, str) or "\x00" in consumer:
+        return False
+    wanted = consumer.strip().lower()
+    return bool(wanted) and any(
+        isinstance(v, str) and "\x00" not in v and v.strip().lower() == wanted
+        for v in values
+    )
+
+
+def resolve_default_external_ledger_consumer(
+    consumers: Iterable[Any],
+    configured_consumer: str = "",
+) -> str:
+    """Resolve the single non-workspace external ledger consumer for the default ledger.
+
+    Deduplicates normalized consumer names consistently across endpoints.
+    """
+    normalized = sorted(
+        {
+            str(c).strip().lower()
+            for c in consumers
+            if isinstance(c, str) and "\x00" not in c and str(c).strip()
+        }
+    )
+    if not normalized:
+        return ""
+    clean_cfg = normalize_consumer_name(configured_consumer) if (configured_consumer or "").strip() else ""
+    if clean_cfg:
+        return clean_cfg if (clean_cfg in normalized and clean_cfg != WORKSPACES_CONSUMER) else ""
+    non_ws = [c for c in normalized if c != WORKSPACES_CONSUMER]
+    return non_ws[0] if len(non_ws) == 1 else ""
+
+
+def _json_lists_consumer(raw: Any, consumer: str) -> bool:
+    """Parse a JSON consumer-list string and return True when `consumer` is listed."""
+    try:
+        values = json.loads(raw or "[]") if isinstance(raw, str) else raw
+    except ValueError:
+        return False
+    return _consumer_listed(values, consumer)
 
 
 def _slot_identity_tuple(prov: dict[str, Any]) -> tuple[str, str, str, str, str]:
@@ -962,6 +1131,13 @@ CREATE TABLE IF NOT EXISTS document_subaccounts (
 );
 CREATE INDEX IF NOT EXISTS idx_document_subaccounts_account
     ON document_subaccounts(ledger_id, account_id);
+CREATE TABLE IF NOT EXISTS account_consumer_exclusions (
+    ledger_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    consumer TEXT NOT NULL,
+    excluded_at TEXT NOT NULL,
+    PRIMARY KEY (ledger_id, account_id, consumer)
+);
 CREATE INDEX IF NOT EXISTS idx_bindings_document
     ON document_bindings(document_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_bindings_ledger_account
@@ -1225,6 +1401,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     lag_months INTEGER NOT NULL DEFAULT 0,
     between_statements TEXT NOT NULL DEFAULT 'carry' CHECK(between_statements IN ('carry', 'require')),
     consumers_json TEXT NOT NULL DEFAULT '[]',
+    consumer_grant_write_ver INTEGER NOT NULL DEFAULT 0,
     currency TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
     fetch_profile_json TEXT NOT NULL DEFAULT '{}',
@@ -1277,6 +1454,9 @@ CREATE TABLE IF NOT EXISTS document_bindings (
     uploaded_by TEXT NOT NULL,
     accounting_role TEXT NOT NULL DEFAULT 'unmapped' CHECK(accounting_role IN ('bind', 'archive', 'skip', 'unmapped')),
     allowed_consumers_json TEXT NOT NULL DEFAULT '[]',
+    explicit_consumer_scope INTEGER NOT NULL DEFAULT 0,
+    explicit_allowed_consumers_json TEXT,
+    consumer_scope_write_ver INTEGER NOT NULL DEFAULT 0,
     ingest_run_id TEXT REFERENCES ingest_runs(run_id) ON DELETE SET NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
     superseded_by TEXT,
@@ -1642,6 +1822,51 @@ def _new_document_id() -> str:
     return f"doc_{uuid.uuid4().hex[:24]}"
 
 
+_MULTIUSER_COMPAT_TRIGGERS: tuple[str, ...] = (
+    "trg_bindings_preserve_explicit_scope_insert_v1",
+    "trg_bindings_preserve_explicit_scope_reactivate_v1",
+    "trg_bindings_preserve_explicit_scope_update_v1",
+    "trg_ledgers_record_acl_provenance_insert_v1",
+    "trg_ledgers_record_acl_provenance_update_v1",
+    "trg_ledgers_preserve_acl_required_group_insert_v1",
+    "trg_ledgers_preserve_acl_required_group_update_v1",
+    "trg_ledgers_record_consumer_revocation_insert_v1",
+    "trg_ledgers_record_consumer_revocation_update_v1",
+    "trg_ledgers_enforce_consumer_revocation_insert_v1",
+    "trg_ledgers_enforce_consumer_revocation_update_v1",
+    "trg_accounts_block_legacy_ws_grant_update_v1",
+    "trg_accounts_enforce_consumer_exclusions_insert_v1",
+    "trg_accounts_enforce_consumer_exclusions_update_v1",
+    "trg_accounts_cleanup_consumer_exclusions_del_v1",
+    "trg_bindings_enforce_consumer_exclusions_update_v1",
+    "trg_documents_period_bump_consumer_epoch_v1",
+    "trg_documents_visibility_bump_consumer_epoch_v1",
+    "trg_documents_deleted_bump_consumer_epoch_v1",
+    "trg_bindings_deleted_bump_consumer_epoch_v1",
+    "trg_bindings_visibility_bump_consumer_epoch_v1",
+    "trg_extractions_insert_bump_consumer_epoch_v1",
+    "trg_account_subaccounts_bump_epoch_ins_v1",
+    "trg_account_subaccounts_bump_epoch_upd_v1",
+    "trg_account_subaccounts_bump_epoch_del_v1",
+    "trg_document_subaccounts_bump_epoch_ins_v1",
+    "trg_document_subaccounts_bump_epoch_upd_v1",
+    "trg_document_subaccounts_bump_epoch_del_v1",
+    "trg_ledgers_consumers_bump_epoch_v1",
+    "trg_accounts_consumers_bump_epoch_v1",
+)
+
+_MULTIUSER_COMPAT_VIEWS: tuple[str, ...] = (
+    "v_binding_effective_consumers_v1",
+    "v_binding_consumers_base_v1",
+    "v_account_consumers_norm_v1",
+    "v_ledger_consumers_granted_v1",
+    "v_ledger_consumers_norm_v1",
+    "v_account_exclusions_norm_v1",
+    "v_documents_norm_v1",
+    "v_ledgers_norm_v1",
+)
+
+
 def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
     """Upgrade a v4 SQLite schema to v5 inside an active transaction."""
     # Ensure additive v4 columns exist on older v4 DBs before rebuilding/indexing.
@@ -1701,6 +1926,10 @@ def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
         FROM accounts
         """
     )
+    for tname in _MULTIUSER_COMPAT_TRIGGERS:
+        conn.execute(f'DROP TRIGGER IF EXISTS "{tname}"')
+    for vname in _MULTIUSER_COMPAT_VIEWS:
+        conn.execute(f'DROP VIEW IF EXISTS "{vname}"')
     conn.execute("DROP TABLE accounts")
     conn.execute("ALTER TABLE accounts_v5_new RENAME TO accounts")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_ledger ON accounts(ledger_id, owner_scope)")
@@ -1832,6 +2061,26 @@ class LibraryStore:
             else bool(os.environ.get("AL_EXTRACTION_URL", "").strip())
         )
         self._init_db()
+        self._heal_catalog_sidecar_if_needed()
+
+    def _heal_catalog_sidecar_if_needed(self) -> None:
+        """Restore the consumer-exclusions sidecar header if an older binary overwrote accounts-index.yaml."""
+        yaml_path = self.data_dir / "accounts-index.yaml"
+        if not yaml_path.is_file():
+            return
+        try:
+            with yaml_path.open("r", encoding="utf-8") as fh:
+                head = fh.read(512)
+        except OSError:
+            return
+        if not head.startswith("# AUTO-GENERATED FROM library.db"):
+            return
+        if "# CONSUMER-EXCLUSIONS-SIDECAR:" in head:
+            return
+        with self._read_conn() as conn:
+            has_ex = conn.execute("SELECT 1 FROM account_consumer_exclusions LIMIT 1").fetchone()
+        if has_ex is not None:
+            self.export_catalog_yaml(yaml_path)
 
     def _connect(self, *, autocommit: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -1848,6 +2097,7 @@ class LibraryStore:
     def _read_conn(self) -> Iterator[sqlite3.Connection]:
         active = getattr(self._local, "snapshot_conn", None)
         if active is not None:
+            self._local.snapshot_used = True
             yield active
             return
         with closing(self._connect()) as conn:
@@ -1857,11 +2107,84 @@ class LibraryStore:
     def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
         active = getattr(self._local, "snapshot_conn", None)
         if active is not None:
+            self._local.snapshot_used = True
             yield active
             return
         with closing(self._connect(autocommit=True)) as conn:
             conn.execute("BEGIN DEFERRED")
             try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+    @contextmanager
+    def _read_snapshot_reconciled(
+        self, *, require_epoch_consistent: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        """Like _read_snapshot, reconciling pending document_subaccounts dirty markers first."""
+        reconcile_timeout_ms = None if require_epoch_consistent else 50
+        active = getattr(self._local, "snapshot_conn", None)
+        if active is not None:
+            if not getattr(self._local, "snapshot_used", False):
+                active.set_trace_callback(None)
+                for _ in range(16):
+                    has_dirty = active.execute(
+                        "SELECT 1 FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%' LIMIT 1"
+                    ).fetchone()
+                    if has_dirty is None:
+                        break
+                    try:
+                        with self._tx(busy_timeout_ms=reconcile_timeout_ms) as wconn:
+                            self._reconcile_dirty_doc_subaccounts_conn(wconn, bump=True)
+                    except sqlite3.OperationalError:
+                        self._local.snapshot_used = True
+                        if require_epoch_consistent:
+                            raise
+                        break
+                    active.execute("ROLLBACK")
+                    active.execute("BEGIN DEFERRED")
+                else:
+                    self._local.snapshot_used = True
+                    if require_epoch_consistent:
+                        raise sqlite3.OperationalError(
+                            "database busy reconciling document_subaccounts dirty markers"
+                        )
+                self._local.snapshot_used = True
+            elif require_epoch_consistent:
+                has_dirty = active.execute(
+                    "SELECT 1 FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%' LIMIT 1"
+                ).fetchone()
+                if has_dirty is not None:
+                    raise sqlite3.OperationalError(
+                        "read_snapshot already pinned with unreconciled document_subaccounts dirty markers"
+                    )
+            yield active
+            return
+        with closing(self._connect(autocommit=True)) as conn:
+            try:
+                for _ in range(16):
+                    conn.execute("BEGIN DEFERRED")
+                    has_dirty = conn.execute(
+                        "SELECT 1 FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%' LIMIT 1"
+                    ).fetchone()
+                    if has_dirty is None:
+                        break
+                    try:
+                        with self._tx(busy_timeout_ms=reconcile_timeout_ms) as wconn:
+                            self._reconcile_dirty_doc_subaccounts_conn(wconn, bump=True)
+                    except sqlite3.OperationalError:
+                        if require_epoch_consistent:
+                            raise
+                        break
+                    conn.execute("ROLLBACK")
+                else:
+                    if require_epoch_consistent:
+                        raise sqlite3.OperationalError(
+                            "database busy reconciling document_subaccounts dirty markers"
+                        )
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN DEFERRED")
                 yield conn
             finally:
                 if conn.in_transaction:
@@ -1876,10 +2199,19 @@ class LibraryStore:
             return
         with self._read_snapshot() as conn:
             self._local.snapshot_conn = conn
+            self._local.snapshot_used = False
+
+            def _mark_used(_sql: str) -> None:
+                self._local.snapshot_used = True
+                conn.set_trace_callback(None)
+
+            conn.set_trace_callback(_mark_used)
             try:
                 yield conn
             finally:
+                conn.set_trace_callback(None)
                 self._local.snapshot_conn = None
+                self._local.snapshot_used = False
 
     def _assert_ledger_access_conn(
         self,
@@ -1925,8 +2257,10 @@ class LibraryStore:
             )
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
+    def _tx(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
         with closing(self._connect(autocommit=True)) as conn:
+            if busy_timeout_ms is not None:
+                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
@@ -2361,7 +2695,12 @@ class LibraryStore:
                 conn.execute("SELECT 1 FROM ledger_members WHERE ledger_id = ? LIMIT 1", (lid,)).fetchone()
                 is not None
             )
-            is_acl = (lrow is not None and str(lrow["required_group"] or "") == ACL_REQUIRED_GROUP_SENTINEL) or has_members
+            req_group = str(lrow["required_group"] or "").strip() if lrow is not None else ""
+            is_acl = (
+                req_group == ACL_REQUIRED_GROUP_SENTINEL
+                or has_members
+                or (not req_group and self._has_acl_provenance_conn(conn, lid))
+            )
             if is_acl:
                 rows = conn.execute(
                     """
@@ -2428,13 +2767,29 @@ class LibraryStore:
         status: str = "active",
         now: str | None = None,
     ) -> LedgerRecord:
+        if "\x00" in ledger_id:
+            raise ValueError("ledger_id must not contain NUL characters.")
         lid = ledger_id.strip().lower()
         scopes = tuple(dict.fromkeys(s.strip().lower() for s in allowed_scopes))
         invalid = [s for s in scopes if s not in VALID_OWNER_SCOPES]
         if not scopes or invalid:
             raise ValueError(f"Invalid allowed_scopes for ledger {lid!r}: {invalid!r}")
-        cons = tuple(dict.fromkeys(c.strip() for c in consumers if c and c.strip()))
+        validated_consumers = _validate_consumer_values(consumers, label="ledger consumers") or []
+        cons = tuple(dict.fromkeys(c.strip() for c in validated_consumers if c and c.strip()))
         ts = now or utc_now_iso()
+        prev_lrow = conn.execute(
+            "SELECT consumers_json, status, required_group FROM ledgers WHERE ledger_id = ?",
+            (lid,),
+        ).fetchone()
+        new_cons = {c.lower() for c in cons}
+        if (
+            str(required_group or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+            and WORKSPACES_CONSUMER in new_cons
+            and str(status or "").strip().lower() == "active"
+        ):
+            self._clear_ledger_consumer_revoked_conn(
+                conn, ledger_id=lid, consumer=WORKSPACES_CONSUMER
+            )
         conn.execute(
             """
             INSERT INTO ledgers (
@@ -2450,15 +2805,196 @@ class LibraryStore:
             """,
             (lid, display_name or lid.title(), json.dumps(list(scopes)), required_group, json.dumps(list(cons)), status, ts),
         )
+        post_lrow = conn.execute(
+            """
+            SELECT ledger_id, display_name, allowed_scopes_json, required_group,
+                   consumers_json, status, updated_at
+            FROM ledgers
+            WHERE ledger_id = ?
+            """,
+            (lid,),
+        ).fetchone()
+        if post_lrow is not None:
+            persisted_display_name = str(post_lrow["display_name"] or display_name or lid.title())
+            try:
+                raw_scopes = json.loads(post_lrow["allowed_scopes_json"] or "[]")
+            except ValueError:
+                raw_scopes = list(scopes)
+            persisted_scopes = (
+                tuple(str(s).strip().lower() for s in raw_scopes if isinstance(s, str) and s.strip())
+                if isinstance(raw_scopes, list) and raw_scopes
+                else scopes
+            )
+            persisted_rg = str(post_lrow["required_group"] or "")
+            raw_persisted_cons = self._parse_consumers_json_raw(post_lrow["consumers_json"])
+            persisted_cons = tuple(dict.fromkeys(c.strip() for c in raw_persisted_cons))
+            persisted_status = str(post_lrow["status"] or status)
+            persisted_ts = str(post_lrow["updated_at"] or ts)
+        else:
+            persisted_display_name = display_name or lid.title()
+            persisted_scopes = scopes
+            persisted_rg = required_group
+            persisted_cons = cons
+            persisted_status = status
+            persisted_ts = ts
+        persisted_new_cons = {c.lower() for c in persisted_cons}
+        persisted_new_rg = persisted_rg.strip()
+        persisted_new_status = persisted_status.strip().lower()
+        eff_new_cons = set(persisted_new_cons)
+        if persisted_new_rg != ACL_REQUIRED_GROUP_SENTINEL or persisted_new_status != "active":
+            eff_new_cons.discard(WORKSPACES_CONSUMER)
+        if prev_lrow is None:
+            changed_cons = eff_new_cons
+        else:
+            old_cons = set(self._parse_consumers_json(prev_lrow["consumers_json"]))
+            old_rg = str(prev_lrow["required_group"] or "").strip()
+            old_status = str(prev_lrow["status"] or "").strip().lower()
+            eff_old_cons = set(old_cons)
+            if old_rg != ACL_REQUIRED_GROUP_SENTINEL or old_status != "active":
+                eff_old_cons.discard(WORKSPACES_CONSUMER)
+            changed_cons = eff_old_cons ^ eff_new_cons
+        if changed_cons:
+            self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=changed_cons)
         return LedgerRecord(
             ledger_id=lid,
-            display_name=display_name or lid.title(),
-            allowed_scopes=scopes,
-            required_group=required_group,
-            consumers=cons,
-            status=status,
-            updated_at=ts,
+            display_name=persisted_display_name,
+            allowed_scopes=persisted_scopes,
+            required_group=persisted_rg,
+            consumers=persisted_cons,
+            status=persisted_status,
+            updated_at=persisted_ts,
         )
+
+    def _revoke_ledger_consumer_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        consumer: str,
+        now: str,
+    ) -> None:
+        """Persist ledger-level consumer revocation and strip grants from existing accounts/bindings."""
+        lid = ledger_id.strip().lower()
+        clean_consumer = consumer.strip().lower()
+        if not lid or not clean_consumer:
+            return
+        was_ledger_connected = self._ledger_allows_consumer(conn, lid, clean_consumer)
+        lrow = conn.execute(
+            "SELECT consumers_json FROM ledgers WHERE ledger_id = ?",
+            (lid,),
+        ).fetchone()
+        observed_spellings: list[str] = [consumer]
+        if lrow is not None:
+            observed_spellings.extend(self._raw_consumers_list(lrow["consumers_json"]))
+        acct_rows = conn.execute(
+            """
+            SELECT account_id, owner_scope, consumers_json
+            FROM accounts
+            WHERE ledger_id = ?
+              AND owner_scope = 'ledger'
+              AND LOWER(account_id) NOT LIKE 'unmapped:%'
+            """,
+            (lid,),
+        ).fetchall()
+        for ar in acct_rows:
+            observed_spellings.extend(self._raw_consumers_list(ar["consumers_json"]))
+        self._write_ledger_consumer_revoked_conn(
+            conn,
+            ledger_id=lid,
+            consumer=consumer,
+            observed_spellings=observed_spellings,
+        )
+        if lrow is not None:
+            new_lc, lc_changed = self._update_consumer_list(
+                lrow["consumers_json"], clean_consumer, enabled=False
+            )
+            if lc_changed:
+                conn.execute(
+                    "UPDATE ledgers SET consumers_json = ?, updated_at = ? WHERE ledger_id = ?",
+                    (json.dumps(new_lc, ensure_ascii=False), now, lid),
+                )
+        granted_acct_ids_before: set[str] = set()
+        for ar in acct_rows:
+            if self._account_allows_consumer(ar["consumers_json"], clean_consumer):
+                granted_acct_ids_before.add(str(ar["account_id"]))
+            new_ac, ac_changed = self._update_consumer_list(
+                ar["consumers_json"], clean_consumer, enabled=False
+            )
+            if ac_changed:
+                conn.execute(
+                    "UPDATE accounts SET consumers_json = ?, updated_at = ? WHERE account_id = ?",
+                    (json.dumps(new_ac), now, ar["account_id"]),
+                )
+        bnd_rows = conn.execute(
+            """
+            SELECT b.binding_id, b.account_id, b.owner_scope, b.accounting_role,
+                   b.allowed_consumers_json, b.is_active,
+                   b.explicit_consumer_scope,
+                   b.explicit_allowed_consumers_json,
+                   d.ledger_id AS doc_ledger_id, d.owner_scope AS doc_owner_scope,
+                   d.accounting_role AS doc_accounting_role
+            FROM document_bindings b
+            LEFT JOIN documents d ON d.document_id = b.document_id
+            WHERE b.ledger_id = ?
+              AND b.owner_scope = 'ledger'
+            """,
+            (lid,),
+        ).fetchall()
+        excluded_before = self._excluded_account_ids_conn(conn, lid, clean_consumer)
+        visible_revoked = False
+        for br in bnd_rows:
+            was_malformed = not _is_strict_consumers_json_raw(br["allowed_consumers_json"])
+            new_bc, bc_changed = self._update_consumer_list(
+                br["allowed_consumers_json"], clean_consumer, enabled=False
+            )
+            if not bc_changed:
+                continue
+            is_active = int(br["is_active"] or 0) == 1
+            if (
+                is_active
+                and str(br["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                and str(br["accounting_role"] or "") in ("bind", "archive")
+                and str(br["doc_owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                and str(br["doc_ledger_id"] or "").strip().lower() == lid
+                and str(br["doc_accounting_role"] or "") in ("bind", "archive")
+                and not str(br["account_id"] or "").lower().startswith("unmapped:")
+                and str(br["account_id"] or "") not in excluded_before
+                and was_ledger_connected
+                and str(br["account_id"] or "") in granted_acct_ids_before
+            ):
+                allowed_before = {c.lower() for c in _parse_strict_consumers_json_raw(br["allowed_consumers_json"])}
+                scope_flag = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+                if scope_flag is None:
+                    allowed_before = set()
+                elif scope_flag == 1:
+                    allowed_before &= {
+                        c.lower() for c in _parse_strict_consumers_json_raw(br["explicit_allowed_consumers_json"])
+                    }
+                if clean_consumer in allowed_before:
+                    visible_revoked = True
+            if was_malformed:
+                if is_active:
+                    conn.execute(
+                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                        (now, br["binding_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                        (br["binding_id"],),
+                    )
+            elif is_active:
+                conn.execute(
+                    "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                    (json.dumps(new_bc), now, br["binding_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                    (json.dumps(new_bc), br["binding_id"]),
+                )
+        if visible_revoked:
+            self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=(clean_consumer,))
 
     def upsert_ledger(
         self,
@@ -2485,7 +3021,11 @@ class LibraryStore:
                 now=now,
             ),
         ):
-            return self._upsert_ledger_conn(
+            prev_lrow = conn.execute(
+                "SELECT required_group, consumers_json FROM ledgers WHERE ledger_id = ?",
+                (lid,),
+            ).fetchone()
+            rec = self._upsert_ledger_conn(
                 conn,
                 ledger_id=ledger_id,
                 display_name=display_name,
@@ -2495,6 +3035,32 @@ class LibraryStore:
                 status=status,
                 now=now,
             )
+            eff_rg = str(required_group or (prev_lrow["required_group"] if prev_lrow is not None else "") or "").strip()
+            new_cons_lc = {c.strip().lower() for c in rec.consumers if c and c.strip()}
+            if (
+                eff_rg == ACL_REQUIRED_GROUP_SENTINEL
+                and (
+                    WORKSPACES_CONSUMER not in new_cons_lc
+                    or str(status or "").strip().lower() != "active"
+                )
+            ):
+                self._revoke_ledger_consumer_conn(
+                    conn, ledger_id=lid, consumer=WORKSPACES_CONSUMER, now=now
+                )
+                post_cons = tuple(
+                    c for c in rec.consumers if c.strip().lower() != WORKSPACES_CONSUMER
+                )
+                if post_cons != rec.consumers:
+                    rec = LedgerRecord(
+                        ledger_id=rec.ledger_id,
+                        display_name=rec.display_name,
+                        allowed_scopes=rec.allowed_scopes,
+                        required_group=rec.required_group,
+                        consumers=post_cons,
+                        status=rec.status,
+                        updated_at=rec.updated_at,
+                    )
+            return rec
 
     def sync_catalog(
         self,
@@ -2502,6 +3068,7 @@ class LibraryStore:
         *,
         force_reason: str | None = None,
         actor: str = "system",
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, int]:
         """Upsert all ledgers and accounts from a validated `AccountsCatalog`."""
         now = utc_now_iso()
@@ -2512,7 +3079,8 @@ class LibraryStore:
         }
         acct_ids = sorted({acct.account_id for acct in catalog.accounts.values() if acct.account_id})
         reconciled_docs = 0
-        with self._tx() as conn:
+        cm = nullcontext(conn) if conn is not None else self._tx()
+        with cm as conn:
             for i in range(0, len(acct_ids), _SQLITE_IN_CHUNK):
                 chunk = acct_ids[i : i + _SQLITE_IN_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
@@ -2530,19 +3098,231 @@ class LibraryStore:
                 actor=actor,
                 now=now,
             ):
+                revoked_ws_ledgers: set[str] = set()
+                eff_required_group_by_lid: dict[str, str] = {}
                 for ledger in catalog.ledgers.values():
+                    lid_norm = ledger.ledger_id.strip().lower()
+                    eff_ledger_consumers = list(ledger.consumers)
+                    eff_required_group = ledger.required_group
+                    existing_lrow = conn.execute(
+                        "SELECT required_group, consumers_json FROM ledgers WHERE ledger_id = ?",
+                        (lid_norm,),
+                    ).fetchone()
+                    if existing_lrow is not None:
+                        existing_rg = str(existing_lrow["required_group"] or "").strip()
+                        if (
+                            (existing_rg == ACL_REQUIRED_GROUP_SENTINEL or self._has_acl_provenance_conn(conn, lid_norm))
+                            and not str(eff_required_group or "").strip()
+                        ):
+                            eff_required_group = ACL_REQUIRED_GROUP_SENTINEL
+                        live_cons = set(self._parse_consumers_json(existing_lrow["consumers_json"]))
+                        # Never let catalog imports/syncs silently re-enable `household-workspaces` on an
+                        # existing ledger where it is currently off; owner opt-in requires explicit connect.
+                        if WORKSPACES_CONSUMER not in live_cons:
+                            revoked_ws_ledgers.add(lid_norm)
+                            eff_ledger_consumers = [
+                                c
+                                for c in eff_ledger_consumers
+                                if str(c).strip().lower() != WORKSPACES_CONSUMER
+                            ]
+                    elif self._has_acl_provenance_conn(conn, lid_norm) and not str(eff_required_group or "").strip():
+                        eff_required_group = ACL_REQUIRED_GROUP_SENTINEL
+                    if str(ledger.status or "").strip().lower() != "active":
+                        revoked_ws_ledgers.add(lid_norm)
+                        eff_ledger_consumers = [
+                            c
+                            for c in eff_ledger_consumers
+                            if str(c).strip().lower() != WORKSPACES_CONSUMER
+                        ]
+                    eff_required_group_by_lid[lid_norm] = str(eff_required_group or "").strip()
+                    eff_cons_lc = {
+                        str(c).strip().lower()
+                        for c in eff_ledger_consumers
+                        if isinstance(c, str) and c.strip()
+                    }
+                    # Persist revocation whenever an ACL ledger is imported or synced in a
+                    # disconnected state (including fresh-DB catalog recovery and ledger-only
+                    # catalog disconnects) so rollback to v4.79.2 cannot re-enable sharing via
+                    # a stale connected export without renewed owner consent.
+                    if (
+                        eff_required_group_by_lid[lid_norm] == ACL_REQUIRED_GROUP_SENTINEL
+                        and WORKSPACES_CONSUMER not in eff_cons_lc
+                    ):
+                        revoked_ws_ledgers.add(lid_norm)
                     self._upsert_ledger_conn(
                         conn,
                         ledger_id=ledger.ledger_id,
                         display_name=ledger.display_name,
                         allowed_scopes=ledger.allowed_scopes,
-                        required_group=ledger.required_group,
-                        consumers=ledger.consumers,
+                        required_group=eff_required_group,
+                        consumers=eff_ledger_consumers,
                         status=ledger.status,
                         now=now,
                     )
+                    if lid_norm in revoked_ws_ledgers:
+                        self._revoke_ledger_consumer_conn(
+                            conn,
+                            ledger_id=lid_norm,
+                            consumer=WORKSPACES_CONSUMER,
+                            now=now,
+                        )
+                # Capture prior effective consumer visibility on ledger-scoped bindings for accounts
+                # being narrowed to private/restricted BEFORE updating account scope/consumers/exclusions.
+                pre_narrowing_effective_by_lid_acct: dict[tuple[str, str], set[str]] = {}
                 for acct in catalog.accounts.values():
-                    eff_consumers = catalog.effective_consumers(acct)
+                    if acct.owner_scope not in ("restricted", "private"):
+                        continue
+                    acct_lid_lc = acct.ledger_id.strip().lower()
+                    prior_narrow_rows = conn.execute(
+                        """
+                        SELECT b.allowed_consumers_json,
+                               b.explicit_consumer_scope,
+                               b.explicit_allowed_consumers_json
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.ledger_id = ? AND b.account_id = ?
+                          AND b.owner_scope = 'ledger' AND b.is_active = 1
+                          AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                          AND d.ledger_id = b.ledger_id
+                          AND d.owner_scope = 'ledger'
+                          AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                        """,
+                        (acct.ledger_id, acct.account_id),
+                    ).fetchall()
+                    eff_prior: set[str] = set()
+                    for nr in prior_narrow_rows:
+                        eff_prior.update(
+                            self._effective_binding_consumers_conn(
+                                conn,
+                                ledger_id=acct_lid_lc,
+                                account_id=acct.account_id,
+                                allowed_consumers=self._parse_consumers_json(nr["allowed_consumers_json"]),
+                                explicit_consumer_scope=nr["explicit_consumer_scope"],
+                                explicit_allowed_consumers_json=nr["explicit_allowed_consumers_json"],
+                            )
+                        )
+                    if eff_prior:
+                        pre_narrowing_effective_by_lid_acct[(acct_lid_lc, acct.account_id)] = eff_prior
+                newly_excluded_by_lid_acct: dict[tuple[str, str], set[str]] = {}
+                for (ex_lid, ex_aid), ex_cons_list in sorted(catalog.ledger_excluded_consumers.items()):
+                    ex_lid_norm = str(ex_lid or "").strip().lower()
+                    ex_aid_clean = str(ex_aid or "").strip()
+                    if not ex_lid_norm or not ex_aid_clean or ex_lid_norm not in eff_required_group_by_lid:
+                        continue
+                    imported_ex: set[str] = set()
+                    newly_inserted_ex: set[str] = set()
+                    for ex_c in ex_cons_list:
+                        clean_ex = str(ex_c or "").strip().lower()
+                        if not clean_ex:
+                            continue
+                        imported_ex.add(clean_ex)
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO account_consumer_exclusions (
+                                ledger_id, account_id, consumer, excluded_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (ex_lid_norm, ex_aid_clean, clean_ex, now),
+                        )
+                        self._write_account_consumer_excl_variants_conn(
+                            conn, ledger_id=ex_lid_norm, account_id=ex_aid_clean, consumer=str(ex_c or "")
+                        )
+                        if cur.rowcount > 0:
+                            newly_inserted_ex.add(clean_ex)
+                    if newly_inserted_ex:
+                        newly_excluded_by_lid_acct.setdefault((ex_lid_norm, ex_aid_clean), set()).update(
+                            newly_inserted_ex
+                        )
+                    if imported_ex:
+                        self._strip_excluded_binding_consumers_conn(
+                            conn,
+                            ledger_id=ex_lid_norm,
+                            account_id=ex_aid_clean,
+                            excluded_consumers=imported_ex,
+                            newly_excluded_consumers=newly_inserted_ex,
+                            now=now,
+                        )
+                for acct in catalog.accounts.values():
+                    acct_lid_norm = acct.ledger_id.strip().lower()
+                    declared_excluded = {
+                        str(ex_c or "").strip().lower()
+                        for ex_c in acct.excluded_consumers
+                        if str(ex_c or "").strip()
+                    }
+                    for clean_ex in sorted(declared_excluded):
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO account_consumer_exclusions (
+                                ledger_id, account_id, consumer, excluded_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (acct_lid_norm, acct.account_id, clean_ex, now),
+                        )
+                        self._write_account_consumer_excl_variants_conn(
+                            conn,
+                            ledger_id=acct_lid_norm,
+                            account_id=acct.account_id,
+                            consumer=clean_ex,
+                            observed_spellings=acct.excluded_consumers,
+                        )
+                        if cur.rowcount > 0:
+                            newly_excluded_by_lid_acct.setdefault((acct_lid_norm, acct.account_id), set()).add(
+                                clean_ex
+                            )
+                    is_acl_ledger = eff_required_group_by_lid.get(acct_lid_norm) == ACL_REQUIRED_GROUP_SENTINEL
+                    if not is_acl_ledger:
+                        # Non-ACL ledgers are declaratively managed via catalog: allow explicitly
+                        # clearing `excluded_consumers` or explicitly restoring a non-workspace grant
+                        # while preserving workspace consent protections.
+                        if "excluded_consumers" in acct.model_fields_set or catalog.explicit_account_consumers:
+                            existing_ex = self._account_excluded_consumers_conn(
+                                conn, acct.ledger_id, acct.account_id
+                            )
+                            for old_ex in existing_ex:
+                                if old_ex != WORKSPACES_CONSUMER and old_ex not in declared_excluded:
+                                    conn.execute(
+                                        """
+                                        DELETE FROM account_consumer_exclusions
+                                        WHERE ledger_id = ? AND account_id = ? AND consumer = ?
+                                        """,
+                                        (acct_lid_norm, acct.account_id, old_ex),
+                                    )
+                                    self._clear_account_consumer_excl_variants_conn(
+                                        conn, ledger_id=acct_lid_norm, account_id=acct.account_id, consumer=old_ex
+                                    )
+                        elif "consumers" in acct.model_fields_set and acct.consumers:
+                            for c_grant in acct.consumers:
+                                clean_grant = str(c_grant or "").strip().lower()
+                                if (
+                                    clean_grant
+                                    and clean_grant != WORKSPACES_CONSUMER
+                                    and clean_grant not in declared_excluded
+                                ):
+                                    conn.execute(
+                                        """
+                                        DELETE FROM account_consumer_exclusions
+                                        WHERE ledger_id = ? AND account_id = ? AND consumer = ?
+                                        """,
+                                        (acct_lid_norm, acct.account_id, clean_grant),
+                                    )
+                                    self._clear_account_consumer_excl_variants_conn(
+                                        conn, ledger_id=acct_lid_norm, account_id=acct.account_id, consumer=clean_grant
+                                    )
+                    excluded_for_acct = self._account_excluded_consumers_conn(
+                        conn, acct.ledger_id, acct.account_id
+                    )
+                    if not catalog.explicit_account_consumers and "consumers" not in acct.model_fields_set:
+                        eff_consumers: tuple[str, ...] | None = None
+                    else:
+                        raw_eff = catalog.effective_consumers(acct)
+                        blocked = set(excluded_for_acct)
+                        if acct_lid_norm in revoked_ws_ledgers:
+                            blocked.add(WORKSPACES_CONSUMER)
+                        eff_consumers = (
+                            tuple(c for c in raw_eff if str(c).strip().lower() not in blocked)
+                            if blocked
+                            else raw_eff
+                        )
                     self._upsert_account_conn(
                         conn,
                         account_id=acct.account_id,
@@ -2567,9 +3347,49 @@ class LibraryStore:
                         provider=acct.provider,
                         fetch_profile=({"options": dict(acct.fetch_options)} if acct.fetch_options else None),
                         now=now,
+                        newly_excluded_consumers=newly_excluded_by_lid_acct.get((acct_lid_norm, acct.account_id)),
                     )
+                reconciled_consumers_by_ledger: dict[str, set[str]] = {}
+                for (ex_lid, ex_aid), ex_cons_list in sorted(catalog.ledger_excluded_consumers.items()):
+                    ex_lid_norm = str(ex_lid or "").strip().lower()
+                    ex_aid_clean = str(ex_aid or "").strip()
+                    if not ex_lid_norm or not ex_aid_clean or ex_lid_norm not in eff_required_group_by_lid:
+                        continue
+                    imported_ex: set[str] = set()
+                    newly_inserted_ex: set[str] = set()
+                    for ex_c in ex_cons_list:
+                        clean_ex = str(ex_c or "").strip().lower()
+                        if not clean_ex:
+                            continue
+                        imported_ex.add(clean_ex)
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO account_consumer_exclusions (
+                                ledger_id, account_id, consumer, excluded_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (ex_lid_norm, ex_aid_clean, clean_ex, now),
+                        )
+                        if cur.rowcount > 0:
+                            newly_inserted_ex.add(clean_ex)
+                    if imported_ex:
+                        self._strip_excluded_binding_consumers_conn(
+                            conn,
+                            ledger_id=ex_lid_norm,
+                            account_id=ex_aid_clean,
+                            excluded_consumers=imported_ex,
+                            newly_excluded_consumers=newly_inserted_ex,
+                            now=now,
+                        )
                 for acct in catalog.accounts.values():
                     if acct.owner_scope == "restricted":
+                        eff_narrow = pre_narrowing_effective_by_lid_acct.get(
+                            (acct.ledger_id.strip().lower(), acct.account_id)
+                        )
+                        if eff_narrow:
+                            reconciled_consumers_by_ledger.setdefault(
+                                acct.ledger_id.strip().lower(), set()
+                            ).update(eff_narrow)
                         cur = conn.execute(
                             """
                             UPDATE documents
@@ -2613,6 +3433,13 @@ class LibraryStore:
                         reconciled_docs += cur.rowcount
                         continue
                     if acct.owner_scope == "private":
+                        eff_narrow = pre_narrowing_effective_by_lid_acct.get(
+                            (acct.ledger_id.strip().lower(), acct.account_id)
+                        )
+                        if eff_narrow:
+                            reconciled_consumers_by_ledger.setdefault(
+                                acct.ledger_id.strip().lower(), set()
+                            ).update(eff_narrow)
                         # Narrowing an account to private narrows ledger-scoped docs/bindings/events too (never widening restricted).
                         owner_p = (acct.owner_person or "").strip().lower()
                         if owner_p:
@@ -2717,6 +3544,38 @@ class LibraryStore:
                         (acct.owner_scope, acct.ledger_id, acct.account_id, acct.owner_scope),
                     )
                     reconciled_docs += cur.rowcount
+                    if cur.rowcount > 0 and acct.owner_scope == "ledger" and not acct.account_id.lower().startswith("unmapped:"):
+                        widened_rows = conn.execute(
+                            """
+                            SELECT b.allowed_consumers_json,
+                                   b.explicit_consumer_scope,
+                                   b.explicit_allowed_consumers_json
+                            FROM document_bindings b
+                            JOIN documents d ON d.document_id = b.document_id
+                            WHERE b.ledger_id = ? AND b.account_id = ?
+                              AND b.owner_scope = 'ledger' AND b.is_active = 1
+                              AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                              AND d.ledger_id = b.ledger_id
+                              AND d.owner_scope = 'ledger'
+                              AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                            """,
+                            (acct.ledger_id, acct.account_id),
+                        ).fetchall()
+                        acct_lid_lc = acct.ledger_id.strip().lower()
+                        for wr in widened_rows:
+                            eff_wr = self._effective_binding_consumers_conn(
+                                conn,
+                                ledger_id=acct_lid_lc,
+                                account_id=acct.account_id,
+                                allowed_consumers=self._parse_consumers_json(wr["allowed_consumers_json"]),
+                                explicit_consumer_scope=wr["explicit_consumer_scope"],
+                                explicit_allowed_consumers_json=wr["explicit_allowed_consumers_json"],
+                            )
+                            if eff_wr:
+                                reconciled_consumers_by_ledger.setdefault(acct_lid_lc, set()).update(eff_wr)
+            for r_lid, r_cons in reconciled_consumers_by_ledger.items():
+                if r_cons:
+                    self._bump_consumer_grant_epoch_conn(conn, ledger_id=r_lid, consumers=r_cons)
         return {"ledgers": len(catalog.ledgers), "accounts": len(catalog.accounts), "reconciled_docs": reconciled_docs}
 
     @staticmethod
@@ -2727,20 +3586,41 @@ class LibraryStore:
     def seed_catalog_once(self, catalog_path: Path | str) -> bool:
         """Seed ledgers, accounts, and routing_rules once from YAML if not yet seeded."""
         p = Path(catalog_path)
-        with self._read_conn() as conn:
-            seeded = conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'catalog_seeded_v23'"
-            ).fetchone()
-            if seeded is not None:
+        with self._read_snapshot() as conn:
+            if conn.execute("SELECT value FROM schema_meta WHERE key = 'catalog_seeded_v23'").fetchone() is not None:
                 return False
         if not p.is_file():
             return False
+        try:
+            with p.open("r", encoding="utf-8") as fh:
+                first_line = fh.readline()
+        except OSError:
+            first_line = ""
+        is_auto_generated = first_line.startswith("# AUTO-GENERATED FROM library.db")
         from accounts_library.catalog import load_catalog
 
         cat = load_catalog(p)
-        self.sync_catalog(cat)
         now = utc_now_iso()
         with self._tx() as conn:
+            # Recheck marker and live rows inside the write transaction so a concurrent
+            # consent toggle or catalog mutation can never be overwritten by an initial seed.
+            if conn.execute("SELECT value FROM schema_meta WHERE key = 'catalog_seeded_v23'").fetchone() is not None:
+                return False
+            has_live_rows = bool(
+                conn.execute(
+                    "SELECT 1 FROM accounts WHERE LOWER(account_id) NOT LIKE 'unmapped:%' LIMIT 1"
+                ).fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM ledgers WHERE ledger_id != ? LIMIT 1",
+                    (DEFAULT_LEDGER_ID,),
+                ).fetchone()
+            )
+            if has_live_rows and is_auto_generated:
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('catalog_seeded_v23', '1')"
+                )
+                return False
+            self.sync_catalog(cat, conn=conn)
             for acct in cat.accounts.values():
                 for rule in acct.routing_rules:
                     rule_json = json.dumps(rule.model_dump(exclude_none=True), sort_keys=True)
@@ -2762,7 +3642,7 @@ class LibraryStore:
         """Build a live `AccountsCatalog` from SQLite ledgers, non-unmapped accounts, and routing_rules."""
         from accounts_library.catalog import AccountsCatalog, AccountSpec, LedgerSpec, RoutingRule
 
-        with self._read_conn() as conn:
+        with self._read_snapshot() as conn:
             ledger_rows = conn.execute("SELECT * FROM ledgers ORDER BY ledger_id").fetchall()
             acct_rows = conn.execute(
                 "SELECT * FROM accounts WHERE account_id NOT LIKE 'unmapped:%' ORDER BY ledger_id, account_id"
@@ -2770,6 +3650,18 @@ class LibraryStore:
             rule_rows = conn.execute(
                 "SELECT rule_id, ledger_id, account_id, rule_json FROM routing_rules ORDER BY created_at ASC, rule_id ASC"
             ).fetchall()
+            exclusion_rows = conn.execute(
+                "SELECT ledger_id, account_id, consumer FROM account_consumer_exclusions ORDER BY ledger_id, account_id, consumer"
+            ).fetchall()
+
+        exclusions_by_acct: dict[tuple[str, str], list[str]] = {}
+        for er in exclusion_rows:
+            raw_ex = str(er["consumer"] or "")
+            if "\x00" in raw_ex:
+                continue
+            ex_c = raw_ex.strip().lower()
+            if ex_c:
+                exclusions_by_acct.setdefault((str(er["ledger_id"]), str(er["account_id"])), []).append(ex_c)
 
         rules_by_acct: dict[str, list[RoutingRule]] = {}
         for rr in rule_rows:
@@ -2786,17 +3678,15 @@ class LibraryStore:
                 allowed_scopes = json.loads(lr["allowed_scopes_json"] or '["ledger","private"]')
             except ValueError:
                 allowed_scopes = ["ledger", "private"]
-            try:
-                consumers = json.loads(lr["consumers_json"] or "[]")
-            except ValueError:
-                consumers = []
+            consumers = self._parse_consumers_json_raw(lr["consumers_json"])
+            raw_status = str(lr["status"] or "").strip().lower()
             spec = LedgerSpec(
                 ledger_id=str(lr["ledger_id"]),
                 display_name=str(lr["display_name"] or ""),
                 allowed_scopes=allowed_scopes or ["ledger", "private"],
                 required_group=str(lr["required_group"] or ""),
                 consumers=consumers,
-                status=str(lr["status"] or "active"),
+                status=raw_status if raw_status in {"active", "planned", "archived"} else "archived",
             )
             ledgers[spec.ledger_id] = spec
 
@@ -2807,13 +3697,27 @@ class LibraryStore:
             lid = str(ar["ledger_id"])
             if lid not in ledgers:
                 continue
-            try:
-                consumers = json.loads(ar["consumers_json"] or "[]")
-            except ValueError:
-                consumers = []
-            ledger_consumers = set(ledgers[lid].consumers)
-            filtered_consumers = [c for c in consumers if c in ledger_consumers]
+            consumers = self._parse_consumers_json_raw(ar["consumers_json"])
+            ledger_consumer_map = {
+                c.strip().lower(): c.strip()
+                for c in ledgers[lid].consumers
+                if isinstance(c, str) and c.strip()
+            }
             acct_id = str(ar["account_id"])
+            excluded_lc = {
+                str(ec).strip().lower()
+                for ec in exclusions_by_acct.get((lid, acct_id), [])
+                if str(ec).strip()
+            }
+            filtered_consumers: list[str] = []
+            seen_consumers_lc: set[str] = set()
+            for c in consumers:
+                if not isinstance(c, str) or "\x00" in c or not c.strip():
+                    continue
+                lc = c.strip().lower()
+                if lc in ledger_consumer_map and lc not in excluded_lc and lc not in seen_consumers_lc:
+                    filtered_consumers.append(ledger_consumer_map[lc])
+                    seen_consumers_lc.add(lc)
             owner_person = str(ar["owner_person"] or ar["created_by"] or "").strip().lower() or None
             if owner_person in _RESERVED_PERSONS:
                 owner_person = None
@@ -2839,21 +3743,61 @@ class LibraryStore:
                     provider=str(ar["provider"] or ""),
                     fetch_options=extract_fetch_options(ar["fetch_profile_json"]),
                     consumers=filtered_consumers,
+                    excluded_consumers=exclusions_by_acct.get((lid, acct_id), []),
                     routing_rules=rules_by_acct.get(acct_id, []),
                 )
             except Exception:
                 continue
             accounts[acct_spec.account_id] = acct_spec
 
-        return AccountsCatalog(version=1, ledgers=ledgers, accounts=accounts)
+        ledgers_by_lc = {k.strip().lower(): k for k in ledgers}
+        merged_ledger_excluded: dict[tuple[str, str], list[str]] = {}
+        for (ex_lid, ex_aid), cons_list in sorted(exclusions_by_acct.items()):
+            canon_lid = ledgers_by_lc.get(ex_lid.strip().lower())
+            if not cons_list or canon_lid is None:
+                continue
+            bucket = merged_ledger_excluded.setdefault((canon_lid, ex_aid), [])
+            for ex_c in cons_list:
+                if ex_c not in bucket:
+                    bucket.append(ex_c)
+        ledger_excluded_consumers = {
+            key: tuple(cons_list)
+            for key, cons_list in sorted(merged_ledger_excluded.items())
+            if cons_list
+        }
+        return AccountsCatalog(
+            version=1,
+            ledgers=ledgers,
+            accounts=accounts,
+            explicit_account_consumers=True,
+            ledger_excluded_consumers=ledger_excluded_consumers,
+        )
 
     def export_catalog_yaml(
         self,
         target_path: Path | str | None = None,
     ) -> Path:
         """Atomically write `# AUTO-GENERATED FROM library.db\\n` + lossless live catalog YAML to `target_path`."""
-        with self._catalog_export_lock:
-            return self._export_catalog_yaml_unlocked(target_path=target_path)
+        dest = Path(target_path) if target_path is not None else (self.data_dir / "accounts-index.yaml")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = dest.with_name(f".{dest.name}.export.lock")
+        path_lock = _catalog_export_path_lock(dest)
+        with self._catalog_export_lock, path_lock, open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    return self._export_catalog_yaml_unlocked(target_path=dest)
+                finally:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+            if _msvcrt is not None:  # pragma: no cover - Windows fallback
+                lock_fh.seek(0)
+                _msvcrt.locking(lock_fh.fileno(), _msvcrt.LK_LOCK, 1)
+                try:
+                    return self._export_catalog_yaml_unlocked(target_path=dest)
+                finally:
+                    lock_fh.seek(0)
+                    _msvcrt.locking(lock_fh.fileno(), _msvcrt.LK_UNLCK, 1)
+            return self._export_catalog_yaml_unlocked(target_path=dest)
 
     def _export_catalog_yaml_unlocked(
         self,
@@ -2910,7 +3854,56 @@ class LibraryStore:
                 entry["fetch_options"] = dict(acct.fetch_options)
             payload["accounts"].append(entry)
 
-        rendered = "# AUTO-GENERATED FROM library.db\n" + yaml.safe_dump(
+        exclusions_map: dict[str, list[str]] = {
+            acct.account_id: list(acct.excluded_consumers)
+            for acct in cat.accounts.values()
+            if acct.excluded_consumers
+        }
+        ledger_exclusions_map: dict[str, dict[str, list[str]]] = {}
+        for (ex_lid, ex_aid), ex_cons in sorted(cat.ledger_excluded_consumers.items()):
+            if ex_cons:
+                ledger_exclusions_map.setdefault(ex_lid, {})[ex_aid] = list(ex_cons)
+        ex_filename = ""
+        ex_sha = ""
+        if exclusions_map or ledger_exclusions_map:
+            sidecar_doc: dict[str, Any] = {
+                "schema": 1,
+                "excluded_consumers": exclusions_map,
+            }
+            if ledger_exclusions_map:
+                sidecar_doc["ledger_excluded_consumers"] = ledger_exclusions_map
+            ex_rendered = (
+                json.dumps(
+                    sidecar_doc,
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            ex_bytes = ex_rendered.encode("utf-8")
+            ex_sha = hashlib.sha256(ex_bytes).hexdigest()
+            ex_filename = f"consumer-exclusions.{ex_sha[:16]}.json"
+            exclusions_path = dest.with_name(ex_filename)
+            ex_fd, ex_tmp = tempfile.mkstemp(
+                prefix=".accounts-exclusions-", suffix=".json.tmp", dir=str(dest.parent)
+            )
+            try:
+                with os.fdopen(ex_fd, "wb") as efh:
+                    efh.write(ex_bytes)
+                    efh.flush()
+                    os.fsync(efh.fileno())
+                os.replace(ex_tmp, exclusions_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(ex_tmp)
+                raise
+
+        header_lines = ["# AUTO-GENERATED FROM library.db"]
+        if ex_filename and ex_sha:
+            header_lines.append(
+                f"# CONSUMER-EXCLUSIONS-SIDECAR: {ex_filename} sha256={ex_sha}"
+            )
+        rendered = "\n".join(header_lines) + "\n" + yaml.safe_dump(
             payload, sort_keys=False, allow_unicode=True
         )
         fd, tmp_name = tempfile.mkstemp(prefix=".accounts-index-", suffix=".yaml.tmp", dir=str(dest.parent))
@@ -2924,6 +3917,9 @@ class LibraryStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
             raise
+
+        # Retain immutable content-addressed sidecar generations so concurrent writers,
+        # sibling catalog files, and unrelated files in dest.parent can never be invalidated.
         return dest
 
     def import_catalog_yaml(self, source_path: Path | str, *, actor: str = "system") -> dict[str, int]:
@@ -3620,6 +4616,329 @@ class LibraryStore:
             )
             return int(cur.rowcount or 0)
 
+    def _strip_excluded_binding_consumers_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        account_id: str,
+        excluded_consumers: set[str],
+        newly_excluded_consumers: set[str],
+        now: str,
+    ) -> None:
+        """Strip excluded consumers from historical bindings in one ledger/account pair."""
+        lid = ledger_id.strip().lower()
+        clean_ex = {str(c).strip().lower() for c in excluded_consumers if str(c).strip()}
+        clean_new = {str(c).strip().lower() for c in newly_excluded_consumers if str(c).strip()}
+        if not lid or not account_id or not clean_ex:
+            return
+        acct_row = conn.execute(
+            "SELECT account_id, consumers_json FROM accounts WHERE LOWER(ledger_id) = ? AND account_id = ?",
+            (lid, account_id),
+        ).fetchone()
+        if acct_row is not None:
+            if not _is_strict_consumers_json_raw(acct_row["consumers_json"]):
+                if acct_row["consumers_json"] != "[]":
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET consumers_json = '[]',
+                            consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1,
+                            updated_at = ?
+                        WHERE account_id = ?
+                        """,
+                        (now, acct_row["account_id"]),
+                    )
+            else:
+                cur_acct_raw = json.loads(acct_row["consumers_json"])
+                filtered_acct = [
+                    c
+                    for c in cur_acct_raw
+                    if not (isinstance(c, str) and c.strip().lower() in clean_ex)
+                ]
+                if len(filtered_acct) != len(cur_acct_raw):
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET consumers_json = ?,
+                            consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1,
+                            updated_at = ?
+                        WHERE account_id = ?
+                        """,
+                        (json.dumps(filtered_acct), now, acct_row["account_id"]),
+                    )
+        bnd_rows = conn.execute(
+            """
+            SELECT b.binding_id, b.allowed_consumers_json, b.explicit_consumer_scope,
+                   b.explicit_allowed_consumers_json, b.is_active, b.owner_scope, b.accounting_role,
+                   d.ledger_id AS doc_ledger_id, d.owner_scope AS doc_owner_scope,
+                   d.accounting_role AS doc_accounting_role
+            FROM document_bindings b
+            LEFT JOIN documents d ON d.document_id = b.document_id
+            WHERE LOWER(b.ledger_id) = ? AND b.account_id = ?
+            """,
+            (lid, account_id),
+        ).fetchall()
+        bumped_consumers: set[str] = set()
+        for br in bnd_rows:
+            try:
+                cur_list = json.loads(br["allowed_consumers_json"] or "[]")
+            except ValueError:
+                cur_list = []
+            if not isinstance(cur_list, list):
+                continue
+            filtered = [
+                c
+                for c in cur_list
+                if not (isinstance(c, str) and c.strip().lower() in clean_ex)
+            ]
+            if len(filtered) == len(cur_list):
+                continue
+            # Do not bump updated_at on inactive bindings: revocation ordering compares
+            # active/superseded timestamps for remaining consumers.
+            if int(br["is_active"] or 0) == 0:
+                conn.execute(
+                    "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                    (json.dumps(filtered), br["binding_id"]),
+                )
+                continue
+            conn.execute(
+                "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                (json.dumps(filtered), now, br["binding_id"]),
+            )
+            if (
+                str(br["owner_scope"] or "").strip().lower() != "ledger"
+                or str(br["accounting_role"] or "").strip().lower() not in ("bind", "archive")
+                or str(br["doc_owner_scope"] or "").strip().lower() != "ledger"
+                or str(br["doc_ledger_id"] or "").strip().lower() != lid
+                or str(br["doc_accounting_role"] or "").strip().lower() not in ("bind", "archive")
+                or account_id.lower().startswith("unmapped:")
+            ):
+                continue
+            removed = {
+                c.strip().lower()
+                for c in cur_list
+                if isinstance(c, str) and c.strip().lower() in clean_ex
+            }
+            scope_flag = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+            if scope_flag is None:
+                removed = set()
+            elif scope_flag == 1:
+                exp_set = {c.lower() for c in _parse_strict_consumers_json_raw(br["explicit_allowed_consumers_json"])}
+                removed &= exp_set
+            bumped_consumers.update(removed & clean_new)
+        bumped_consumers = {
+            c for c in bumped_consumers if self._ledger_allows_consumer(conn, lid, c)
+        }
+        if bumped_consumers:
+            self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=bumped_consumers)
+
+    @classmethod
+    def _effective_binding_consumers_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        account_id: str,
+        allowed_consumers: Iterable[str],
+        explicit_consumer_scope: Any = 0,
+        explicit_allowed_consumers_json: str | None = None,
+    ) -> list[str]:
+        """Return consumers effectively visible on a binding after explicit scope, account exclusions, and ledger/account grants."""
+        lid = (ledger_id or "").strip().lower()
+        clean_aid = str(account_id or "")
+        if not lid or not clean_aid or clean_aid.lower().startswith("unmapped:"):
+            return []
+        base = {
+            str(c).strip().lower()
+            for c in allowed_consumers
+            if isinstance(c, str) and "\x00" not in c and c.strip()
+        }
+        if not base:
+            return []
+        scope_flag = _parse_explicit_consumer_scope(explicit_consumer_scope)
+        if scope_flag is None:
+            return []
+        if scope_flag == 1:
+            base &= {c.lower() for c in _parse_strict_consumers_json_raw(explicit_allowed_consumers_json)}
+            if not base:
+                return []
+        excluded = cls._account_excluded_consumers_conn(conn, lid, clean_aid)
+        base -= excluded
+        if not base:
+            return []
+        arow = conn.execute(
+            "SELECT owner_scope, consumers_json FROM accounts WHERE ledger_id = ? AND account_id = ?",
+            (lid, clean_aid),
+        ).fetchone()
+        if arow is None or str(arow["owner_scope"] or "").strip().lower() != "ledger":
+            return []
+        return sorted(
+            c
+            for c in base
+            if cls._ledger_allows_consumer(conn, lid, c)
+            and cls._account_allows_consumer(arow["consumers_json"], c)
+        )
+
+    @classmethod
+    def _doc_subaccounts_state_json_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        document_id: str,
+    ) -> str:
+        lid = (ledger_id or "").strip().lower()
+        rows = conn.execute(
+            """
+            SELECT account_id, subaccount_id
+            FROM document_subaccounts
+            WHERE lower(trim(ledger_id)) = ? AND document_id = ?
+            ORDER BY account_id, subaccount_id
+            """,
+            (lid, document_id),
+        ).fetchall()
+        if not rows:
+            return ""
+        return json.dumps([[str(r[0]), str(r[1])] for r in rows], separators=(",", ":"))
+
+    @classmethod
+    def _doc_visible_consumers_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        document_id: str,
+    ) -> set[str]:
+        lid = (ledger_id or "").strip().lower()
+        if not lid or not document_id:
+            return set()
+        rows = conn.execute(
+            """
+            SELECT b.account_id,
+                   b.allowed_consumers_json,
+                   b.explicit_consumer_scope,
+                   b.explicit_allowed_consumers_json
+            FROM document_bindings b
+            JOIN documents d ON d.document_id = b.document_id
+            WHERE lower(trim(b.ledger_id)) = ?
+              AND b.document_id = ?
+              AND b.is_active = 1
+              AND lower(trim(COALESCE(b.owner_scope, ''))) = 'ledger'
+              AND lower(trim(COALESCE(b.accounting_role, ''))) IN ('bind', 'archive')
+              AND lower(trim(COALESCE(d.ledger_id, ''))) = lower(trim(b.ledger_id))
+              AND lower(trim(COALESCE(d.owner_scope, ''))) = 'ledger'
+              AND lower(trim(COALESCE(d.accounting_role, ''))) IN ('bind', 'archive')
+            """,
+            (lid, document_id),
+        ).fetchall()
+        out: set[str] = set()
+        for r in rows:
+            eff = cls._effective_binding_consumers_conn(
+                conn,
+                ledger_id=lid,
+                account_id=str(r["account_id"] or ""),
+                allowed_consumers=cls._parse_consumers_json(r["allowed_consumers_json"]),
+                explicit_consumer_scope=r["explicit_consumer_scope"],
+                explicit_allowed_consumers_json=r["explicit_allowed_consumers_json"],
+            )
+            out.update(eff)
+        return out
+
+    @staticmethod
+    def _doc_sub_meta_key(prefix: str, ledger_id: str, document_id: str) -> str:
+        return prefix + json.dumps(
+            [ledger_id.strip().lower(), str(document_id)],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _parse_doc_sub_meta_key(prefix: str, key: str) -> tuple[str, str] | None:
+        if not key.startswith(prefix):
+            return None
+        rest = key[len(prefix):]
+        if rest.startswith("["):
+            try:
+                parsed = json.loads(rest)
+                if isinstance(parsed, list) and len(parsed) == 2:
+                    return str(parsed[0]).strip().lower(), str(parsed[1])
+            except ValueError:
+                return None
+            return None
+        if ":" not in rest:
+            return None
+        lid, doc_id = rest.rsplit(":", 1)
+        return lid.strip().lower(), doc_id
+
+    @classmethod
+    def _reconcile_dirty_doc_subaccounts_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        bump: bool = True,
+    ) -> None:
+        dirty_rows = conn.execute(
+            "SELECT key FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%'"
+        ).fetchall()
+        if not dirty_rows:
+            return
+        bumped_by_lid: dict[str, set[str]] = {}
+        for dr in dirty_rows:
+            dkey = str(dr[0] or "")
+            parsed = cls._parse_doc_sub_meta_key("doc_sub_dirty:", dkey)
+            if parsed is None:
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (dkey,))
+                continue
+            lid, doc_id = parsed
+            snap_key = cls._doc_sub_meta_key("doc_sub_snap:", lid, doc_id)
+            legacy_snap_key = f"doc_sub_snap:{lid}:{doc_id}"
+            snap_row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?", (snap_key,)
+            ).fetchone()
+            if snap_row is None and legacy_snap_key != snap_key:
+                snap_row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = ?", (legacy_snap_key,)
+                ).fetchone()
+            old_state = str(snap_row[0] or "") if snap_row is not None else ""
+            new_state = cls._doc_subaccounts_state_json_conn(
+                conn, ledger_id=lid, document_id=doc_id
+            )
+            conn.execute("DELETE FROM schema_meta WHERE key = ?", (dkey,))
+            if legacy_snap_key != snap_key:
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (legacy_snap_key,))
+            if new_state != old_state:
+                if new_state:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                        (snap_key, new_state),
+                    )
+                else:
+                    conn.execute("DELETE FROM schema_meta WHERE key = ?", (snap_key,))
+                if bump:
+                    vis = cls._doc_visible_consumers_conn(conn, ledger_id=lid, document_id=doc_id)
+                    if vis:
+                        bumped_by_lid.setdefault(lid, set()).update(vis)
+            elif new_state:
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                    (snap_key, new_state),
+                )
+        if bump:
+            for lid, cons_set in bumped_by_lid.items():
+                cls._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=cons_set)
+
+    def _reconcile_dirty_doc_subaccounts_if_needed(self) -> None:
+        """Persist any pending document_subaccounts dirty markers so epochs stay monotonic."""
+        with closing(self._connect()) as conn:
+            has_dirty = conn.execute(
+                "SELECT 1 FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%' LIMIT 1"
+            ).fetchone()
+        if has_dirty is None:
+            return
+        with self._tx() as conn:
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
+
     def _upsert_account_conn(
         self,
         conn: sqlite3.Connection,
@@ -3648,7 +4967,10 @@ class LibraryStore:
         last_synced_at: str | None = None,
         now: str | None = None,
         insert_only: bool = False,
+        newly_excluded_consumers: Iterable[str] | None = None,
     ) -> AccountRecord:
+        if "\x00" in ledger_id or "\x00" in account_id:
+            raise ValueError("ledger_id and account_id must not contain NUL characters.")
         ts = now or utc_now_iso()
         lid = ledger_id.strip().lower()
         clean_account_class = validate_account_class(account_class or "other")
@@ -3665,16 +4987,44 @@ class LibraryStore:
             raise PermissionError(
                 f"Account scope {scope!r} is not allowed in ledger {lid!r} ({sorted(ledger_scopes)})."
             )
-        ledger_consumers = json.loads(ledger_row["consumers_json"])
+        ledger_consumers = self._parse_consumers_json_raw(ledger_row["consumers_json"])
+        consumers = _validate_consumer_values(consumers, label="account consumers")
+        newly_excluded_consumers = _validate_consumer_values(
+            newly_excluded_consumers, label="excluded consumers"
+        )
+        excluded_for_acct = self._account_excluded_consumers_conn(conn, lid, account_id)
         if consumers is None:
-            eff_consumers = ledger_consumers if scope in CONSUMER_READABLE_SCOPES else []
+            if scope in CONSUMER_READABLE_SCOPES:
+                eff_consumers = [
+                    c
+                    for c in ledger_consumers
+                    if isinstance(c, str)
+                    and "\x00" not in c
+                    and c.strip()
+                    and c.strip().lower() not in excluded_for_acct
+                ]
+            else:
+                eff_consumers = []
         else:
-            eff_consumers = [c.strip() for c in consumers if c and c.strip()]
-            disallowed = [c for c in eff_consumers if c not in ledger_consumers]
+            ledger_consumer_map = {
+                c.strip().lower(): c.strip()
+                for c in ledger_consumers
+                if isinstance(c, str) and "\x00" not in c and c.strip()
+            }
+            raw_consumers = [c.strip() for c in consumers if c and c.strip()]
+            disallowed = [c for c in raw_consumers if c.lower() not in ledger_consumer_map]
             if disallowed:
                 raise PermissionError(
                     f"Account consumers {disallowed!r} not allowed in ledger {lid!r}."
                 )
+            eff_consumers = []
+            seen_eff: set[str] = set()
+            for c in raw_consumers:
+                lc = c.lower()
+                if lc in excluded_for_acct or lc in seen_eff:
+                    continue
+                eff_consumers.append(ledger_consumer_map[lc])
+                seen_eff.add(lc)
         prev_acct = conn.execute(
             "SELECT * FROM accounts WHERE account_id = ?",
             (account_id,),
@@ -3682,25 +5032,28 @@ class LibraryStore:
         if insert_only and prev_acct is not None:
             raise AccountExistsError(account_id, existing=dict(prev_acct))
         dropped_consumers: set[str] = set()
+        added_consumers: set[str] = set()
+        old_cons: set[str] = set()
+        new_cons = {c.strip().lower() for c in eff_consumers if isinstance(c, str) and c.strip()}
         prev_lid = lid
+        prev_scope = scope
         if prev_acct is not None:
             prev_lid = str(prev_acct["ledger_id"] or lid).strip().lower()
-            try:
-                old_cons_raw = json.loads(prev_acct["consumers_json"] or "[]")
-            except ValueError:
-                old_cons_raw = []
-            old_cons = {c.strip().lower() for c in old_cons_raw if isinstance(c, str) and c.strip()}
-            new_cons = {c.strip().lower() for c in eff_consumers if isinstance(c, str) and c.strip()}
+            prev_scope = str(prev_acct["owner_scope"] or scope).strip().lower()
+            old_cons = set(self._parse_consumers_json(prev_acct["consumers_json"]))
             dropped_consumers = old_cons - new_cons
+            added_consumers = new_cons - old_cons
+        else:
+            added_consumers = set(new_cons)
         consumers_json = json.dumps(eff_consumers)
         conn.execute(
             """
             INSERT INTO accounts (
                 account_id, ledger_id, institution, display_name, account_class, status, opened_on, closed_on,
                 owner_scope, owner_person, created_by, channel, secondary_channel, acquisition_cadence, close_cadence,
-                lag_months, between_statements, consumers_json, currency, provider, fetch_profile_json,
-                last_synced_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                lag_months, between_statements, consumers_json, consumer_grant_write_ver, currency, provider,
+                fetch_profile_json, last_synced_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id) DO UPDATE SET
                 ledger_id = excluded.ledger_id,
                 institution = excluded.institution,
@@ -3718,6 +5071,7 @@ class LibraryStore:
                 lag_months = excluded.lag_months,
                 between_statements = excluded.between_statements,
                 consumers_json = excluded.consumers_json,
+                consumer_grant_write_ver = COALESCE(accounts.consumer_grant_write_ver, 0) + 1,
                 currency = excluded.currency,
                 provider = excluded.provider,
                 fetch_profile_json = CASE WHEN ? THEN excluded.fetch_profile_json ELSE accounts.fetch_profile_json END,
@@ -3753,14 +5107,42 @@ class LibraryStore:
                 1 if fetch_profile_explicit else 0,
             ),
         )
-        if dropped_consumers:
+        ledger_is_connected_ws_acl = (
+            str(ledger_row["required_group"] or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+            and str(ledger_row["status"] or "").strip().lower() == "active"
+            and any(
+                isinstance(c, str) and c.strip().lower() == WORKSPACES_CONSUMER
+                for c in ledger_consumers
+            )
+        )
+        consumers_to_strip = dropped_consumers | excluded_for_acct
+        newly_ex_set = {
+            str(c or "").strip().lower()
+            for c in (newly_excluded_consumers or ())
+            if str(c or "").strip()
+        }
+        prev_excluded = (
+            self._account_excluded_consumers_conn(conn, prev_lid, account_id)
+            if prev_acct is not None and prev_lid != lid
+            else (excluded_for_acct - newly_ex_set)
+        )
+        stripped_active_by_lid: dict[str, set[str]] = {}
+        if consumers_to_strip:
+            target_lids = (prev_lid,) if prev_lid == lid else (prev_lid, lid)
+            lid_ph = ",".join("?" for _ in target_lids)
             bnd_rows = conn.execute(
-                """
-                SELECT binding_id, allowed_consumers_json, is_active, superseded_by
-                FROM document_bindings
-                WHERE ledger_id = ? AND account_id = ?
+                f"""
+                SELECT b.binding_id, b.ledger_id, b.owner_scope, b.accounting_role,
+                       b.allowed_consumers_json, b.is_active, b.superseded_by,
+                       b.explicit_consumer_scope,
+                       b.explicit_allowed_consumers_json,
+                       d.ledger_id AS doc_ledger_id, d.owner_scope AS doc_owner_scope,
+                       d.accounting_role AS doc_accounting_role
+                FROM document_bindings b
+                LEFT JOIN documents d ON d.document_id = b.document_id
+                WHERE b.ledger_id IN ({lid_ph}) AND b.account_id = ?
                 """,
-                (prev_lid, account_id),
+                (*target_lids, account_id),
             ).fetchall()
             for br in bnd_rows:
                 try:
@@ -3772,15 +5154,13 @@ class LibraryStore:
                 filtered = [
                     c
                     for c in cur_list
-                    if not (isinstance(c, str) and c.strip().lower() in dropped_consumers)
+                    if not (isinstance(c, str) and c.strip().lower() in consumers_to_strip)
                 ]
                 if len(filtered) != len(cur_list):
-                    # Do not bump updated_at on dead (inactive, non-superseded) bindings:
+                    # Do not bump updated_at on ANY inactive (dead or superseded) bindings:
                     # the "revoked later" predicate compares b_rev.updated_at against superseded
-                    # bindings, so bumping a dead row would falsely mark an earlier superseded
-                    # document as revoked for remaining consumers.
-                    is_dead_row = int(br["is_active"] or 0) == 0 and br["superseded_by"] is None
-                    if is_dead_row:
+                    # bindings, so bumping either row corrupts revocation ordering for remaining consumers.
+                    if int(br["is_active"] or 0) == 0:
                         conn.execute(
                             "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
                             (json.dumps(filtered), br["binding_id"]),
@@ -3790,6 +5170,82 @@ class LibraryStore:
                             "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
                             (json.dumps(filtered), ts, br["binding_id"]),
                         )
+                        b_lid = str(br["ledger_id"] or "").strip().lower()
+                        if (
+                            prev_scope in CONSUMER_READABLE_SCOPES
+                            and not account_id.lower().startswith("unmapped:")
+                            and str(br["owner_scope"] or "").strip().lower() == "ledger"
+                            and str(br["accounting_role"] or "").strip().lower() in ("bind", "archive")
+                            and str(br["doc_owner_scope"] or "").strip().lower() == "ledger"
+                            and str(br["doc_ledger_id"] or "").strip().lower() == b_lid
+                            and str(br["doc_accounting_role"] or "").strip().lower() in ("bind", "archive")
+                        ):
+                            removed_c = {
+                                c.strip().lower()
+                                for c in cur_list
+                                if isinstance(c, str) and c.strip().lower() in dropped_consumers
+                            }
+                            scope_flag = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+                            if scope_flag is None:
+                                removed_c = set()
+                            elif scope_flag == 1:
+                                removed_c &= {
+                                    c.lower()
+                                    for c in _parse_strict_consumers_json_raw(br["explicit_allowed_consumers_json"])
+                                }
+                            if WORKSPACES_CONSUMER in removed_c and not (
+                                b_lid == prev_lid
+                                and prev_scope in CONSUMER_READABLE_SCOPES
+                                and WORKSPACES_CONSUMER in (old_cons - prev_excluded)
+                            ):
+                                removed_c.discard(WORKSPACES_CONSUMER)
+                            if removed_c:
+                                stripped_active_by_lid.setdefault(b_lid, set()).update(removed_c)
+        bump_lid_consumers: set[str] = set()
+        if not account_id.lower().startswith("unmapped:"):
+            if prev_acct is None:
+                if scope in CONSUMER_READABLE_SCOPES:
+                    bump_lid_consumers.update(new_cons)
+            elif prev_lid == lid:
+                if prev_scope == scope:
+                    if scope in CONSUMER_READABLE_SCOPES:
+                        bump_lid_consumers.update(added_consumers | (dropped_consumers - prev_excluded))
+                else:
+                    if scope in CONSUMER_READABLE_SCOPES:
+                        bump_lid_consumers.update(new_cons)
+                    if prev_scope in CONSUMER_READABLE_SCOPES:
+                        bump_lid_consumers.update(old_cons - prev_excluded)
+            else:
+                # Cross-ledger move: destination ledger only changes for consumers effectively
+                # granted in destination after the move; dropped grants belong to prev_lid below.
+                if scope in CONSUMER_READABLE_SCOPES:
+                    bump_lid_consumers.update(new_cons)
+            bump_lid_consumers.update(stripped_active_by_lid.get(lid, set()))
+        bump_lid_consumers = {
+            c for c in bump_lid_consumers if self._ledger_allows_consumer(conn, lid, c)
+        }
+        if WORKSPACES_CONSUMER in bump_lid_consumers and not ledger_is_connected_ws_acl:
+            bump_lid_consumers.discard(WORKSPACES_CONSUMER)
+        if bump_lid_consumers:
+            self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=bump_lid_consumers)
+        if prev_acct is not None and prev_lid != lid:
+            if prev_excluded:
+                self._strip_excluded_binding_consumers_conn(
+                    conn,
+                    ledger_id=prev_lid,
+                    account_id=account_id,
+                    excluded_consumers=prev_excluded,
+                    newly_excluded_consumers=set(),
+                    now=ts,
+                )
+            prev_bump: set[str] = set()
+            if prev_scope in CONSUMER_READABLE_SCOPES and not account_id.lower().startswith("unmapped:"):
+                prev_bump = (old_cons - prev_excluded) | stripped_active_by_lid.get(prev_lid, set())
+                prev_bump = {
+                    c for c in prev_bump if self._ledger_allows_consumer(conn, prev_lid, c)
+                }
+            if prev_bump:
+                self._bump_consumer_grant_epoch_conn(conn, ledger_id=prev_lid, consumers=prev_bump)
         return AccountRecord(
             account_id=account_id,
             ledger_id=lid,
@@ -3937,6 +5393,7 @@ class LibraryStore:
         ingest_run_id: str | None = None,
         ensure_ingest_run: bool = False,
         allowed_consumers: Iterable[str] | None = None,
+        fallback_consumers: Iterable[str] | None = None,
         source_allowed_scopes: Iterable[str] | None = None,
         unpack_zip: bool = True,
         require_active_synci_connection_id: str | None = None,
@@ -3954,6 +5411,8 @@ class LibraryStore:
         scope = _normalize_scope(owner_scope)
         lid = ledger_id.strip().lower()
         role = accounting_role.strip().lower()
+        allowed_consumers = _validate_consumer_values(allowed_consumers, label="allowed_consumers")
+        fallback_consumers = _validate_consumer_values(fallback_consumers, label="fallback_consumers")
         if role not in VALID_ACCOUNTING_ROLES:
             raise ValueError(f"Invalid accounting_role: {accounting_role!r}")
 
@@ -4130,6 +5589,7 @@ class LibraryStore:
                 parent_sha256=parent_sha256,
                 ingest_run_id=effective_ingest_run_id,
                 allowed_consumers=allowed_consumers,
+                fallback_consumers=fallback_consumers,
                 superseded_doc_ids_out=superseded_parent_ids,
                 deferred_cas_writes=pending_cas_writes,
             )
@@ -4160,6 +5620,7 @@ class LibraryStore:
                     parent_sha256=parent_doc.source_sha256,
                     ingest_run_id=effective_ingest_run_id,
                     allowed_consumers=allowed_consumers,
+                    fallback_consumers=fallback_consumers,
                     deferred_cas_writes=pending_cas_writes,
                 )
                 reused_or_new_child_ids.add(child_doc.document_id)
@@ -4178,7 +5639,12 @@ class LibraryStore:
                         continue
                     old_child_bindings = conn.execute(
                         """
-                        SELECT b.binding_id, b.source_sha256, d.document_id
+                        SELECT b.binding_id, b.ledger_id, b.account_id, b.source_sha256, b.owner_scope,
+                               b.accounting_role, b.allowed_consumers_json,
+                               b.explicit_consumer_scope,
+                               b.explicit_allowed_consumers_json, d.document_id,
+                               d.ledger_id AS doc_ledger_id, d.owner_scope AS doc_owner_scope,
+                               d.accounting_role AS doc_accounting_role
                         FROM document_bindings b
                         JOIN documents d ON d.document_id = b.document_id
                         WHERE d.parent_document_id = ?
@@ -4203,10 +5669,35 @@ class LibraryStore:
                             allow_force=False,
                             now=cascade_ts,
                         ):
+                            cascade_consumers: set[str] = set()
                             for cb in to_cascade:
                                 conn.execute(
                                     "UPDATE document_bindings SET is_active = 0, superseded_by = ?, updated_at = ? WHERE binding_id = ?",
                                     (parent_doc.document_id, cascade_ts, cb["binding_id"]),
+                                )
+                                if (
+                                    str(cb["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                                    and str(cb["accounting_role"] or "") in ("bind", "archive")
+                                    and str(cb["doc_owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                                    and str(cb["doc_ledger_id"] or "").strip().lower() == str(cb["ledger_id"] or "").strip().lower()
+                                    and str(cb["doc_accounting_role"] or "") in ("bind", "archive")
+                                    and not str(cb["account_id"] or "").lower().startswith("unmapped:")
+                                ):
+                                    cascade_consumers.update(
+                                        self._effective_binding_consumers_conn(
+                                            conn,
+                                            ledger_id=lid,
+                                            account_id=str(cb["account_id"] or ""),
+                                            allowed_consumers=self._parse_consumers_json(
+                                                cb["allowed_consumers_json"]
+                                            ),
+                                            explicit_consumer_scope=cb["explicit_consumer_scope"],
+                                            explicit_allowed_consumers_json=cb["explicit_allowed_consumers_json"],
+                                        )
+                                    )
+                            if cascade_consumers:
+                                self._bump_consumer_grant_epoch_conn(
+                                    conn, ledger_id=lid, consumers=cascade_consumers
                                 )
 
             # Persist durable CAS blobs only after all transactional authorization, route, trash, and
@@ -4336,6 +5827,7 @@ class LibraryStore:
         parent_sha256: str | None,
         ingest_run_id: str | None,
         allowed_consumers: Iterable[str] | None,
+        fallback_consumers: Iterable[str] | None = None,
         superseded_doc_ids_out: list[str] | None = None,
         deferred_cas_writes: list[tuple[str, bytes]] | None = None,
     ) -> tuple[DocumentRecord, bool, bool]:
@@ -4358,7 +5850,7 @@ class LibraryStore:
         if True:
             ledger_row = self._get_ledger_row(conn, lid)
             ledger_scopes = set(json.loads(ledger_row["allowed_scopes_json"]))
-            ledger_consumers = json.loads(ledger_row["consumers_json"])
+            ledger_consumers = self._parse_consumers_json_raw(ledger_row["consumers_json"])
             if scope not in ledger_scopes:
                 raise PermissionError(
                     f"Document scope {scope!r} is not allowed in ledger {lid!r} ({sorted(ledger_scopes)})."
@@ -4388,20 +5880,103 @@ class LibraryStore:
                     )
                     if not allowed:
                         raise PermissionError(f"Account {account_id!r} is not accessible to {uploader!r}.")
-                acct_consumers = json.loads(acct_row["consumers_json"])
+                acct_consumers = self._parse_consumers_json_raw(acct_row["consumers_json"])
+                acct_excluded = self._account_excluded_consumers_conn(conn, lid, account_id)
             else:
-                acct_consumers = ledger_consumers if scope in CONSUMER_READABLE_SCOPES else []
+                acct_excluded = self._account_excluded_consumers_conn(conn, lid, account_id)
+                acct_consumers = (
+                    [
+                        c.strip()
+                        for c in ledger_consumers
+                        if isinstance(c, str)
+                        and "\x00" not in c
+                        and c.strip()
+                        and c.strip().lower() not in acct_excluded
+                    ]
+                    if scope in CONSUMER_READABLE_SCOPES
+                    else []
+                )
 
-            # Compute binding's allowed_consumers: NEVER grant internal consumers to private_unscoped or restricted.
+            # Compute binding's allowed_consumers: NEVER grant internal consumers to private_unscoped or restricted,
+            # and ALWAYS honor persisted per-account consumer exclusions.
+            ledger_consumer_map = {
+                c.strip().lower(): c.strip()
+                for c in ledger_consumers
+                if isinstance(c, str) and "\x00" not in c and c.strip()
+            }
+            allowed_consumers = _validate_consumer_values(allowed_consumers, label="allowed_consumers")
+            fallback_consumers = _validate_consumer_values(fallback_consumers, label="fallback_consumers")
             if scope not in CONSUMER_READABLE_SCOPES:
                 eff_consumers: list[str] = []
+                if allowed_consumers is not None:
+                    raw_eff = [c.strip() for c in allowed_consumers if c and c.strip()]
+                    disallowed = [c for c in raw_eff if c.lower() not in ledger_consumer_map]
+                    if disallowed:
+                        raise PermissionError(f"Consumers {disallowed!r} not allowed in ledger {lid!r}.")
+                    explicit_consumers: list[str] = []
+                    seen_c: set[str] = set()
+                    for c in raw_eff:
+                        lc = c.lower()
+                        if lc in seen_c:
+                            continue
+                        seen_c.add(lc)
+                        explicit_consumers.append(ledger_consumer_map[lc])
+                    # Automatic private quarantine (`unmapped:*` with role `unmapped` and empty
+                    # allowlist) isolates unmatched files while quarantined without recording
+                    # deliberate per-document withholding that would block future reclassification.
+                    if (
+                        not explicit_consumers
+                        and str(account_id or "").strip().lower().startswith("unmapped:")
+                        and str(effective_role or "").strip().lower() == "unmapped"
+                    ):
+                        eff_explicit_consumer_scope = 0
+                        eff_explicit_allowed_json: str | None = None
+                    else:
+                        eff_explicit_consumer_scope = 1
+                        eff_explicit_allowed_json = json.dumps(explicit_consumers)
+                else:
+                    eff_explicit_consumer_scope = 0
+                    eff_explicit_allowed_json = None
             elif allowed_consumers is not None:
-                eff_consumers = [c.strip() for c in allowed_consumers if c and c.strip()]
-                disallowed = [c for c in eff_consumers if c not in ledger_consumers]
+                raw_eff = [c.strip() for c in allowed_consumers if c and c.strip()]
+                disallowed = [c for c in raw_eff if c.lower() not in ledger_consumer_map]
                 if disallowed:
                     raise PermissionError(f"Consumers {disallowed!r} not allowed in ledger {lid!r}.")
+                explicit_consumers: list[str] = []
+                eff_consumers = []
+                seen_c: set[str] = set()
+                for c in raw_eff:
+                    lc = c.lower()
+                    if lc in seen_c:
+                        continue
+                    seen_c.add(lc)
+                    canon = ledger_consumer_map[lc]
+                    explicit_consumers.append(canon)
+                    if lc not in acct_excluded:
+                        eff_consumers.append(canon)
+                eff_explicit_consumer_scope = 1
+                eff_explicit_allowed_json = json.dumps(explicit_consumers)
             else:
-                eff_consumers = list(acct_consumers)
+                if acct_row is not None:
+                    base_consumers = [
+                        c.strip() for c in acct_consumers if isinstance(c, str) and "\x00" not in c and c.strip()
+                    ]
+                elif fallback_consumers is not None:
+                    base_consumers = [
+                        ledger_consumer_map[c.strip().lower()]
+                        for c in fallback_consumers
+                        if c and "\x00" not in c and c.strip() and c.strip().lower() in ledger_consumer_map
+                    ]
+                else:
+                    base_consumers = [
+                        c.strip() for c in acct_consumers if isinstance(c, str) and "\x00" not in c and c.strip()
+                    ]
+                if acct_excluded:
+                    eff_consumers = [c for c in base_consumers if c.strip().lower() not in acct_excluded]
+                else:
+                    eff_consumers = base_consumers
+                eff_explicit_consumer_scope = 0
+                eff_explicit_allowed_json = None
 
             # Defer durable CAS writes until after trash/authorization/pin checks succeed (flushed
             # inside the same BEGIN IMMEDIATE transaction before commit so concurrent GC cannot race).
@@ -4661,6 +6236,41 @@ class LibraryStore:
                             "UPDATE document_bindings SET updated_at = ? WHERE document_id = ? AND is_active = 1",
                             (now, existing_doc_id),
                         )
+                        if any(k in changed_fields for k in ("period_start", "period_end", "period_label")):
+                            if (
+                                str(existing["owner_scope"] or "").strip().lower() in CONSUMER_READABLE_SCOPES
+                                and str(existing["accounting_role"] or "").strip().lower() in ("bind", "archive")
+                            ):
+                                dup_bnds = conn.execute(
+                                    """
+                                    SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                                           b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                                    FROM document_bindings b
+                                    JOIN documents d ON d.document_id = b.document_id
+                                    WHERE b.document_id = ? AND b.is_active = 1 AND b.owner_scope = 'ledger'
+                                      AND d.owner_scope = 'ledger'
+                                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                                      AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                                      AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                                    """,
+                                    (existing_doc_id,),
+                                ).fetchall()
+                                for db_row in dup_bnds:
+                                    db_cons = self._effective_binding_consumers_conn(
+                                        conn,
+                                        ledger_id=str(db_row["ledger_id"]),
+                                        account_id=str(db_row["account_id"] or ""),
+                                        allowed_consumers=self._parse_consumers_json(db_row["allowed_consumers_json"]),
+                                        explicit_consumer_scope=db_row["explicit_consumer_scope"],
+                                        explicit_allowed_consumers_json=db_row["explicit_allowed_consumers_json"],
+                                    )
+                                    if db_cons:
+                                        self._bump_consumer_grant_epoch_conn(
+                                            conn,
+                                            ledger_id=str(db_row["ledger_id"]),
+                                            consumers=db_cons,
+                                        )
                         existing = conn.execute(
                             "SELECT * FROM documents WHERE document_id = ?",
                             (existing_doc_id,),
@@ -4673,7 +6283,13 @@ class LibraryStore:
             if not account_id.lower().startswith("unmapped:"):
                 quarantined = conn.execute(
                     """
-                    SELECT d.*, b.binding_id AS cur_binding_id FROM documents d
+                    SELECT d.*,
+                           b.binding_id AS cur_binding_id,
+                           b.owner_scope AS cur_owner_scope,
+                           b.allowed_consumers_json AS cur_allowed_consumers_json,
+                           b.explicit_consumer_scope AS cur_explicit_consumer_scope,
+                           b.explicit_allowed_consumers_json AS cur_explicit_allowed_consumers_json
+                    FROM documents d
                     JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                     WHERE b.ledger_id = ? AND b.source_sha256 = ?
                       AND b.account_id LIKE 'unmapped:%'
@@ -4805,6 +6421,41 @@ class LibraryStore:
                     promoted_legacy_vault_path = (
                         (legacy_vault_path or "") if q_widening else (legacy_vault_path or quarantined["legacy_vault_path"])
                     )
+                    promo_consumers = list(eff_consumers)
+                    promo_explicit_scope = eff_explicit_consumer_scope
+                    promo_explicit_allowed_json = eff_explicit_allowed_json
+                    q_exp_scope = _parse_explicit_consumer_scope(quarantined["cur_explicit_consumer_scope"])
+                    if allowed_consumers is None and q_exp_scope is None:
+                        promo_consumers = []
+                        promo_explicit_scope = 1
+                        promo_explicit_allowed_json = "[]"
+                    elif allowed_consumers is None and q_exp_scope == 1:
+                        parsed_q_exp = _parse_strict_consumers_json_raw(
+                            quarantined["cur_explicit_allowed_consumers_json"]
+                        )
+                        dest_eff_map = {c.lower(): c for c in eff_consumers}
+                        q_explicit_canon: list[str] = []
+                        promo_consumers = []
+                        seen_q: set[str] = set()
+                        for qc in parsed_q_exp:
+                            qlc = qc.lower()
+                            if qlc in seen_q:
+                                continue
+                            seen_q.add(qlc)
+                            # Preserve explicit consumer grants across disconnected quarantine
+                            # promotions (using canonical ledger spelling when connected).
+                            q_explicit_canon.append(ledger_consumer_map.get(qlc, qc))
+                            if scope in CONSUMER_READABLE_SCOPES and qlc in dest_eff_map:
+                                promo_consumers.append(dest_eff_map[qlc])
+                        promo_explicit_scope = 1
+                        promo_explicit_allowed_json = json.dumps(q_explicit_canon)
+                    elif (
+                        allowed_consumers is None
+                        and not _is_strict_consumers_json_raw(quarantined["cur_allowed_consumers_json"])
+                    ):
+                        promo_consumers = []
+                        promo_explicit_scope = 1
+                        promo_explicit_allowed_json = "[]"
                     with self._guard_consumer_pins_conn(
                         conn,
                         sha256s=[sha256],
@@ -4822,8 +6473,10 @@ class LibraryStore:
                             INSERT INTO document_bindings (
                                 binding_id, document_id, ledger_id, account_id, source_sha256,
                                 owner_scope, uploaded_by, accounting_role, allowed_consumers_json,
+                                explicit_consumer_scope, explicit_allowed_consumers_json,
+                                consumer_scope_write_ver,
                                 ingest_run_id, is_active, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)
                             """,
                             (
                                 new_binding_id,
@@ -4834,12 +6487,34 @@ class LibraryStore:
                                 scope,
                                 uploader,
                                 role,
-                                json.dumps(eff_consumers),
+                                json.dumps(promo_consumers),
+                                promo_explicit_scope,
+                                promo_explicit_allowed_json,
                                 promoted_ingest_run_id,
                                 now,
                                 now,
                             ),
                         )
+                        promo_bump_consumers: set[str] = set()
+                        if (
+                            scope in CONSUMER_READABLE_SCOPES
+                            and role in ("bind", "archive")
+                            and not account_id.lower().startswith("unmapped:")
+                        ):
+                            promo_bump_consumers.update(
+                                self._effective_binding_consumers_conn(
+                                    conn,
+                                    ledger_id=lid,
+                                    account_id=account_id,
+                                    allowed_consumers=promo_consumers,
+                                    explicit_consumer_scope=promo_explicit_scope,
+                                    explicit_allowed_consumers_json=promo_explicit_allowed_json,
+                                )
+                            )
+                        if promo_bump_consumers:
+                            self._bump_consumer_grant_epoch_conn(
+                                conn, ledger_id=lid, consumers=promo_bump_consumers
+                            )
                         merged_q_prov = _merge_provenance(json.dumps(q_prov_base, sort_keys=True), prov_dict)
                         conn.execute(
                             """
@@ -4932,7 +6607,9 @@ class LibraryStore:
             # or stale A replay guard). Queries by slot instead of a deterministic document_id.
             sup_bnd = conn.execute(
                 """
-                SELECT b.rowid, b.binding_id, b.document_id, b.superseded_by, b.updated_at
+                SELECT b.rowid, b.binding_id, b.document_id, b.superseded_by, b.updated_at,
+                       b.allowed_consumers_json, b.explicit_consumer_scope,
+                       b.explicit_allowed_consumers_json
                 FROM document_bindings b
                 WHERE b.ledger_id = ? AND b.account_id = ? AND b.source_sha256 = ? AND b.owner_scope = ?
                   AND (b.owner_scope != 'private' OR b.uploaded_by = ?)
@@ -5045,6 +6722,30 @@ class LibraryStore:
                         (sup_doc_id,),
                     ).fetchone()
                     if can_reactivate and existing_sup_doc is not None:
+                        reactivate_consumers = list(eff_consumers)
+                        reactivate_explicit_scope = eff_explicit_consumer_scope
+                        reactivate_explicit_allowed_json = eff_explicit_allowed_json
+                        sup_exp_scope = _parse_explicit_consumer_scope(sup_bnd["explicit_consumer_scope"])
+                        if allowed_consumers is None and sup_exp_scope is None:
+                            reactivate_consumers = []
+                            reactivate_explicit_scope = 1
+                            reactivate_explicit_allowed_json = "[]"
+                        elif allowed_consumers is None and sup_exp_scope == 1:
+                            prev_allowed_list = _parse_strict_consumers_json_raw(
+                                sup_bnd["explicit_allowed_consumers_json"]
+                            )
+                            prev_allowed_set = {c.lower() for c in prev_allowed_list}
+                            reactivate_consumers = [
+                                c for c in eff_consumers if c.strip().lower() in prev_allowed_set
+                            ]
+                            reactivate_explicit_scope = 1
+                            reactivate_explicit_allowed_json = json.dumps(prev_allowed_list)
+                        elif allowed_consumers is None and not _is_strict_consumers_json_raw(
+                            sup_bnd["allowed_consumers_json"]
+                        ):
+                            reactivate_consumers = []
+                            reactivate_explicit_scope = 1
+                            reactivate_explicit_allowed_json = "[]"
                         with self._guard_consumer_pins_conn(
                             conn,
                             sha256s=[sha256],
@@ -5056,11 +6757,76 @@ class LibraryStore:
                                 """
                                 UPDATE document_bindings
                                 SET is_active = 1, superseded_by = NULL, accounting_role = ?,
-                                    allowed_consumers_json = ?, updated_at = ?
+                                    allowed_consumers_json = ?, explicit_consumer_scope = ?,
+                                    explicit_allowed_consumers_json = ?,
+                                    consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1,
+                                    updated_at = ?
                                 WHERE binding_id = ?
                                 """,
-                                (role, json.dumps(eff_consumers), now, sup_bnd["binding_id"]),
+                                (
+                                    role,
+                                    json.dumps(reactivate_consumers),
+                                    reactivate_explicit_scope,
+                                    reactivate_explicit_allowed_json,
+                                    now,
+                                    sup_bnd["binding_id"],
+                                ),
                             )
+                            reactivate_bump_consumers: set[str] = set()
+                            if (
+                                scope in CONSUMER_READABLE_SCOPES
+                                and role in ("bind", "archive")
+                                and not account_id.lower().startswith("unmapped:")
+                            ):
+                                reactivate_bump_consumers.update(
+                                    self._effective_binding_consumers_conn(
+                                        conn,
+                                        ledger_id=lid,
+                                        account_id=account_id,
+                                        allowed_consumers=reactivate_consumers,
+                                        explicit_consumer_scope=reactivate_explicit_scope,
+                                        explicit_allowed_consumers_json=reactivate_explicit_allowed_json,
+                                    )
+                                )
+                            if superseded_doc_ids_out:
+                                sup_ph = ",".join("?" for _ in superseded_doc_ids_out)
+                                sup_rows = conn.execute(
+                                    f"""
+                                    SELECT b.account_id, b.allowed_consumers_json,
+                                           b.explicit_consumer_scope,
+                                           b.explicit_allowed_consumers_json
+                                    FROM document_bindings b
+                                    JOIN documents d ON d.document_id = b.document_id
+                                    WHERE b.ledger_id = ?
+                                      AND b.owner_scope = 'ledger'
+                                      AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                                      AND d.owner_scope = 'ledger'
+                                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                                      AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                                      AND b.document_id IN ({sup_ph})
+                                    """,
+                                    (lid, *superseded_doc_ids_out),
+                                ).fetchall()
+                                for sr in sup_rows:
+                                    reactivate_bump_consumers.update(
+                                        self._effective_binding_consumers_conn(
+                                            conn,
+                                            ledger_id=lid,
+                                            account_id=str(sr["account_id"] or ""),
+                                            allowed_consumers=self._parse_consumers_json(
+                                                sr["allowed_consumers_json"]
+                                            ),
+                                            explicit_consumer_scope=sr["explicit_consumer_scope"],
+                                            explicit_allowed_consumers_json=sr["explicit_allowed_consumers_json"],
+                                        )
+                                    )
+                            if reactivate_bump_consumers:
+                                self._bump_consumer_grant_epoch_conn(
+                                    conn,
+                                    ledger_id=lid,
+                                    consumers=reactivate_bump_consumers,
+                                )
                             conn.execute(
                                 """
                                 UPDATE documents
@@ -5317,8 +7083,10 @@ class LibraryStore:
                 INSERT INTO document_bindings (
                     binding_id, document_id, ledger_id, account_id, source_sha256,
                     owner_scope, uploaded_by, accounting_role, allowed_consumers_json,
+                    explicit_consumer_scope, explicit_allowed_consumers_json,
+                    consumer_scope_write_ver,
                     ingest_run_id, is_active, superseded_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 """,
                 (
                     binding_id,
@@ -5330,6 +7098,8 @@ class LibraryStore:
                     uploader,
                     effective_role,
                     json.dumps(eff_consumers),
+                    eff_explicit_consumer_scope,
+                    eff_explicit_allowed_json,
                     ingest_run_id,
                     0 if stale_superseder_id is not None else 1,
                     stale_superseder_id,
@@ -5337,6 +7107,56 @@ class LibraryStore:
                     now,
                 ),
             )
+            ingest_bump_consumers: set[str] = set()
+            if (
+                stale_superseder_id is None
+                and scope in CONSUMER_READABLE_SCOPES
+                and effective_role in ("bind", "archive")
+                and not account_id.lower().startswith("unmapped:")
+            ):
+                ingest_bump_consumers.update(
+                    self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=lid,
+                        account_id=account_id,
+                        allowed_consumers=self._parse_consumers_json(eff_consumers),
+                        explicit_consumer_scope=eff_explicit_consumer_scope,
+                        explicit_allowed_consumers_json=eff_explicit_allowed_json,
+                    )
+                )
+            if superseded_doc_ids_out:
+                sup_ph = ",".join("?" for _ in superseded_doc_ids_out)
+                sup_rows = conn.execute(
+                    f"""
+                    SELECT b.account_id, b.allowed_consumers_json,
+                           b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                    FROM document_bindings b
+                    JOIN documents d ON d.document_id = b.document_id
+                    WHERE b.ledger_id = ? AND b.owner_scope = 'ledger'
+                      AND d.owner_scope = 'ledger'
+                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                      AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                      AND b.document_id IN ({sup_ph})
+                    """,
+                    (lid, *superseded_doc_ids_out),
+                ).fetchall()
+                for sr in sup_rows:
+                    ingest_bump_consumers.update(
+                        self._effective_binding_consumers_conn(
+                            conn,
+                            ledger_id=lid,
+                            account_id=str(sr["account_id"] or ""),
+                            allowed_consumers=self._parse_consumers_json(sr["allowed_consumers_json"]),
+                            explicit_consumer_scope=sr["explicit_consumer_scope"],
+                            explicit_allowed_consumers_json=sr["explicit_allowed_consumers_json"],
+                        )
+                    )
+            if ingest_bump_consumers:
+                self._bump_consumer_grant_epoch_conn(
+                    conn, ledger_id=lid, consumers=ingest_bump_consumers
+                )
             if legacy_vault_path:
                 self._upsert_path_alias_conn(
                     conn,
@@ -5623,7 +7443,7 @@ class LibraryStore:
 
             ledger_row = self._get_ledger_row(conn, new_ledger)
             ledger_scopes = set(json.loads(ledger_row["allowed_scopes_json"]))
-            ledger_consumers = json.loads(ledger_row["consumers_json"])
+            ledger_consumers = self._parse_consumers_json_raw(ledger_row["consumers_json"])
             if new_scope not in ledger_scopes:
                 raise PermissionError(f"Scope {new_scope!r} not allowed in ledger {new_ledger!r}.")
 
@@ -5741,15 +7561,178 @@ class LibraryStore:
             else:
                 new_uploaded_by = doc_row["uploaded_by"]
 
+            cur_bnd_row = conn.execute(
+                """
+                SELECT allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json
+                FROM document_bindings
+                WHERE document_id = ? AND is_active = 1
+                LIMIT 1
+                """,
+                (document_id,),
+            ).fetchone()
+            if cur_bnd_row is None:
+                cur_bnd_row = conn.execute(
+                    """
+                    SELECT allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json
+                    FROM document_bindings
+                    WHERE document_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (document_id,),
+                ).fetchone()
+            cur_allowed_list: list[str] = []
+            cur_explicit_list: list[str] = []
+            cur_explicit_scope = 0
+            cur_allowed_malformed = False
+            if cur_bnd_row is not None:
+                cur_allowed_malformed = not _is_strict_consumers_json_raw(
+                    cur_bnd_row["allowed_consumers_json"]
+                )
+                cur_allowed_list = _parse_strict_consumers_json_raw(
+                    cur_bnd_row["allowed_consumers_json"]
+                )
+                parsed_cur_exp = _parse_explicit_consumer_scope(cur_bnd_row["explicit_consumer_scope"])
+                if parsed_cur_exp is None:
+                    cur_allowed_malformed = True
+                    cur_explicit_scope = 1
+                    cur_explicit_list = []
+                elif parsed_cur_exp == 1:
+                    cur_explicit_scope = 1
+                    cur_explicit_list = _parse_strict_consumers_json_raw(
+                        cur_bnd_row["explicit_allowed_consumers_json"]
+                    )
+                else:
+                    cur_explicit_scope = 0
+            same_container = (
+                new_ledger == doc_row["ledger_id"]
+                and new_account == doc_row["account_id"]
+                and new_scope == cur_scope
+                and new_role == str(doc_row["accounting_role"] or "").strip().lower()
+            )
+            allowed_consumers = _validate_consumer_values(allowed_consumers, label="allowed_consumers")
+            target_excluded = self._account_excluded_consumers_conn(conn, new_ledger, new_account)
+            ledger_consumer_map = {
+                c.strip().lower(): c.strip()
+                for c in ledger_consumers
+                if isinstance(c, str) and "\x00" not in c and c.strip()
+            }
+            base_acct_consumers = self._parse_consumers_json_raw(acct_row["consumers_json"])
+            dest_acct_consumer_map = {
+                c.strip().lower(): ledger_consumer_map[c.strip().lower()]
+                for c in base_acct_consumers
+                if isinstance(c, str)
+                and c.strip()
+                and c.strip().lower() in ledger_consumer_map
+                and c.strip().lower() not in target_excluded
+            }
             if new_scope not in CONSUMER_READABLE_SCOPES:
                 eff_consumers: list[str] = []
+                if allowed_consumers is not None:
+                    raw_eff = [c.strip() for c in allowed_consumers if c and c.strip()]
+                    disallowed = [c for c in raw_eff if c.lower() not in ledger_consumer_map]
+                    if disallowed:
+                        raise PermissionError(f"Consumers {disallowed!r} not allowed in ledger {new_ledger!r}.")
+                    explicit_rc: list[str] = []
+                    seen_rc: set[str] = set()
+                    for c in raw_eff:
+                        lc = c.lower()
+                        if lc in seen_rc:
+                            continue
+                        seen_rc.add(lc)
+                        explicit_rc.append(ledger_consumer_map[lc])
+                    eff_explicit_consumer_scope = 1
+                    eff_explicit_allowed_json: str | None = json.dumps(explicit_rc)
+                else:
+                    eff_explicit_consumer_scope = cur_explicit_scope if cur_explicit_scope else 0
+                    eff_explicit_allowed_json = (
+                        json.dumps(cur_explicit_list) if eff_explicit_consumer_scope else None
+                    )
             elif allowed_consumers is not None:
-                eff_consumers = [c.strip() for c in allowed_consumers if c and c.strip()]
-                disallowed = [c for c in eff_consumers if c not in ledger_consumers]
+                raw_eff = [c.strip() for c in allowed_consumers if c and c.strip()]
+                disallowed = [c for c in raw_eff if c.lower() not in ledger_consumer_map]
                 if disallowed:
                     raise PermissionError(f"Consumers {disallowed!r} not allowed in ledger {new_ledger!r}.")
+                explicit_rc = []
+                eff_consumers = []
+                seen_rc = set()
+                for c in raw_eff:
+                    lc = c.lower()
+                    if lc in seen_rc:
+                        continue
+                    seen_rc.add(lc)
+                    canon = ledger_consumer_map[lc]
+                    explicit_rc.append(canon)
+                    if lc not in target_excluded:
+                        eff_consumers.append(canon)
+                eff_explicit_consumer_scope = 1
+                eff_explicit_allowed_json = json.dumps(explicit_rc)
+            elif same_container:
+                # Preserve existing binding restrictions on metadata-only edits; never widen access.
+                if cur_allowed_malformed:
+                    eff_consumers = []
+                    eff_explicit_consumer_scope = 1
+                    eff_explicit_allowed_json = "[]"
+                else:
+                    exp_filter = (
+                        {c.strip().lower() for c in cur_explicit_list}
+                        if cur_explicit_scope
+                        else None
+                    )
+                    eff_consumers = []
+                    seen_rc = set()
+                    for c in cur_allowed_list:
+                        lc = c.strip().lower()
+                        if (
+                            lc in ledger_consumer_map
+                            and lc not in target_excluded
+                            and (exp_filter is None or lc in exp_filter)
+                            and lc not in seen_rc
+                        ):
+                            eff_consumers.append(ledger_consumer_map[lc])
+                            seen_rc.add(lc)
+                    eff_explicit_consumer_scope = cur_explicit_scope
+                    eff_explicit_allowed_json = (
+                        json.dumps(cur_explicit_list) if cur_explicit_scope else None
+                    )
+            elif cur_explicit_scope:
+                # Changing account/ledger/scope/role on an explicitly scoped binding must intersect
+                # effective grants with the destination account's active grants. When staying on the
+                # same (ledger, account) — or promoting from unmapped:* quarantine within the same
+                # ledger while a consumer is temporarily disconnected/excluded — preserve the
+                # original explicit intent separately so reconnecting/re-including restores grants.
+                same_account_target = (
+                    new_ledger == doc_row["ledger_id"] and new_account == doc_row["account_id"]
+                )
+                from_quarantine = str(doc_row["account_id"] or "").strip().lower().startswith("unmapped:")
+                eff_consumers = []
+                preserved_explicit: list[str] = []
+                seen_rc = set()
+                for c in cur_explicit_list:
+                    lc = c.strip().lower()
+                    if lc in seen_rc:
+                        continue
+                    seen_rc.add(lc)
+                    if lc in dest_acct_consumer_map:
+                        canon = dest_acct_consumer_map[lc]
+                        eff_consumers.append(canon)
+                        preserved_explicit.append(canon)
+                    elif same_account_target or (
+                        from_quarantine
+                        and new_ledger == doc_row["ledger_id"]
+                        and (lc not in ledger_consumer_map or lc in target_excluded)
+                    ):
+                        preserved_explicit.append(ledger_consumer_map.get(lc, c.strip()))
+                eff_explicit_consumer_scope = 1
+                eff_explicit_allowed_json = json.dumps(preserved_explicit)
+            elif cur_allowed_malformed:
+                eff_consumers = []
+                eff_explicit_consumer_scope = 1
+                eff_explicit_allowed_json = "[]"
             else:
-                eff_consumers = json.loads(acct_row["consumers_json"])
+                eff_consumers = list(dest_acct_consumer_map.values())
+                eff_explicit_consumer_scope = 0
+                eff_explicit_allowed_json = None
 
             # Check for an existing canonical document in the target (ledger_id, account_id, sha, scope, [uploaded_by]).
             if new_scope == "private":
@@ -5908,8 +7891,64 @@ class LibraryStore:
                         (canonical_id, document_id),
                     )
                     conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (document_id,))
+                    self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
                     conn.execute("DELETE FROM document_subaccounts WHERE document_id = ?", (document_id,))
+                    self._reconcile_dirty_doc_subaccounts_conn(conn, bump=False)
                     conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
+                    cur_doc_role = str(doc_row["accounting_role"] or "").strip().lower()
+                    cur_doc_account = str(doc_row["account_id"] or "")
+                    if (
+                        cur_scope in CONSUMER_READABLE_SCOPES
+                        and cur_doc_role in ("bind", "archive")
+                        and not cur_doc_account.lower().startswith("unmapped:")
+                    ):
+                        cur_eff = self._effective_binding_consumers_conn(
+                            conn,
+                            ledger_id=cur_ledger,
+                            account_id=cur_doc_account,
+                            allowed_consumers=cur_allowed_list,
+                            explicit_consumer_scope=cur_explicit_scope,
+                            explicit_allowed_consumers_json=(
+                                json.dumps(cur_explicit_list) if cur_explicit_scope else None
+                            ),
+                        )
+                        if cur_eff:
+                            self._bump_consumer_grant_epoch_conn(
+                                conn, ledger_id=cur_ledger, consumers=cur_eff
+                            )
+                    if canon_period_changed and new_scope in CONSUMER_READABLE_SCOPES:
+                        canon_bnds = conn.execute(
+                            """
+                            SELECT b.account_id, b.allowed_consumers_json,
+                                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                            FROM document_bindings b
+                            JOIN documents d ON d.document_id = b.document_id
+                            WHERE b.document_id = ? AND b.ledger_id = ? AND b.is_active = 1
+                              AND b.owner_scope = 'ledger'
+                              AND d.owner_scope = 'ledger'
+                              AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                              AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                              AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                              AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                            """,
+                            (canonical_id, new_ledger),
+                        ).fetchall()
+                        canon_bump: set[str] = set()
+                        for cb_row in canon_bnds:
+                            canon_bump.update(
+                                self._effective_binding_consumers_conn(
+                                    conn,
+                                    ledger_id=new_ledger,
+                                    account_id=str(cb_row["account_id"] or ""),
+                                    allowed_consumers=self._parse_consumers_json(cb_row["allowed_consumers_json"]),
+                                    explicit_consumer_scope=cb_row["explicit_consumer_scope"],
+                                    explicit_allowed_consumers_json=cb_row["explicit_allowed_consumers_json"],
+                                )
+                            )
+                        if canon_bump:
+                            self._bump_consumer_grant_epoch_conn(
+                                conn, ledger_id=new_ledger, consumers=canon_bump
+                            )
                 if placement_scope is not _UNSET or subaccount_ids is not _UNSET:
                     self._apply_document_placement_conn(
                         conn,
@@ -6076,10 +8115,12 @@ class LibraryStore:
                     for q_key in ("quarantine_candidates", "quarantine_reason"):
                         meta_q.pop(q_key, None)
             if new_account != doc_row["account_id"] or new_ledger != doc_row["ledger_id"]:
+                self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
                 conn.execute(
                     "DELETE FROM document_subaccounts WHERE ledger_id = ? AND document_id = ?",
                     (doc_row["ledger_id"], document_id),
                 )
+                self._reconcile_dirty_doc_subaccounts_conn(conn, bump=False)
                 if not moving_from_unmapped:
                     if str(prov_obj.get("scope") or "").strip().lower() == "account":
                         prov_obj.pop("scope", None)
@@ -6126,8 +8167,10 @@ class LibraryStore:
                     INSERT INTO document_bindings (
                         binding_id, document_id, ledger_id, account_id, source_sha256,
                         owner_scope, uploaded_by, accounting_role, allowed_consumers_json,
+                        explicit_consumer_scope, explicit_allowed_consumers_json,
+                        consumer_scope_write_ver,
                         ingest_run_id, is_active, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)
                     """,
                     (
                         new_binding_id,
@@ -6139,11 +8182,51 @@ class LibraryStore:
                         new_uploaded_by,
                         new_role,
                         json.dumps(eff_consumers),
+                        eff_explicit_consumer_scope,
+                        eff_explicit_allowed_json,
                         new_ingest_run_id,
                         now,
                         now,
                     ),
                 )
+                cur_doc_role = str(doc_row["accounting_role"] or "").strip().lower()
+                cur_doc_account = str(doc_row["account_id"] or "")
+                if (
+                    cur_scope in CONSUMER_READABLE_SCOPES
+                    and cur_doc_role in ("bind", "archive")
+                    and not cur_doc_account.lower().startswith("unmapped:")
+                ):
+                    cur_eff = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=cur_ledger,
+                        account_id=cur_doc_account,
+                        allowed_consumers=cur_allowed_list,
+                        explicit_consumer_scope=cur_explicit_scope,
+                        explicit_allowed_consumers_json=(
+                            json.dumps(cur_explicit_list) if cur_explicit_scope else None
+                        ),
+                    )
+                    if cur_eff:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn, ledger_id=cur_ledger, consumers=cur_eff
+                        )
+                if (
+                    new_scope in CONSUMER_READABLE_SCOPES
+                    and new_role in ("bind", "archive")
+                    and not new_account.lower().startswith("unmapped:")
+                ):
+                    new_eff = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=new_ledger,
+                        account_id=new_account,
+                        allowed_consumers=eff_consumers,
+                        explicit_consumer_scope=eff_explicit_consumer_scope,
+                        explicit_allowed_consumers_json=eff_explicit_allowed_json,
+                    )
+                    if new_eff:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn, ledger_id=new_ledger, consumers=new_eff
+                        )
                 conn.execute(
                     """
                     UPDATE documents
@@ -6320,7 +8403,7 @@ class LibraryStore:
                         ledger_id=acct.ledger_id,
                         artifact_family=target_family,
                         provider=target_provider,
-                        allowed_consumers=list(catalog.effective_consumers(acct)),
+                        allowed_consumers=None,
                         actor=doc.uploaded_by,
                         expected_source_ledger_id=lid,
                         require_unmapped_source=True,
@@ -6372,11 +8455,41 @@ class LibraryStore:
                 force_reason=force_reason,
                 actor=actor,
             ):
+                del_bnds = conn.execute(
+                    """
+                    SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                           b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                    FROM document_bindings b
+                    JOIN documents d ON d.document_id = b.document_id
+                    WHERE b.document_id = ? AND b.is_active = 1 AND b.owner_scope = 'ledger'
+                      AND d.owner_scope = 'ledger'
+                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                      AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                    """,
+                    (document_id,),
+                ).fetchall()
                 self._clear_orphaned_parent_links_conn(conn, document_id)
                 cur = conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
                 if cur.rowcount == 0:
                     return False
                 conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (document_id,))
+                for db in del_bnds:
+                    del_eff = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=str(db["ledger_id"]),
+                        account_id=str(db["account_id"] or ""),
+                        allowed_consumers=self._parse_consumers_json(db["allowed_consumers_json"]),
+                        explicit_consumer_scope=db["explicit_consumer_scope"],
+                        explicit_allowed_consumers_json=db["explicit_allowed_consumers_json"],
+                    )
+                    if del_eff:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn,
+                            ledger_id=str(db["ledger_id"]),
+                            consumers=del_eff,
+                        )
             return True
 
     @staticmethod
@@ -6457,8 +8570,11 @@ class LibraryStore:
                 )
             row = conn.execute(
                 f"""
-                SELECT d.document_id, b.binding_id, b.ledger_id, b.account_id, b.source_sha256,
-                       b.owner_scope, b.uploaded_by
+                SELECT d.document_id, d.ledger_id AS doc_ledger_id, d.owner_scope AS doc_owner_scope,
+                       d.accounting_role AS doc_accounting_role,
+                       b.binding_id, b.ledger_id, b.account_id, b.source_sha256,
+                       b.owner_scope, b.uploaded_by, b.accounting_role, b.allowed_consumers_json,
+                       b.explicit_consumer_scope, b.explicit_allowed_consumers_json
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
                 WHERE d.document_id = ? AND b.ledger_id = ? AND {self._binding_scope_sql('b')}
@@ -6495,6 +8611,28 @@ class LibraryStore:
                     "UPDATE document_bindings SET is_active = 0, superseded_by = NULL, updated_at = ? WHERE binding_id = ?",
                     (now, row["binding_id"]),
                 )
+                if (
+                    str(row["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                    and str(row["accounting_role"] or "").strip().lower() in ("bind", "archive")
+                    and str(row["doc_owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                    and str(row["doc_ledger_id"] or "").strip().lower() == str(row["ledger_id"] or "").strip().lower()
+                    and str(row["doc_accounting_role"] or "").strip().lower() in ("bind", "archive")
+                    and not str(row["account_id"] or "").lower().startswith("unmapped:")
+                ):
+                    trash_eff = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=str(row["ledger_id"]),
+                        account_id=str(row["account_id"] or ""),
+                        allowed_consumers=self._parse_consumers_json(row["allowed_consumers_json"]),
+                        explicit_consumer_scope=row["explicit_consumer_scope"],
+                        explicit_allowed_consumers_json=row["explicit_allowed_consumers_json"],
+                    )
+                    if trash_eff:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn,
+                            ledger_id=str(row["ledger_id"]),
+                            consumers=trash_eff,
+                        )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO document_trash (
@@ -6676,7 +8814,85 @@ class LibraryStore:
                 "UPDATE document_bindings SET is_active = 1, updated_at = ? WHERE binding_id = ?",
                 (now, row["trash_binding_id"]),
             )
+            b_row = conn.execute(
+                "SELECT accounting_role, allowed_consumers_json FROM document_bindings WHERE binding_id = ?",
+                (row["trash_binding_id"],),
+            ).fetchone()
+            l_row = self._get_ledger_row(conn, lid)
+            if (
+                b_row is not None
+                and str(l_row["required_group"] or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+            ):
+                aid = str(row["trash_account_id"] or "")
+                arow = conn.execute(
+                    "SELECT owner_scope, consumers_json FROM accounts WHERE ledger_id = ? AND account_id = ?",
+                    (lid, aid),
+                ).fetchone()
+                acct_excluded = self._account_excluded_consumers_conn(conn, lid, aid)
+                doc_eligible = bool(
+                    str(row["trash_owner_scope"] or "") == "ledger"
+                    and str(row["owner_scope"] or "") == "ledger"
+                    and str(b_row["accounting_role"] or "") in ("bind", "archive")
+                    and str(row["accounting_role"] or "") in ("bind", "archive")
+                    and not aid.lower().startswith("unmapped:")
+                )
+                ledger_has_consent = self._account_allows_consumer(
+                    l_row["consumers_json"], WORKSPACES_CONSUMER
+                )
+                acct_has_consent = bool(
+                    arow is not None
+                    and str(arow["owner_scope"] or "") == "ledger"
+                    and WORKSPACES_CONSUMER not in acct_excluded
+                    and self._account_allows_consumer(arow["consumers_json"], WORKSPACES_CONSUMER)
+                )
+                should_grant_ws = bool(doc_eligible and ledger_has_consent and acct_has_consent)
+                if not should_grant_ws:
+                    new_bc, bc_changed = self._update_consumer_list(
+                        b_row["allowed_consumers_json"],
+                        WORKSPACES_CONSUMER,
+                        enabled=False,
+                    )
+                    if bc_changed:
+                        conn.execute(
+                            "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                            (json.dumps(new_bc), now, row["trash_binding_id"]),
+                        )
             conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
+            if (
+                str(row["trash_owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                and str(row["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                and str(row["ledger_id"] or "").strip().lower() == lid
+                and str(row["accounting_role"] or "").strip().lower() in ("bind", "archive")
+            ):
+                restored_bnd = conn.execute(
+                    """
+                    SELECT account_id, owner_scope, accounting_role, allowed_consumers_json,
+                           explicit_consumer_scope, explicit_allowed_consumers_json
+                    FROM document_bindings
+                    WHERE binding_id = ?
+                    """,
+                    (row["trash_binding_id"],),
+                ).fetchone()
+                if (
+                    restored_bnd is not None
+                    and str(restored_bnd["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                    and str(restored_bnd["accounting_role"] or "").strip().lower() in ("bind", "archive")
+                    and not str(restored_bnd["account_id"] or "").lower().startswith("unmapped:")
+                ):
+                    restored_eff = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=lid,
+                        account_id=str(restored_bnd["account_id"] or ""),
+                        allowed_consumers=self._parse_consumers_json(restored_bnd["allowed_consumers_json"]),
+                        explicit_consumer_scope=restored_bnd["explicit_consumer_scope"],
+                        explicit_allowed_consumers_json=restored_bnd["explicit_allowed_consumers_json"],
+                    )
+                    if restored_eff:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn,
+                            ledger_id=lid,
+                            consumers=restored_eff,
+                        )
             restored = conn.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,)).fetchone()
         return self._row_to_doc(restored)
 
@@ -6692,7 +8908,9 @@ class LibraryStore:
         with self._guard_consumer_pins_conn(conn, sha256s=[sha], action="purge", allow_force=False):
             conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (document_id,))
             conn.execute("DELETE FROM document_requirement_assignments WHERE document_id = ?", (document_id,))
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
             conn.execute("DELETE FROM document_subaccounts WHERE document_id = ?", (document_id,))
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=False)
             conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
             self._clear_orphaned_parent_links_conn(conn, document_id)
             conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
@@ -6892,7 +9110,7 @@ class LibraryStore:
                 owner_scope=row["owner_scope"],
                 uploaded_by=row["uploaded_by"],
                 accounting_role=row["accounting_role"],
-                allowed_consumers=tuple(json.loads(row["allowed_consumers_json"])),
+                allowed_consumers=tuple(self._parse_consumers_json_raw(row["allowed_consumers_json"])),
                 ingest_run_id=row["ingest_run_id"],
                 is_active=bool(row["is_active"]),
                 created_at=row["created_at"],
@@ -7587,6 +9805,36 @@ class LibraryStore:
                         """,
                         (eff_start, eff_end, eff_label, r["document_id"]),
                     )
+                    bf_bnds = conn.execute(
+                        """
+                        SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                               b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.document_id = ? AND b.is_active = 1 AND b.owner_scope = 'ledger'
+                          AND d.owner_scope = 'ledger'
+                          AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                          AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                          AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                          AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                        """,
+                        (r["document_id"],),
+                    ).fetchall()
+                    for bf_row in bf_bnds:
+                        bf_cons = self._effective_binding_consumers_conn(
+                            conn,
+                            ledger_id=str(bf_row["ledger_id"]),
+                            account_id=str(bf_row["account_id"] or ""),
+                            allowed_consumers=self._parse_consumers_json(bf_row["allowed_consumers_json"]),
+                            explicit_consumer_scope=bf_row["explicit_consumer_scope"],
+                            explicit_allowed_consumers_json=bf_row["explicit_allowed_consumers_json"],
+                        )
+                        if bf_cons:
+                            self._bump_consumer_grant_epoch_conn(
+                                conn,
+                                ledger_id=str(bf_row["ledger_id"]),
+                                consumers=bf_cons,
+                            )
                     updated += 1
         return {"updated": updated}
 
@@ -7713,12 +9961,54 @@ class LibraryStore:
                 "UPDATE document_bindings SET updated_at = ? WHERE document_id = ? AND is_active = 1",
                 (now, document_id),
             )
+            if any(k in changed_fields for k in ("period_start", "period_end", "period_label")):
+                meta_bnds = conn.execute(
+                    """
+                    SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                           b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                    FROM document_bindings b
+                    JOIN documents d ON d.document_id = b.document_id
+                    WHERE b.document_id = ? AND b.is_active = 1 AND b.owner_scope = 'ledger'
+                      AND d.owner_scope = 'ledger'
+                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                      AND LOWER(COALESCE(b.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(COALESCE(d.accounting_role, '')) IN ('bind', 'archive')
+                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                    """,
+                    (document_id,),
+                ).fetchall()
+                for mb in meta_bnds:
+                    mb_cons = self._effective_binding_consumers_conn(
+                        conn,
+                        ledger_id=str(mb["ledger_id"]),
+                        account_id=str(mb["account_id"] or ""),
+                        allowed_consumers=self._parse_consumers_json(mb["allowed_consumers_json"]),
+                        explicit_consumer_scope=mb["explicit_consumer_scope"],
+                        explicit_allowed_consumers_json=mb["explicit_allowed_consumers_json"],
+                    )
+                    if mb_cons:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn, ledger_id=str(mb["ledger_id"]), consumers=mb_cons
+                        )
             return {"document_id": document_id, "changed": True, "changes": changed_fields}
 
     def maintenance_backfill(self) -> dict[str, int]:
         """Idempotent startup maintenance: deduplicate cross-actor canonical rows, backfill periods & families."""
         deduped = 0
         reclassified = 0
+        affected_doc_ids: set[str] = set()
+        affected_ledger_consumers: dict[str, set[str]] = {}
+
+        def _note_ledger_consumers(lid: str, consumers: list[str] | set[str]) -> None:
+            lid_s = str(lid or "").strip()
+            if not lid_s or not consumers:
+                return
+            bucket = affected_ledger_consumers.setdefault(lid_s, set())
+            for c in consumers:
+                c_s = str(c or "").strip().lower()
+                if c_s:
+                    bucket.add(c_s)
+
         with self._tx() as conn:
             # 1. Collapse cross-actor duplicates for canonical (non-private_unscoped) bindings.
             dup_groups = conn.execute(
@@ -7748,8 +10038,25 @@ class LibraryStore:
                 if len(members) <= 1:
                     continue
                 survivor_id = members[0]["document_id"]
+                affected_doc_ids.add(str(survivor_id))
                 for dup in members[1:]:
                     dup_id = dup["document_id"]
+                    for db_row in conn.execute(
+                        """
+                        SELECT ledger_id, account_id, owner_scope, allowed_consumers_json
+                        FROM document_bindings
+                        WHERE document_id = ? AND is_active = 1
+                        """,
+                        (dup_id,),
+                    ).fetchall():
+                        if (
+                            str(db_row["owner_scope"] or "").strip().lower() == "ledger"
+                            and not str(db_row["account_id"] or "").strip().lower().startswith("unmapped:")
+                        ):
+                            _note_ledger_consumers(
+                                str(db_row["ledger_id"]),
+                                self._parse_consumers_json(db_row["allowed_consumers_json"]),
+                            )
                     conn.execute(
                         "UPDATE OR IGNORE path_aliases SET document_id = ? WHERE document_id = ?",
                         (survivor_id, dup_id),
@@ -7801,10 +10108,24 @@ class LibraryStore:
                         "UPDATE documents SET artifact_family = ? WHERE document_id = ?",
                         (new_fam, r["document_id"]),
                     )
+                    affected_doc_ids.add(str(r["document_id"]))
                     reclassified += 1
 
             # 3. Heal documents already moved onto real (non-unmapped) accounts whose
             # accounting_role remained stuck at 'unmapped', restoring consumer visibility.
+            for role_row in conn.execute(
+                """
+                SELECT DISTINCT document_id FROM documents
+                WHERE accounting_role = 'unmapped'
+                  AND account_id NOT LIKE 'unmapped:%'
+                UNION
+                SELECT DISTINCT document_id FROM document_bindings
+                WHERE is_active = 1
+                  AND accounting_role = 'unmapped'
+                  AND account_id NOT LIKE 'unmapped:%'
+                """
+            ).fetchall():
+                affected_doc_ids.add(str(role_row["document_id"]))
             roles_repaired = conn.execute(
                 """
                 UPDATE documents
@@ -7857,6 +10178,7 @@ class LibraryStore:
                     "UPDATE documents SET period_start = NULL WHERE document_id = ?",
                     (r["document_id"],),
                 )
+                affected_doc_ids.add(str(r["document_id"]))
                 fabricated_starts_cleared += 1
 
             # 6. Repair historical IBKR Flex documents from their CAS XML headers
@@ -7975,6 +10297,7 @@ class LibraryStore:
                             r["document_id"],
                         ),
                     )
+                    affected_doc_ids.add(str(r["document_id"]))
                     flex_docs_repaired += 1
 
                 # Refresh Statement Summary & humanize raw XML section TOC titles in place
@@ -8018,6 +10341,7 @@ class LibraryStore:
                     and new_title == cur_title
                     and new_prov_json == (r["provenance_json"] or "")
                 ):
+                    affected_doc_ids.add(str(r["document_id"]))
                     flex_docs_repaired += 1
 
             # Supersede strictly older active IBKR Flex snapshots sharing the same
@@ -8032,7 +10356,11 @@ class LibraryStore:
             active_flex = conn.execute(
                 """
                 SELECT b.binding_id, b.document_id, b.ledger_id, b.account_id, b.owner_scope,
-                       b.source_sha256, d.period_start, d.period_end, d.captured_at, d.provenance_json
+                       b.accounting_role, b.allowed_consumers_json,
+                       b.explicit_consumer_scope,
+                       b.explicit_allowed_consumers_json,
+                       b.source_sha256, d.accounting_role AS doc_accounting_role,
+                       d.period_start, d.period_end, d.captured_at, d.provenance_json
                 FROM document_bindings b
                 JOIN documents d ON d.document_id = b.document_id
                 WHERE b.is_active = 1
@@ -8075,6 +10403,22 @@ class LibraryStore:
                 for loser in slot_rows[:-1]:
                     if (str(loser["ledger_id"]), str(loser["source_sha256"])) in pinned_pairs:
                         continue
+                    if (
+                        str(loser["owner_scope"] or "").strip().lower() == "ledger"
+                        and str(loser["accounting_role"] or "").strip().lower() in ("bind", "archive")
+                        and str(loser["doc_accounting_role"] or "").strip().lower() in ("bind", "archive")
+                        and not str(loser["account_id"] or "").strip().lower().startswith("unmapped:")
+                    ):
+                        eff_loser_cons = self._effective_binding_consumers_conn(
+                            conn,
+                            ledger_id=str(loser["ledger_id"]),
+                            account_id=str(loser["account_id"]),
+                            allowed_consumers=self._parse_consumers_json(loser["allowed_consumers_json"]),
+                            explicit_consumer_scope=loser["explicit_consumer_scope"],
+                            explicit_allowed_consumers_json=loser["explicit_allowed_consumers_json"],
+                        )
+                        if eff_loser_cons:
+                            _note_ledger_consumers(str(loser["ledger_id"]), eff_loser_cons)
                     conn.execute(
                         """
                         UPDATE document_bindings
@@ -8083,7 +10427,48 @@ class LibraryStore:
                         """,
                         (winner_doc_id, now_iso, loser["binding_id"]),
                     )
+                    affected_doc_ids.add(winner_doc_id)
                     flex_docs_superseded += 1
+            if affected_doc_ids:
+                doc_id_list = sorted(affected_doc_ids)
+                for off in range(0, len(doc_id_list), 500):
+                    chunk = doc_id_list[off : off + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for aff_b in conn.execute(
+                        f"""
+                        SELECT b.ledger_id, b.account_id, b.allowed_consumers_json,
+                               b.explicit_consumer_scope,
+                               b.explicit_allowed_consumers_json
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.document_id IN ({ph})
+                          AND b.is_active = 1
+                          AND b.owner_scope = 'ledger'
+                          AND b.accounting_role IN ('bind', 'archive')
+                          AND d.owner_scope = 'ledger'
+                          AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                          AND d.accounting_role IN ('bind', 'archive')
+                          AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                        """,
+                        chunk,
+                    ).fetchall():
+                        _note_ledger_consumers(
+                            str(aff_b["ledger_id"]),
+                            self._effective_binding_consumers_conn(
+                                conn,
+                                ledger_id=str(aff_b["ledger_id"]),
+                                account_id=str(aff_b["account_id"] or ""),
+                                allowed_consumers=self._parse_consumers_json(aff_b["allowed_consumers_json"]),
+                                explicit_consumer_scope=aff_b["explicit_consumer_scope"],
+                                explicit_allowed_consumers_json=aff_b["explicit_allowed_consumers_json"],
+                            ),
+                        )
+            for aff_lid, aff_cons in affected_ledger_consumers.items():
+                self._bump_consumer_grant_epoch_conn(
+                    conn,
+                    ledger_id=aff_lid,
+                    consumers=sorted(aff_cons),
+                )
 
         periods = self.backfill_missing_periods()
         runner_missing_export_type = len(self.find_runner_deliveries_missing_export_type())
@@ -9107,7 +11492,10 @@ class LibraryStore:
                 "DELETE FROM document_requirement_assignments WHERE ledger_id = ? AND account_id = ?", (lid, clean_id)
             )
             conn.execute("DELETE FROM account_subaccounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
             conn.execute("DELETE FROM document_subaccounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=False)
+            conn.execute("DELETE FROM account_consumer_exclusions WHERE account_id = ?", (clean_id,))
             conn.execute("DELETE FROM coverage_marks WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
             conn.execute("DELETE FROM provider_sync_state WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
             conn.execute("DELETE FROM accounts WHERE ledger_id = ? AND account_id = ?", (lid, clean_id))
@@ -9123,21 +11511,72 @@ class LibraryStore:
         require_ledger_groups: bool = False,
         enforce_ledger_access: bool = False,
         account_override: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+        consumer: str | None = None,
+        external_ledger_consumer: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         today_iso = (as_of or date.today()).isoformat()
-        with self.read_snapshot() as conn:
+        clean_consumer = normalize_consumer_name(consumer) if consumer is not None else None
+        raw_ext_consumer = (
+            external_ledger_consumer
+            if external_ledger_consumer is not None
+            else os.environ.get("AL_EXTERNAL_LEDGER_CONSUMER", "")
+        )
+        configured_ext_consumer = (
+            normalize_consumer_name(raw_ext_consumer) if str(raw_ext_consumer or "").strip() else ""
+        )
+        cm = nullcontext(conn) if conn is not None else self.read_snapshot()
+        with cm as active_conn:
             if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
                 self._assert_ledger_access_conn(
-                    conn,
+                    active_conn,
                     lid,
                     who,
                     viewer_groups,
                     require_ledger_groups=require_ledger_groups,
                     min_role="viewer",
                 )
-            acct_rows = conn.execute(
+            default_ledger_consumers: list[str] = []
+            if lid == DEFAULT_LEDGER_ID:
+                lrow = active_conn.execute(
+                    "SELECT consumers_json FROM ledgers WHERE ledger_id = ?",
+                    (lid,),
+                ).fetchone()
+                if lrow is not None:
+                    try:
+                        parsed_c = json.loads(lrow["consumers_json"] or "[]")
+                        if isinstance(parsed_c, list):
+                            default_ledger_consumers = sorted(
+                                {
+                                    str(c).strip().lower()
+                                    for c in parsed_c
+                                    if isinstance(c, str) and c.strip()
+                                }
+                            )
+                    except ValueError:
+                        default_ledger_consumers = []
+            default_ext_target = (
+                resolve_default_external_ledger_consumer(default_ledger_consumers, configured_ext_consumer)
+                if lid == DEFAULT_LEDGER_ID
+                else ""
+            )
+            ledger_allows_ws = (
+                self._ledger_allows_consumer(active_conn, lid, WORKSPACES_CONSUMER)
+                if lid != DEFAULT_LEDGER_ID
+                else False
+            )
+            ext_excluded_ids = (
+                self._excluded_account_ids_conn(active_conn, lid, default_ext_target)
+                if (lid == DEFAULT_LEDGER_ID and default_ext_target)
+                else (
+                    self._excluded_account_ids_conn(active_conn, lid, WORKSPACES_CONSUMER)
+                    if (lid != DEFAULT_LEDGER_ID and ledger_allows_ws)
+                    else set()
+                )
+            )
+            acct_rows = active_conn.execute(
                 f"""
                 SELECT a.*
                 FROM accounts a
@@ -9148,17 +11587,34 @@ class LibraryStore:
             ).fetchall()
             if not acct_rows:
                 return []
-            doc_rows = conn.execute(
+            doc_rows = active_conn.execute(
                 f"""
-                SELECT b.account_id, b.accounting_role, d.document_id, d.filename,
+                SELECT b.account_id, b.accounting_role, b.owner_scope AS binding_owner_scope,
+                       b.allowed_consumers_json, b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
+                       d.document_id, d.filename,
                        d.artifact_family, d.period_end, d.captured_at,
+                       d.owner_scope AS doc_owner_scope, d.accounting_role AS doc_accounting_role,
                        {self._visible_archive_container_sql()} AS archive_container
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-                WHERE b.ledger_id = ? AND {self._binding_scope_sql('b')}
+                WHERE b.ledger_id = ? AND d.ledger_id = b.ledger_id
+                  AND {self._binding_scope_sql('b')}
+                  AND {self._binding_scope_sql('d')}
                 """,
-                (who, lid, who),
+                (who, lid, who, who),
             ).fetchall()
+            if clean_consumer is not None:
+                excluded_accts = self._excluded_account_ids_conn(active_conn, lid, clean_consumer)
+                doc_rows = [
+                    dr
+                    for dr in doc_rows
+                    if str(dr["account_id"] or "") not in excluded_accts
+                    and str(dr["binding_owner_scope"] or "") == "ledger"
+                    and str(dr["doc_owner_scope"] or "") == "ledger"
+                    and str(dr["accounting_role"] or "") in ("bind", "archive")
+                    and str(dr["doc_accounting_role"] or "") in ("bind", "archive")
+                    and _binding_scope_listed_strict(dr, clean_consumer)
+                ]
 
         accounts: list[dict[str, Any]] = []
         acct_by_id: dict[str, dict[str, Any]] = {}
@@ -9169,7 +11625,27 @@ class LibraryStore:
         for acct in base_accounts:
             acct = dict(acct)
             acct["fetch_options"] = extract_fetch_options(acct.get("fetch_profile_json"))
+            acct_scope = str(acct.get("owner_scope") or "").strip().lower()
             aid = str(acct["account_id"])
+            if lid == DEFAULT_LEDGER_ID:
+                if default_ledger_consumers:
+                    acct["external_ledger_eligible"] = bool(
+                        default_ext_target
+                        and acct_scope == "ledger"
+                        and aid not in ext_excluded_ids
+                        and self._account_allows_consumer(acct.get("consumers_json"), default_ext_target)
+                    )
+                else:
+                    acct["external_ledger_eligible"] = bool(
+                        not configured_ext_consumer and acct_scope == "ledger"
+                    )
+            else:
+                acct["external_ledger_eligible"] = bool(
+                    ledger_allows_ws
+                    and acct_scope == "ledger"
+                    and aid not in ext_excluded_ids
+                    and self._account_allows_consumer(acct.get("consumers_json"), WORKSPACES_CONSUMER)
+                )
             acct["document_count"] = 0
             acct["synci_count"] = 0
             acct["latest_close_period_end"] = None
@@ -9203,14 +11679,15 @@ class LibraryStore:
                 acct["synci_count"] += 1
 
             role = row["accounting_role"] or ""
+            doc_role = row["doc_accounting_role"] or ""
             pe = row["period_end"]
-            if not pe or role == "skip":
+            if not pe or role == "skip" or doc_role == "skip":
                 continue
 
             pe10 = pe[:10]
             captured_at = row["captured_at"] or ""
             doc_id = row["document_id"] or ""
-            is_bind = role == "bind"
+            is_bind = role == "bind" and doc_role == "bind"
             valid_pe = is_bind and _is_valid_iso_date10(pe) and pe10 <= today_iso
             in_close_fam = fam in _CLOSE_ELIGIBLE_FAMILIES_SET
 
@@ -9253,20 +11730,49 @@ class LibraryStore:
 
     # ------------------------------------------------------------------ zero-balance quiet evidence
     def _latest_zero_balance_currencies(
-        self, conn: sqlite3.Connection, lid: str, account_id: str, who: str, today_iso: str
+        self,
+        conn: sqlite3.Connection,
+        lid: str,
+        account_id: str,
+        who: str,
+        today_iso: str,
+        *,
+        consumer: str | None = None,
     ) -> tuple[set[str], str | None]:
         """Currencies with a zero balance in the newest bound feed capture, and that capture's date."""
-        synci = conn.execute(
+        clean_consumer = normalize_consumer_name(consumer) if consumer is not None else None
+        rows = conn.execute(
             f"""
-            SELECT d.source_sha256, d.period_end FROM documents d
+            SELECT d.source_sha256, d.period_end,
+                   b.owner_scope AS binding_owner_scope, b.allowed_consumers_json,
+                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
+                   d.owner_scope AS doc_owner_scope, d.accounting_role AS doc_accounting_role
+            FROM documents d
             JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-            WHERE b.ledger_id = ? AND b.account_id = ? AND {self._binding_scope_sql('b')}
+            WHERE b.ledger_id = ? AND b.account_id = ? AND d.ledger_id = b.ledger_id
+              AND {self._binding_scope_sql('b')}
+              AND {self._binding_scope_sql('d')}
               AND d.artifact_family = 'synci_capture' AND b.accounting_role = 'bind'
+              AND d.accounting_role = 'bind'
               AND d.period_end IS NOT NULL AND d.period_end != '' AND d.period_end <= ?
-            ORDER BY d.period_end DESC, d.captured_at DESC LIMIT 1
+            ORDER BY d.period_end DESC, d.captured_at DESC
             """,
-            (lid, account_id, who, today_iso),
-        ).fetchone()
+            (lid, account_id, who, who, today_iso),
+        ).fetchall()
+        synci = None
+        if clean_consumer is not None and account_id in self._excluded_account_ids_conn(conn, lid, clean_consumer):
+            return set(), None
+        for r in rows:
+            if clean_consumer is not None:
+                if (
+                    str(r["binding_owner_scope"] or "") != "ledger"
+                    or str(r["doc_owner_scope"] or "") != "ledger"
+                    or str(r["doc_accounting_role"] or "") not in ("bind", "archive")
+                    or not _binding_scope_listed_strict(r, clean_consumer)
+                ):
+                    continue
+            synci = r
+            break
         if synci is None:
             return set(), None
         try:
@@ -9301,19 +11807,2925 @@ class LibraryStore:
 
     @staticmethod
     def _ensure_multiuser_columns(conn: sqlite3.Connection) -> None:
-        """Idempotently add multi-user identity columns on ``users`` (additive; ignored by older builds)."""
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-        additions = (
-            ("issuer", "TEXT NOT NULL DEFAULT ''"),
-            ("status", "TEXT NOT NULL DEFAULT 'active'"),
-            ("default_ledger_id", "TEXT NOT NULL DEFAULT ''"),
-        )
-        for col_name, col_ddl in additions:
-            if col_name not in cols:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_ddl}")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_issuer_sub ON users(issuer, sub) WHERE sub != ''"
-        )
+        """Idempotently add multi-user identity & consent columns atomically in one transaction."""
+        own_tx = not conn.in_transaction
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            additions = (
+                ("issuer", "TEXT NOT NULL DEFAULT ''"),
+                ("status", "TEXT NOT NULL DEFAULT 'active'"),
+                ("default_ledger_id", "TEXT NOT NULL DEFAULT ''"),
+            )
+            for col_name, col_ddl in additions:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_ddl}")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_issuer_sub ON users(issuer, sub) WHERE sub != ''"
+            )
+            bnd_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(document_bindings)").fetchall()}
+            added_explicit_scope = "explicit_consumer_scope" not in bnd_cols
+            added_explicit_allowed = "explicit_allowed_consumers_json" not in bnd_cols
+            added_write_ver = "consumer_scope_write_ver" not in bnd_cols
+            if added_explicit_scope:
+                conn.execute(
+                    "ALTER TABLE document_bindings ADD COLUMN explicit_consumer_scope INTEGER NOT NULL DEFAULT 0"
+                )
+            if added_explicit_allowed:
+                conn.execute(
+                    "ALTER TABLE document_bindings ADD COLUMN explicit_allowed_consumers_json TEXT"
+                )
+            if added_write_ver:
+                conn.execute(
+                    "ALTER TABLE document_bindings ADD COLUMN consumer_scope_write_ver INTEGER NOT NULL DEFAULT 0"
+                )
+            acct_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            if "consumer_grant_write_ver" not in acct_cols:
+                conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN consumer_grant_write_ver INTEGER NOT NULL DEFAULT 0"
+                )
+            backfill_done = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'explicit_consumer_scope_backfill_v1'"
+            ).fetchone()
+            if added_explicit_allowed:
+                conn.execute(
+                    """
+                    UPDATE document_bindings
+                    SET explicit_allowed_consumers_json = allowed_consumers_json
+                    WHERE typeof(explicit_consumer_scope) = 'integer'
+                      AND explicit_consumer_scope = 1
+                      AND explicit_allowed_consumers_json IS NULL
+                    """
+                )
+            if added_explicit_scope or added_explicit_allowed or backfill_done is None:
+
+                # Explicit fail-closed upgrade policy (v4.79.1 -> v4.80.0):
+                # v4.79.1 lacked explicit_consumer_scope and overwrote bindings in place to
+                # owner_scope='private'/'restricted', allowed_consumers_json='[]' on both
+                # sync_catalog() account privatization and reclassify_document_with_merge().
+                # Therefore, during the one-time pre-v4.80.0 backfill:
+                #   - Every pre-upgrade non-ledger (private or restricted) binding fails closed
+                #     with explicit_consumer_scope=1 (retaining its empty consumer scope even if
+                #     later widened into a shared account unless consumers are explicitly granted).
+                #   - Every pre-upgrade quarantine (unmapped:*) binding fails closed with
+                #     explicit_consumer_scope=1.
+                #   - Every pre-upgrade ledger-scoped binding whose account is not ledger-scoped
+                #     or whose allowed_consumers differs from either its account's or ledger's
+                #     consumers fails closed with explicit_consumer_scope=1.
+                #   - Only pre-upgrade ledger-scoped bindings on ledger-scoped mapped accounts
+                #     whose consumers match both their account and ledger (bnd == acct == ledger)
+                #     remain implicit (explicit_consumer_scope=0) and inherit newly enabled
+                #     consumers (both existing consumer-enabled shared accounts and unconnected
+                #     personal ledgers).
+                # Native v4.80.0 uploads record explicit_consumer_scope directly at write time,
+                # so native private uploads with allowed_consumers=None still inherit destination
+                # consumers when widened into a shared account.
+                rows_narrow = conn.execute(
+                    """
+                    SELECT b.rowid AS b_rowid, b.binding_id, b.document_id, b.ledger_id,
+                           b.account_id, b.owner_scope AS bnd_owner_scope,
+                           b.accounting_role AS bnd_role, b.is_active AS bnd_active,
+                           b.allowed_consumers_json,
+                           a.account_id AS matched_account_id,
+                           a.owner_scope AS acct_owner_scope, a.consumers_json AS acct_consumers_json,
+                           l.consumers_json AS ledger_consumers_json
+                    FROM document_bindings b
+                    JOIN ledgers l ON l.ledger_id = b.ledger_id
+                    LEFT JOIN accounts a
+                           ON a.account_id = b.account_id
+                          AND LOWER(TRIM(a.ledger_id)) = LOWER(TRIM(b.ledger_id))
+                    WHERE typeof(b.explicit_consumer_scope) = 'integer'
+                      AND b.explicit_consumer_scope = 0
+                    """
+                ).fetchall()
+                def _parse_strict_consumers(raw_val: Any) -> set[str] | None:
+                    if not isinstance(raw_val, str) or not raw_val.strip():
+                        return None
+                    try:
+                        parsed = json.loads(raw_val)
+                    except (ValueError, TypeError):
+                        return None
+                    if not isinstance(parsed, list):
+                        return None
+                    parsed_set: set[str] = set()
+                    had_nul = False
+                    for elem in parsed:
+                        if not isinstance(elem, str):
+                            return None
+                        if "\x00" in elem:
+                            had_nul = True
+                            continue
+                        clean = elem.strip().lower()
+                        if not clean:
+                            return None
+                        parsed_set.add(clean)
+                    if had_nul and not parsed_set:
+                        return None
+                    return parsed_set
+
+                for nr in rows_narrow:
+                    bnd_set = _parse_strict_consumers(nr["allowed_consumers_json"])
+                    acct_set = _parse_strict_consumers(nr["acct_consumers_json"])
+                    ledger_set = _parse_strict_consumers(nr["ledger_consumers_json"])
+                    acct_malformed = (nr["matched_account_id"] is not None) and (acct_set is None)
+                    if bnd_set is None or acct_malformed or ledger_set is None:
+                        # Malformed legacy consumer allowlist (on binding, account, or ledger)
+                        # fails closed to an explicit empty allowlist so damaged rows never
+                        # retain positive grants or widen on share.
+                        conn.execute(
+                            """
+                            UPDATE document_bindings
+                            SET explicit_consumer_scope = 1,
+                                explicit_allowed_consumers_json = '[]',
+                                allowed_consumers_json = '[]'
+                            WHERE binding_id = ?
+                            """,
+                            (nr["binding_id"],),
+                        )
+                        continue
+                    aid_low = str(nr["account_id"] or "").strip().lower()
+                    is_quarantine = aid_low.startswith("unmapped:")
+                    bnd_scope = str(nr["bnd_owner_scope"] or "").strip().lower()
+                    acct_is_ledger = str(nr["acct_owner_scope"] or "").strip().lower() == "ledger"
+                    narrowed = (
+                        is_quarantine
+                        or bnd_scope != "ledger"
+                        or not acct_is_ledger
+                        or acct_set is None
+                        or ledger_set is None
+                        or bnd_set != acct_set
+                        or bnd_set != ledger_set
+                    )
+                    if narrowed:
+                        conn.execute(
+                            """
+                            UPDATE document_bindings
+                            SET explicit_consumer_scope = 1,
+                                explicit_allowed_consumers_json = allowed_consumers_json
+                            WHERE binding_id = ?
+                            """,
+                            (nr["binding_id"],),
+                        )
+                # Propagate explicit withholding/scope from prior inactive bindings (such as a
+                # quarantined unmapped:* row promoted into a shared account or a withheld shared
+                # document moved into a private account on v4.79.1 or an intermediate build) onto
+                # surviving implicit bindings when either (a) the surviving binding currently has
+                # NO consumer grants, OR (b) the surviving binding's active grants are a non-empty
+                # subset of the prior explicit restriction (preserving explicit quarantine grants
+                # promoted into a shared account without revoking grants or breaking pins on a
+                # v4.79.1 bind->skip->bind document where prior explicit was empty).
+                rows_implicit = conn.execute(
+                    """
+                    SELECT b.rowid AS b_rowid, b.binding_id, b.document_id, b.ledger_id,
+                           b.owner_scope, b.allowed_consumers_json
+                    FROM document_bindings b
+                    WHERE typeof(b.explicit_consumer_scope) = 'integer'
+                      AND b.explicit_consumer_scope = 0
+                    ORDER BY b.rowid ASC
+                    """
+                ).fetchall()
+                for pr in rows_implicit:
+                    cur_norm = {c.lower() for c in _parse_strict_consumers_json_raw(pr["allowed_consumers_json"])}
+                    prior_exp = conn.execute(
+                        """
+                        SELECT explicit_allowed_consumers_json AS exp_json
+                        FROM document_bindings
+                        WHERE document_id = ?
+                          AND binding_id != ?
+                          AND is_active = 0
+                          AND rowid < ?
+                          AND typeof(explicit_consumer_scope) = 'integer'
+                          AND explicit_consumer_scope = 1
+                        ORDER BY updated_at DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (pr["document_id"], pr["binding_id"], pr["b_rowid"]),
+                    ).fetchone()
+                    if prior_exp is not None:
+                        exp_list = _parse_strict_consumers_json_raw(prior_exp["exp_json"])
+                        exp_json = json.dumps(exp_list)
+                        exp_norm = {c.lower() for c in exp_list}
+                        if not cur_norm:
+                            conn.execute(
+                                """
+                                UPDATE document_bindings
+                                SET explicit_consumer_scope = 1,
+                                    explicit_allowed_consumers_json = ?,
+                                    allowed_consumers_json = '[]'
+                                WHERE binding_id = ?
+                                """,
+                                (exp_json, pr["binding_id"]),
+                            )
+                        elif cur_norm <= exp_norm:
+                            conn.execute(
+                                """
+                                UPDATE document_bindings
+                                SET explicit_consumer_scope = 1,
+                                    explicit_allowed_consumers_json = allowed_consumers_json
+                                WHERE binding_id = ?
+                                """,
+                                (pr["binding_id"],),
+                            )
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('explicit_consumer_scope_backfill_v1', '1')"
+                )
+            # Reconcile persisted consumer allowlists unconditionally on every startup so on-disk
+            # ledgers.consumers_json, accounts.consumers_json, and document_bindings.allowed_consumers_json
+            # never stay more permissive than v4.80.0 strict fail-closed evaluation (preventing a
+            # pre-4.80 rollback binary from reading a denied active or superseded binding before any write).
+            for lr in conn.execute("SELECT ledger_id, consumers_json FROM ledgers").fetchall():
+                if not _is_strict_consumers_json_raw(lr["consumers_json"]):
+                    conn.execute(
+                        """
+                        UPDATE document_bindings
+                        SET explicit_consumer_scope = 1,
+                            explicit_allowed_consumers_json = '[]',
+                            allowed_consumers_json = '[]',
+                            consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                        WHERE ledger_id = ?
+                          AND COALESCE(explicit_consumer_scope, 0) = 0
+                        """,
+                        (lr["ledger_id"],),
+                    )
+                    conn.execute(
+                        "UPDATE ledgers SET consumers_json = '[]' WHERE ledger_id = ?",
+                        (lr["ledger_id"],),
+                    )
+            excl_by_ledger_acct: dict[tuple[str, str], set[str]] = {}
+            for er in conn.execute(
+                "SELECT ledger_id, account_id, consumer FROM account_consumer_exclusions"
+            ).fetchall():
+                ex_lid = str(er["ledger_id"] or "").strip().lower()
+                ex_aid = str(er["account_id"] or "").strip()
+                ex_cons = str(er["consumer"] or "").strip().lower()
+                if ex_lid and ex_aid and ex_cons:
+                    excl_by_ledger_acct.setdefault((ex_lid, ex_aid), set()).add(ex_cons)
+            for ar in conn.execute("SELECT ledger_id, account_id, consumers_json FROM accounts").fetchall():
+                a_lid_lc = str(ar["ledger_id"] or "").strip().lower()
+                a_aid = str(ar["account_id"] or "").strip()
+                if not _is_strict_consumers_json_raw(ar["consumers_json"]):
+                    conn.execute(
+                        """
+                        UPDATE document_bindings
+                        SET explicit_consumer_scope = 1,
+                            explicit_allowed_consumers_json = '[]',
+                            allowed_consumers_json = '[]',
+                            consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                        WHERE LOWER(TRIM(ledger_id)) = ?
+                          AND account_id = ?
+                          AND COALESCE(explicit_consumer_scope, 0) = 0
+                        """,
+                        (a_lid_lc, ar["account_id"]),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET consumers_json = '[]',
+                            consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1
+                        WHERE account_id = ?
+                        """,
+                        (ar["account_id"],),
+                    )
+                else:
+                    a_excl = excl_by_ledger_acct.get((a_lid_lc, a_aid), set())
+                    if a_excl:
+                        cur_acct = _parse_strict_consumers_json_raw(ar["consumers_json"])
+                        narrowed_acct = [c for c in cur_acct if c.lower() not in a_excl]
+                        if len(narrowed_acct) != len(cur_acct):
+                            conn.execute(
+                                """
+                                UPDATE accounts
+                                SET consumers_json = ?,
+                                    consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1
+                                WHERE account_id = ?
+                                """,
+                                (json.dumps(narrowed_acct), ar["account_id"]),
+                            )
+            for br in conn.execute(
+                """
+                SELECT binding_id, ledger_id, account_id,
+                       allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json
+                FROM document_bindings
+                """
+            ).fetchall():
+                b_exp_scope = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+                b_allowed_ok = _is_strict_consumers_json_raw(br["allowed_consumers_json"])
+                b_excl = excl_by_ledger_acct.get(
+                    (str(br["ledger_id"] or "").strip().lower(), str(br["account_id"] or "").strip()),
+                    set(),
+                )
+                if b_exp_scope is None:
+                    conn.execute(
+                        """
+                        UPDATE document_bindings
+                        SET explicit_consumer_scope = 1,
+                            explicit_allowed_consumers_json = '[]',
+                            allowed_consumers_json = '[]',
+                            consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                        WHERE binding_id = ?
+                        """,
+                        (br["binding_id"],),
+                    )
+                elif b_exp_scope == 1:
+                    b_exp_ok = _is_strict_consumers_json_raw(br["explicit_allowed_consumers_json"])
+                    if not b_exp_ok or not b_allowed_ok:
+                        if br["explicit_allowed_consumers_json"] != "[]" or br["allowed_consumers_json"] != "[]":
+                            conn.execute(
+                                """
+                                UPDATE document_bindings
+                                SET explicit_allowed_consumers_json = '[]',
+                                    allowed_consumers_json = '[]',
+                                    consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                                WHERE binding_id = ?
+                                """,
+                                (br["binding_id"],),
+                            )
+                    else:
+                        exp_norm = {
+                            c.lower()
+                            for c in _parse_strict_consumers_json_raw(br["explicit_allowed_consumers_json"])
+                        }
+                        cur_allowed = _parse_strict_consumers_json_raw(br["allowed_consumers_json"])
+                        narrowed = [
+                            c for c in cur_allowed if c.lower() in exp_norm and c.lower() not in b_excl
+                        ]
+                        if len(narrowed) != len(cur_allowed):
+                            conn.execute(
+                                """
+                                UPDATE document_bindings
+                                SET allowed_consumers_json = ?,
+                                    consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                                WHERE binding_id = ?
+                                """,
+                                (json.dumps(narrowed), br["binding_id"]),
+                            )
+                else:
+                    if not b_allowed_ok:
+                        conn.execute(
+                            """
+                            UPDATE document_bindings
+                            SET explicit_consumer_scope = 1,
+                                explicit_allowed_consumers_json = '[]',
+                                allowed_consumers_json = '[]',
+                                consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                            WHERE binding_id = ?
+                            """,
+                            (br["binding_id"],),
+                        )
+                    elif b_excl:
+                        cur_allowed = _parse_strict_consumers_json_raw(br["allowed_consumers_json"])
+                        narrowed = [c for c in cur_allowed if c.lower() not in b_excl]
+                        if len(narrowed) != len(cur_allowed):
+                            conn.execute(
+                                """
+                                UPDATE document_bindings
+                                SET allowed_consumers_json = ?,
+                                    consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                                WHERE binding_id = ?
+                                """,
+                                (json.dumps(narrowed), br["binding_id"]),
+                            )
+            # Install idempotent SQLite views and triggers so pre-4.80 rollback binaries (which
+            # omit consumer_scope_write_ver, explicit_consumer_scope, account_consumer_exclusions,
+            # and consumer_grant_epoch bumps) preserve per-document withholding, per-account
+            # exclusions, and extraction cursor epochs across writes.
+            def _compact_sql(ddl: str) -> str:
+                out: list[str] = []
+                i = 0
+                n = len(ddl)
+                in_space = False
+                while i < n:
+                    ch = ddl[i]
+                    if ch == "'":
+                        if in_space and out:
+                            out.append(" ")
+                        in_space = False
+                        j = i + 1
+                        while j < n:
+                            if ddl[j] == "'":
+                                if j + 1 < n and ddl[j + 1] == "'":
+                                    j += 2
+                                    continue
+                                j += 1
+                                break
+                            j += 1
+                        out.append(ddl[i:j])
+                        i = j
+                    elif ch == "-" and i + 1 < n and ddl[i + 1] == "-":
+                        nl = ddl.find("\n", i + 2)
+                        i = n if nl == -1 else nl + 1
+                        in_space = True
+                    elif ch.isspace():
+                        in_space = True
+                        i += 1
+                    else:
+                        if in_space and out:
+                            out.append(" ")
+                        in_space = False
+                        out.append(ch)
+                        i += 1
+                return "".join(out).strip()
+
+            def _ensure_view(name: str, ddl: str) -> None:
+                desired = _compact_sql(ddl)
+                existing_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?",
+                    (name,),
+                ).fetchone()
+                if existing_row is not None and str(existing_row[0] or "").strip() == desired:
+                    return
+                conn.execute(f"DROP VIEW IF EXISTS {name}")
+                conn.execute(desired)
+
+            def _ensure_trigger(name: str, ddl: str) -> None:
+                desired = _compact_sql(ddl)
+                existing_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                    (name,),
+                ).fetchone()
+                if existing_row is not None and str(existing_row[0] or "").strip() == desired:
+                    return
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                conn.execute(desired)
+
+            # Exact Unicode lower()+strip() lookup table so SQLite triggers match Python's
+            # str.strip().lower() identically (including non-ASCII case folding, U+212A -> 'k',
+            # U+0130 -> 'i\\u0307', U+03A3 Final_Sigma, and non-merging 'ß' vs 'ss') even during
+            # rollback when an older binary writes without custom SQLite UDFs.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS unicode_lower_map (
+                    ch TEXT PRIMARY KEY,
+                    lower_ch TEXT NOT NULL,
+                    cls TEXT NOT NULL
+                ) WITHOUT ROWID
+                """
+            )
+            ul_ver = f"v1:u{unicodedata.unidata_version}"
+            ul_seeded = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'unicode_lower_map_v1'"
+            ).fetchone()
+            if ul_seeded is None or str(ul_seeded[0] or "") != ul_ver:
+                ul_rows = _get_unicode_lower_map_rows()
+                conn.execute("DELETE FROM unicode_lower_map")
+                conn.executemany(
+                    "INSERT INTO unicode_lower_map(ch, lower_ch, cls) VALUES (?, ?, ?)",
+                    ul_rows,
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('unicode_lower_map_v1', ?)",
+                    (ul_ver,),
+                )
+
+            # SQLite trim(x) strips only ASCII space; include all Unicode whitespace characters,
+            # and check json_each.type = 'text' (SQL typeof(value) is 'text' even for JSON objects/arrays).
+            _ws_ascii = "char(9,10,11,12,13,28,29,30,31,32)"
+            _ws = (
+                "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,"
+                "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+            )
+
+            def _sql_norm(expr: str) -> str:
+                e = f"COALESCE({expr},'')"
+                # Single flat recursive CTE (no nested CTEs) so SQLite >=3.45.1 parser stack
+                # stays well within YYSTACKDEPTH while matching Python str.strip().lower()
+                # exactly (including U+03A3 Final_Sigma via buffered pending-sigma state).
+                return (
+                    f"(CASE WHEN instr(CAST({e} AS BLOB),X'00')>0 THEN NULL "
+                    f"WHEN length({e})=length(CAST({e} AS BLOB)) THEN lower(trim({e},{_ws_ascii})) "
+                    f"ELSE (WITH RECURSIVE _ul(i,s,acc,pc,buf) AS ("
+                    f"SELECT 0,trim({e},{_ws}),'',0,'' UNION ALL "
+                    f"SELECT i+1,s,"
+                    f"CASE WHEN buf!='' AND m.cls='i' THEN acc "
+                    f"WHEN buf!='' AND m.cls='c' AND substr(s,i+1,1)=char(931) THEN acc||char(963)||substr(buf,2) "
+                    f"WHEN buf!='' AND m.cls='c' THEN acc||char(963)||substr(buf,2)||COALESCE(m.lower_ch,lower(substr(s,i+1,1))) "
+                    f"WHEN buf!='' THEN acc||char(962)||substr(buf,2)||COALESCE(m.lower_ch,lower(substr(s,i+1,1))) "
+                    f"WHEN substr(s,i+1,1)=char(931) AND pc=1 THEN acc "
+                    f"ELSE acc||COALESCE(m.lower_ch,lower(substr(s,i+1,1))) END,"
+                    f"CASE m.cls WHEN 'c' THEN 1 WHEN 'i' THEN pc ELSE 0 END,"
+                    f"CASE WHEN buf!='' AND m.cls='i' THEN buf||COALESCE(m.lower_ch,lower(substr(s,i+1,1))) "
+                    f"WHEN substr(s,i+1,1)=char(931) AND pc=1 THEN '1' "
+                    f"ELSE '' END "
+                    f"FROM _ul LEFT JOIN unicode_lower_map m ON m.ch=substr(s,i+1,1) "
+                    f"WHERE i<length(s)) "
+                    f"SELECT acc||CASE WHEN buf!='' THEN char(962)||substr(buf,2) ELSE '' END FROM _ul WHERE i=length(s)) END)"
+                )
+
+            # U+212A (char(8490)) is the sole non-ASCII Unicode code point whose str.lower() is ASCII ('k').
+            def _sql_is_ws(expr: str) -> str:
+                return f"(instr(CAST(COALESCE({expr}, '') AS BLOB), X'00') = 0 AND replace(lower(trim(COALESCE({expr}, ''), {_ws})), char(8490), 'k') = '{WORKSPACES_CONSUMER}')"
+
+            def _sql_not_ws(expr: str) -> str:
+                return f"(instr(CAST(COALESCE({expr}, '') AS BLOB), X'00') > 0 OR replace(lower(trim(COALESCE({expr}, ''), {_ws})), char(8490), 'k') != '{WORKSPACES_CONSUMER}')"
+
+            # Shared normalized views keep sqlite_master DDL compact so fresh SQLite
+            # connections do not pay to re-parse duplicated Unicode normalization CTEs.
+            _ensure_view(
+                "v_ledgers_norm_v1",
+                f"""
+                CREATE VIEW v_ledgers_norm_v1 AS
+                SELECT ledger_id,
+                       {_sql_norm('ledger_id')} AS lid_norm,
+                       required_group,
+                       status,
+                       consumers_json
+                FROM ledgers
+                """,
+            )
+            _ensure_view(
+                "v_documents_norm_v1",
+                f"""
+                CREATE VIEW v_documents_norm_v1 AS
+                SELECT document_id,
+                       {_sql_norm('ledger_id')} AS lid_norm,
+                       owner_scope,
+                       accounting_role
+                FROM documents
+                """,
+            )
+            _ensure_view(
+                "v_account_exclusions_norm_v1",
+                f"""
+                CREATE VIEW v_account_exclusions_norm_v1 AS
+                SELECT account_id,
+                       {_sql_norm('ledger_id')} AS lid_norm,
+                       {_sql_norm('consumer')} AS cons_norm
+                FROM account_consumer_exclusions
+                """,
+            )
+            _ensure_view(
+                "v_ledger_consumers_norm_v1",
+                f"""
+                CREATE VIEW v_ledger_consumers_norm_v1 AS
+                SELECT l.ledger_id,
+                       {_sql_norm('l.ledger_id')} AS lid_norm,
+                       l.required_group,
+                       l.status,
+                       {_sql_norm('lc.value')} AS cons_norm
+                FROM ledgers l, json_each(l.consumers_json) AS lc
+                WHERE typeof(l.consumers_json) = 'text'
+                  AND instr(CAST(l.consumers_json AS BLOB), X'00') = 0
+                  AND json_valid(l.consumers_json)
+                  AND json_type(l.consumers_json) = 'array'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_each(l.consumers_json) AS lb
+                      WHERE lb.type != 'text' OR trim(lb.value, {_ws}) = ''
+                  )
+                  AND lc.type = 'text'
+                  AND instr(CAST(lc.value AS BLOB), X'00') = 0
+                  AND trim(lc.value, {_ws}) != ''
+                """,
+            )
+            _ensure_view(
+                "v_ledger_consumers_granted_v1",
+                f"""
+                CREATE VIEW v_ledger_consumers_granted_v1 AS
+                SELECT lid_norm, cons_norm
+                FROM v_ledger_consumers_norm_v1
+                WHERE cons_norm IS NOT NULL
+                  AND (
+                      cons_norm != '{WORKSPACES_CONSUMER}'
+                      OR (
+                          trim(COALESCE(required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                          AND lower(trim(COALESCE(status, ''), {_ws})) = 'active'
+                      )
+                  )
+                """,
+            )
+            _ensure_view(
+                "v_account_consumers_norm_v1",
+                f"""
+                CREATE VIEW v_account_consumers_norm_v1 AS
+                SELECT a.account_id,
+                       {_sql_norm('a.ledger_id')} AS lid_norm,
+                       a.owner_scope,
+                       {_sql_norm('ac.value')} AS cons_norm
+                FROM accounts a, json_each(a.consumers_json) AS ac
+                WHERE typeof(a.consumers_json) = 'text'
+                  AND instr(CAST(a.consumers_json AS BLOB), X'00') = 0
+                  AND json_valid(a.consumers_json)
+                  AND json_type(a.consumers_json) = 'array'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_each(a.consumers_json) AS ab
+                      WHERE ab.type != 'text' OR trim(ab.value, {_ws}) = ''
+                  )
+                  AND ac.type = 'text'
+                  AND instr(CAST(ac.value AS BLOB), X'00') = 0
+                  AND trim(ac.value, {_ws}) != ''
+                """,
+            )
+            _ensure_view(
+                "v_binding_consumers_base_v1",
+                f"""
+                CREATE VIEW v_binding_consumers_base_v1 AS
+                SELECT s.binding_rowid,
+                       s.document_id,
+                       s.source_sha256,
+                       s.lid,
+                       s.cons
+                FROM (
+                    SELECT b.rowid AS binding_rowid,
+                           b.document_id,
+                           b.source_sha256,
+                           b.account_id,
+                           b.explicit_consumer_scope,
+                           b.explicit_allowed_consumers_json,
+                           {_sql_norm('b.ledger_id')} AS lid,
+                           {_sql_norm('c.value')} AS cons
+                    FROM document_bindings b, json_each(b.allowed_consumers_json) AS c
+                    WHERE COALESCE(b.is_active, 0) = 1
+                      AND lower(trim(COALESCE(b.owner_scope, ''), {_ws})) = 'ledger'
+                      AND lower(trim(COALESCE(b.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                      AND lower(trim(COALESCE(b.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                      AND typeof(b.allowed_consumers_json) = 'text'
+                      AND instr(CAST(b.allowed_consumers_json AS BLOB), X'00') = 0
+                      AND json_valid(b.allowed_consumers_json)
+                      AND json_type(b.allowed_consumers_json) = 'array'
+                      AND instr(CAST(b.ledger_id AS BLOB), X'00') = 0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM json_each(b.allowed_consumers_json) AS rb
+                          WHERE rb.type != 'text' OR trim(rb.value, {_ws}) = ''
+                      )
+                      AND c.type = 'text' AND instr(CAST(c.value AS BLOB), X'00') = 0 AND trim(c.value, {_ws}) != ''
+                ) s
+                WHERE (
+                    (typeof(s.explicit_consumer_scope) = 'integer' AND s.explicit_consumer_scope = 0)
+                    OR (
+                        typeof(s.explicit_consumer_scope) = 'integer'
+                        AND s.explicit_consumer_scope = 1
+                        AND typeof(s.explicit_allowed_consumers_json) = 'text'
+                        AND instr(CAST(s.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                        AND trim(s.explicit_allowed_consumers_json, {_ws}) != ''
+                        AND json_valid(s.explicit_allowed_consumers_json)
+                        AND json_type(s.explicit_allowed_consumers_json) = 'array'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(s.explicit_allowed_consumers_json) AS pb
+                            WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                        )
+                        AND EXISTS (
+                            SELECT 1 FROM json_each(s.explicit_allowed_consumers_json) AS p
+                            WHERE p.type = 'text' AND instr(CAST(p.value AS BLOB), X'00') = 0 AND trim(p.value, {_ws}) != ''
+                              AND {_sql_norm('p.value')} = s.cons
+                        )
+                    )
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM v_account_exclusions_norm_v1 ex
+                    WHERE ex.lid_norm = s.lid AND ex.account_id = s.account_id AND ex.cons_norm = s.cons
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM schema_meta rev
+                    WHERE rev.key = 'ledger_consumer_revoked:' || json_array(s.lid, s.cons) AND rev.value = '1'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM v_ledger_consumers_granted_v1 wlg
+                    WHERE wlg.lid_norm = s.lid AND wlg.cons_norm = s.cons
+                )
+                AND EXISTS (
+                    SELECT 1 FROM v_account_consumers_norm_v1 wac
+                    WHERE wac.lid_norm = s.lid
+                      AND wac.account_id = s.account_id
+                      AND lower(trim(COALESCE(wac.owner_scope, ''), {_ws})) = 'ledger'
+                      AND lower(trim(COALESCE(wac.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                      AND wac.cons_norm = s.cons
+                )
+                """,
+            )
+            _ensure_view(
+                "v_binding_effective_consumers_v1",
+                f"""
+                CREATE VIEW v_binding_effective_consumers_v1 AS
+                SELECT bc.binding_rowid,
+                       bc.document_id,
+                       bc.source_sha256,
+                       bc.lid,
+                       bc.cons
+                FROM v_binding_consumers_base_v1 bc
+                WHERE EXISTS (
+                    SELECT 1 FROM v_documents_norm_v1 wd
+                    WHERE wd.document_id = bc.document_id
+                      AND wd.lid_norm = bc.lid
+                      AND lower(trim(COALESCE(wd.owner_scope, ''), {_ws})) = 'ledger'
+                      AND lower(trim(COALESCE(wd.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                )
+                """,
+            )
+
+            _prev_explicit_expr = f"""
+                COALESCE(
+                    (SELECT CASE
+                        WHEN typeof(b.explicit_consumer_scope) = 'integer'
+                             AND b.explicit_consumer_scope = 1
+                             AND typeof(b.explicit_allowed_consumers_json) = 'text'
+                             AND instr(CAST(b.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                             AND trim(b.explicit_allowed_consumers_json, {_ws}) != ''
+                             AND json_valid(b.explicit_allowed_consumers_json)
+                             AND json_type(b.explicit_allowed_consumers_json) = 'array'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(b.explicit_allowed_consumers_json) AS pe
+                                 WHERE pe.type != 'text' OR trim(pe.value, {_ws}) = ''
+                             )
+                        THEN b.explicit_allowed_consumers_json
+                        ELSE '[]'
+                     END
+                     FROM document_bindings b
+                     WHERE b.document_id = NEW.document_id
+                       AND b.rowid < NEW.rowid
+                       AND (typeof(b.explicit_consumer_scope) != 'integer' OR b.explicit_consumer_scope != 0)
+                     ORDER BY b.rowid DESC
+                     LIMIT 1),
+                    '[]'
+                )
+            """
+            _narrowed_intersect_expr = f"""
+                (SELECT CASE
+                    WHEN lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) != 'ledger' THEN '[]'
+                    WHEN NOT (
+                        typeof(NEW.allowed_consumers_json) = 'text'
+                        AND instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') = 0
+                        AND trim(NEW.allowed_consumers_json, {_ws}) != ''
+                        AND json_valid(NEW.allowed_consumers_json)
+                        AND json_type(NEW.allowed_consumers_json) = 'array'
+                    ) THEN '[]'
+                    WHEN EXISTS (
+                        SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS nb
+                        WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                    ) THEN '[]'
+                    WHEN EXISTS (
+                        SELECT 1 FROM json_each(pe.prev_json) AS pb
+                        WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                    ) THEN '[]'
+                    ELSE COALESCE(
+                        (SELECT json_group_array(val) FROM (
+                            SELECT DISTINCT n.value AS val
+                            FROM json_each(NEW.allowed_consumers_json) AS n
+                            WHERE n.type = 'text'
+                              AND instr(CAST(n.value AS BLOB), X'00') = 0
+                              AND trim(n.value, {_ws}) != ''
+                              AND EXISTS (
+                                  SELECT 1
+                                  FROM json_each(pe.prev_json) AS p
+                                  WHERE p.type = 'text'
+                                    AND instr(CAST(p.value AS BLOB), X'00') = 0
+                                    AND trim(p.value, {_ws}) != ''
+                                    AND {_sql_norm('p.value')} = {_sql_norm('n.value')}
+                              )
+                            ORDER BY lower(trim(n.value))
+                        )),
+                        '[]'
+                    )
+                END FROM (SELECT ({_prev_explicit_expr}) AS prev_json) pe)
+            """
+
+            def _nul_only_array_sql(col_expr: str) -> str:
+                return f"""(
+                    EXISTS (
+                        SELECT 1 FROM json_each({col_expr}) AS ne
+                        WHERE ne.type = 'text' AND instr(CAST(ne.value AS BLOB), X'00') > 0
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM json_each({col_expr}) AS ve
+                        WHERE ve.type = 'text' AND instr(CAST(ve.value AS BLOB), X'00') = 0 AND trim(ve.value, {_ws}) != ''
+                    )
+                )"""
+
+            _malformed_scope_cond = f"""
+                (
+                    typeof(NEW.explicit_consumer_scope) != 'integer'
+                    OR NEW.explicit_consumer_scope NOT IN (0, 1)
+                    OR typeof(NEW.allowed_consumers_json) != 'text'
+                    OR instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') > 0
+                    OR trim(NEW.allowed_consumers_json, {_ws}) = ''
+                    OR NOT (
+                        json_valid(NEW.allowed_consumers_json)
+                        AND json_type(NEW.allowed_consumers_json) = 'array'
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS nb
+                        WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                    )
+                    OR {_nul_only_array_sql('NEW.allowed_consumers_json')}
+                    OR (
+                        typeof(NEW.explicit_consumer_scope) = 'integer'
+                        AND NEW.explicit_consumer_scope = 1
+                        AND (
+                            typeof(NEW.explicit_allowed_consumers_json) != 'text'
+                            OR instr(CAST(NEW.explicit_allowed_consumers_json AS BLOB), X'00') > 0
+                            OR trim(NEW.explicit_allowed_consumers_json, {_ws}) = ''
+                            OR NOT (
+                                json_valid(NEW.explicit_allowed_consumers_json)
+                                AND json_type(NEW.explicit_allowed_consumers_json) = 'array'
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM json_each(NEW.explicit_allowed_consumers_json) AS neb
+                                WHERE neb.type != 'text' OR trim(neb.value, {_ws}) = ''
+                            )
+                            OR {_nul_only_array_sql('NEW.explicit_allowed_consumers_json')}
+                        )
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM accounts a
+                        WHERE a.account_id = NEW.account_id
+                          AND (
+                              typeof(a.consumers_json) != 'text'
+                              OR instr(CAST(a.consumers_json AS BLOB), X'00') > 0
+                              OR trim(a.consumers_json, {_ws}) = ''
+                              OR NOT (
+                                  json_valid(a.consumers_json)
+                                  AND json_type(a.consumers_json) = 'array'
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM json_each(a.consumers_json) AS ac
+                                  WHERE ac.type != 'text' OR trim(ac.value, {_ws}) = ''
+                              )
+                              OR {_nul_only_array_sql('a.consumers_json')}
+                          )
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM (SELECT {_sql_norm('NEW.ledger_id')} AS nlid) _nl
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM v_ledgers_norm_v1 l WHERE l.lid_norm = _nl.nlid
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM v_ledgers_norm_v1 l
+                            WHERE l.lid_norm = _nl.nlid
+                              AND (
+                                  typeof(l.consumers_json) != 'text'
+                                  OR instr(CAST(l.consumers_json AS BLOB), X'00') > 0
+                                  OR trim(l.consumers_json, {_ws}) = ''
+                                  OR NOT (
+                                      json_valid(l.consumers_json)
+                                      AND json_type(l.consumers_json) = 'array'
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM json_each(l.consumers_json) AS lc
+                                      WHERE lc.type != 'text' OR trim(lc.value, {_ws}) = ''
+                                  )
+                                  OR {_nul_only_array_sql('l.consumers_json')}
+                              )
+                        )
+                    )
+                )
+            """
+
+            _conservative_explicit_cond = f"""
+                (
+                    lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) != 'ledger'
+                    OR lower(trim(COALESCE(NEW.account_id, ''), {_ws})) LIKE 'unmapped:%'
+                    OR (
+                        typeof(NEW.allowed_consumers_json) = 'text'
+                        AND instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') = 0
+                        AND json_valid(NEW.allowed_consumers_json)
+                        AND json_type(NEW.allowed_consumers_json) = 'array'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS bc
+                            WHERE bc.type = 'text'
+                              AND instr(CAST(bc.value AS BLOB), X'00') = 0
+                              AND trim(bc.value, {_ws}) != ''
+                        )
+                    )
+                    OR NOT EXISTS (
+                        SELECT 1 FROM accounts a WHERE a.account_id = NEW.account_id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM accounts a
+                        WHERE a.account_id = NEW.account_id
+                          AND lower(trim(COALESCE(a.owner_scope, ''), {_ws})) != 'ledger'
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM (
+                            WITH _nl AS (SELECT {_sql_norm('NEW.ledger_id')} AS nlid),
+                                 _bc AS (
+                                     SELECT {_sql_norm('bc.value')} AS c
+                                     FROM json_each(NEW.allowed_consumers_json) AS bc
+                                     WHERE bc.type = 'text'
+                                       AND instr(CAST(bc.value AS BLOB), X'00') = 0
+                                       AND trim(bc.value, {_ws}) != ''
+                                 )
+                            SELECT 1 FROM _nl
+                            WHERE EXISTS (
+                                SELECT 1 FROM v_account_exclusions_norm_v1 ex
+                                WHERE ex.lid_norm = _nl.nlid AND ex.account_id = NEW.account_id
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM v_account_consumers_norm_v1 ac
+                                WHERE ac.account_id = NEW.account_id
+                                  AND NOT EXISTS (SELECT 1 FROM _bc WHERE _bc.c = ac.cons_norm)
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM _bc
+                                WHERE NOT EXISTS (
+                                    SELECT 1 FROM v_account_consumers_norm_v1 ac
+                                    WHERE ac.account_id = NEW.account_id AND ac.cons_norm = _bc.c
+                                )
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM v_ledger_consumers_norm_v1 lc
+                                WHERE lc.lid_norm = _nl.nlid
+                                  AND NOT EXISTS (SELECT 1 FROM _bc WHERE _bc.c = lc.cons_norm)
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM _bc
+                                WHERE EXISTS (SELECT 1 FROM v_ledgers_norm_v1 l WHERE l.lid_norm = _nl.nlid)
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM v_ledger_consumers_norm_v1 lc
+                                      WHERE lc.lid_norm = _nl.nlid AND lc.cons_norm = _bc.c
+                                  )
+                            )
+                        )
+                    )
+                )
+            """
+
+            def _ledger_consumer_revoked_norm_sql(lid_norm: str, cons_norm: str) -> str:
+                return f"""EXISTS (
+                    SELECT 1 FROM schema_meta rev
+                    WHERE rev.key = 'ledger_consumer_revoked:' || json_array({lid_norm}, {cons_norm})
+                      AND rev.value = '1'
+                )"""
+
+            def _account_consumer_excluded_norm_sql(lid_norm: str, aid_expr: str, cons_norm: str) -> str:
+                return f"""EXISTS (
+                    SELECT 1 FROM v_account_exclusions_norm_v1 ex
+                    WHERE ex.lid_norm = {lid_norm}
+                      AND ex.account_id = {aid_expr}
+                      AND ex.cons_norm = {cons_norm}
+                )"""
+
+            # Clear any stale ledger revocation marker if the ledger holds consent,
+            # and backfill revocation markers for any existing disconnected ACL ledgers so
+            # rollback to v4.79.2 cannot re-enable sharing via stale connected catalog imports.
+            conn.execute(
+                f"""
+                DELETE FROM schema_meta
+                WHERE key IN (
+                    SELECT 'ledger_consumer_revoked:' || json_array(l.lid_norm, '{WORKSPACES_CONSUMER}')
+                    FROM v_ledgers_norm_v1 l
+                    WHERE trim(COALESCE(l.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                      AND lower(trim(COALESCE(l.status, ''), {_ws})) = 'active'
+                      AND typeof(l.consumers_json) = 'text'
+                      AND instr(CAST(l.consumers_json AS BLOB), X'00') = 0
+                      AND json_valid(l.consumers_json)
+                      AND json_type(l.consumers_json) = 'array'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM json_each(l.consumers_json) AS lb
+                          WHERE lb.type != 'text' OR trim(lb.value, {_ws}) = ''
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(l.consumers_json) AS lc
+                          WHERE lc.type = 'text'
+                            AND {_sql_is_ws('lc.value')}
+                      )
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT OR IGNORE INTO schema_meta(key, value)
+                SELECT 'ledger_consumer_revoked:' || json_array(l.lid_norm, '{WORKSPACES_CONSUMER}'), '1'
+                FROM v_ledgers_norm_v1 l
+                WHERE trim(COALESCE(l.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                  AND NOT (
+                      typeof(l.consumers_json) = 'text'
+                      AND instr(CAST(l.consumers_json AS BLOB), X'00') = 0
+                      AND json_valid(l.consumers_json)
+                      AND json_type(l.consumers_json) = 'array'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM json_each(l.consumers_json) AS lb
+                          WHERE lb.type != 'text' OR trim(lb.value, {_ws}) = ''
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(l.consumers_json) AS lc
+                          WHERE lc.type = 'text'
+                            AND {_sql_is_ws('lc.value')}
+                      )
+                  )
+                """
+            )
+
+            def _strip_binding_exclusions_stmt(col_expr: str) -> str:
+                return f"""
+                UPDATE document_bindings
+                SET allowed_consumers_json = '[]',
+                    explicit_consumer_scope = 1,
+                    explicit_allowed_consumers_json = '[]'
+                WHERE rowid = NEW.rowid
+                  AND (
+                      typeof({col_expr}) != 'text'
+                      OR instr(CAST({col_expr} AS BLOB), X'00') > 0
+                      OR trim({col_expr}, {_ws}) = ''
+                      OR NOT (json_valid({col_expr}) AND json_type({col_expr}) = 'array')
+                  );
+                UPDATE document_bindings
+                SET allowed_consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each({col_expr}) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) OR {_nul_only_array_sql(col_expr)} THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT s.val AS val
+                                FROM (
+                                    SELECT n.value AS val,
+                                           {_sql_norm('NEW.ledger_id')} AS nlid,
+                                           {_sql_norm('n.value')} AS cn
+                                    FROM json_each({col_expr}) AS n
+                                    WHERE n.type = 'text'
+                                      AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                ) s
+                                WHERE NOT {_account_consumer_excluded_norm_sql('s.nlid', 'NEW.account_id', 's.cn')}
+                                  AND NOT {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                                ORDER BY lower(trim(s.val))
+                            )),
+                            '[]'
+                        )
+                    END,
+                    explicit_consumer_scope = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each({col_expr}) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) OR {_nul_only_array_sql(col_expr)} THEN 1
+                        ELSE explicit_consumer_scope
+                    END,
+                    explicit_allowed_consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each({col_expr}) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) OR {_nul_only_array_sql(col_expr)} THEN '[]'
+                        ELSE explicit_allowed_consumers_json
+                    END
+                WHERE rowid = NEW.rowid
+                  AND typeof({col_expr}) = 'text'
+                  AND instr(CAST({col_expr} AS BLOB), X'00') = 0
+                  AND json_valid({col_expr})
+                  AND json_type({col_expr}) = 'array'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM (
+                          SELECT n.type AS tp,
+                                 n.value AS val,
+                                 {_sql_norm('NEW.ledger_id')} AS nlid,
+                                 CASE WHEN n.type = 'text' AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                      THEN {_sql_norm('n.value')} END AS cn
+                          FROM json_each({col_expr}) AS n
+                      ) s
+                      WHERE s.tp != 'text'
+                         OR trim(s.val, {_ws}) = ''
+                         OR instr(CAST(s.val AS BLOB), X'00') > 0
+                         OR {_account_consumer_excluded_norm_sql('s.nlid', 'NEW.account_id', 's.cn')}
+                         OR {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                  );
+                """
+
+            _strip_exclusions_stmt = _strip_binding_exclusions_stmt("allowed_consumers_json")
+
+            _prev_binding_malformed_cond = f"""(
+                EXISTS (
+                    SELECT 1 FROM (
+                        SELECT b.allowed_consumers_json AS prev_ac,
+                               b.explicit_consumer_scope AS prev_ecs,
+                               b.explicit_allowed_consumers_json AS prev_eac
+                        FROM document_bindings b
+                        WHERE b.document_id = NEW.document_id
+                          AND b.rowid < NEW.rowid
+                        ORDER BY b.rowid DESC
+                        LIMIT 1
+                    ) prev_b
+                    WHERE typeof(prev_b.prev_ecs) != 'integer'
+                       OR prev_b.prev_ecs NOT IN (0, 1)
+                       OR typeof(prev_b.prev_ac) != 'text'
+                       OR instr(CAST(prev_b.prev_ac AS BLOB), X'00') > 0
+                       OR trim(prev_b.prev_ac, {_ws}) = ''
+                       OR NOT (json_valid(prev_b.prev_ac) AND json_type(prev_b.prev_ac) = 'array')
+                       OR EXISTS (
+                           SELECT 1 FROM json_each(prev_b.prev_ac) AS pbm
+                           WHERE pbm.type != 'text' OR trim(pbm.value, {_ws}) = ''
+                       )
+                       OR {_nul_only_array_sql('prev_b.prev_ac')}
+                       OR (
+                           typeof(prev_b.prev_ecs) = 'integer'
+                           AND prev_b.prev_ecs = 1
+                           AND (
+                               typeof(prev_b.prev_eac) != 'text'
+                               OR instr(CAST(prev_b.prev_eac AS BLOB), X'00') > 0
+                               OR trim(prev_b.prev_eac, {_ws}) = ''
+                               OR NOT (json_valid(prev_b.prev_eac) AND json_type(prev_b.prev_eac) = 'array')
+                               OR EXISTS (
+                                   SELECT 1 FROM json_each(prev_b.prev_eac) AS pem
+                                   WHERE pem.type != 'text' OR trim(pem.value, {_ws}) = ''
+                               )
+                               OR {_nul_only_array_sql('prev_b.prev_eac')}
+                           )
+                       )
+                )
+                OR EXISTS (
+                    SELECT 1 FROM document_bindings b
+                    WHERE b.document_id = NEW.document_id
+                      AND b.rowid < NEW.rowid
+                      AND (typeof(b.explicit_consumer_scope) != 'integer' OR b.explicit_consumer_scope NOT IN (0, 1))
+                )
+            )"""
+
+            _ensure_trigger(
+                "trg_bindings_preserve_explicit_scope_insert_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_preserve_explicit_scope_insert_v1
+                AFTER INSERT ON document_bindings
+                WHEN COALESCE(NEW.consumer_scope_write_ver, 0) = 0
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('_suppress_ins_epoch:' || NEW.rowid, '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+
+                    -- 1. Prior explicit scope exists: narrow BOTH explicit_allowed_consumers_json
+                    --    and allowed_consumers_json to intersect(NEW, prev_explicit) so newly
+                    --    withheld docs stay withheld across subsequent legacy period-only edits.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = ({_narrowed_intersect_expr})
+                    WHERE rowid = NEW.rowid
+                      AND EXISTS (
+                          SELECT 1
+                          FROM document_bindings b
+                          WHERE b.document_id = NEW.document_id
+                            AND b.rowid < NEW.rowid
+                            AND typeof(b.explicit_consumer_scope) = 'integer'
+                            AND b.explicit_consumer_scope = 1
+                      );
+                    UPDATE document_bindings
+                    SET allowed_consumers_json = explicit_allowed_consumers_json
+                    WHERE rowid = NEW.rowid
+                      AND EXISTS (
+                          SELECT 1
+                          FROM document_bindings b
+                          WHERE b.document_id = NEW.document_id
+                            AND b.rowid < NEW.rowid
+                            AND typeof(b.explicit_consumer_scope) = 'integer'
+                            AND b.explicit_consumer_scope = 1
+                      );
+
+                    -- 2. Malformed or blank consumer allowlists or invalid scope flags on binding,
+                    --    prior binding, account, or ledger ALWAYS fail closed to explicit empty allowlist.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = '[]',
+                        allowed_consumers_json = '[]'
+                    WHERE rowid = NEW.rowid
+                      AND ({_malformed_scope_cond} OR {_prev_binding_malformed_cond});
+
+                    -- 3. Conservative classification (matching migration backfill): any scope
+                    --    mismatch, quarantine, missing/excluded account, or difference from
+                    --    either account OR ledger consumers marks explicit_consumer_scope = 1.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = NEW.allowed_consumers_json
+                    WHERE rowid = NEW.rowid
+                      AND typeof(explicit_consumer_scope) = 'integer'
+                      AND explicit_consumer_scope = 0
+                      AND {_conservative_explicit_cond};
+
+                    -- 4. Strip consumers excluded for this account while preserving explicit intent.
+                    {_strip_exclusions_stmt}
+
+                    DELETE FROM schema_meta
+                    WHERE key = '_suppress_ins_epoch:' || NEW.rowid;
+
+                    -- 5. Advance consumer grant epochs for legacy writes using effective post-trigger grants
+                    --    so excluded/withheld writes never invalidate consumer cursors.
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                        FROM v_binding_effective_consumers_v1
+                        WHERE binding_rowid = NEW.rowid
+                           OR (document_id = NEW.document_id AND binding_rowid < NEW.rowid)
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+
+            _old_explicit_expr = f"""
+                CASE
+                    WHEN typeof(OLD.explicit_allowed_consumers_json) = 'text'
+                         AND instr(CAST(OLD.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                         AND trim(OLD.explicit_allowed_consumers_json, {_ws}) != ''
+                         AND json_valid(OLD.explicit_allowed_consumers_json)
+                         AND json_type(OLD.explicit_allowed_consumers_json) = 'array'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM json_each(OLD.explicit_allowed_consumers_json) AS pe
+                             WHERE pe.type != 'text' OR trim(pe.value, {_ws}) = ''
+                         )
+                    THEN OLD.explicit_allowed_consumers_json
+                    ELSE '[]'
+                END
+            """
+            _old_malformed_cond = f"""(
+                typeof(OLD.explicit_consumer_scope) != 'integer'
+                OR OLD.explicit_consumer_scope NOT IN (0, 1)
+                OR typeof(OLD.allowed_consumers_json) != 'text'
+                OR instr(CAST(OLD.allowed_consumers_json AS BLOB), X'00') > 0
+                OR trim(OLD.allowed_consumers_json, {_ws}) = ''
+                OR NOT (
+                    json_valid(OLD.allowed_consumers_json)
+                    AND json_type(OLD.allowed_consumers_json) = 'array'
+                )
+                OR EXISTS (
+                    SELECT 1 FROM json_each(OLD.allowed_consumers_json) AS ob
+                    WHERE ob.type != 'text' OR trim(ob.value, {_ws}) = ''
+                )
+                OR {_nul_only_array_sql('OLD.allowed_consumers_json')}
+                OR (
+                    typeof(OLD.explicit_consumer_scope) = 'integer'
+                    AND OLD.explicit_consumer_scope = 1
+                    AND (
+                        typeof(OLD.explicit_allowed_consumers_json) != 'text'
+                        OR instr(CAST(OLD.explicit_allowed_consumers_json AS BLOB), X'00') > 0
+                        OR trim(OLD.explicit_allowed_consumers_json, {_ws}) = ''
+                        OR NOT (
+                            json_valid(OLD.explicit_allowed_consumers_json)
+                            AND json_type(OLD.explicit_allowed_consumers_json) = 'array'
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM json_each(OLD.explicit_allowed_consumers_json) AS oeb
+                            WHERE oeb.type != 'text' OR trim(oeb.value, {_ws}) = ''
+                        )
+                        OR {_nul_only_array_sql('OLD.explicit_allowed_consumers_json')}
+                    )
+                )
+            )"""
+            _reactivate_intersect_expr = f"""
+                (SELECT CASE
+                    WHEN lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) != 'ledger' THEN '[]'
+                    WHEN NOT (
+                        typeof(NEW.allowed_consumers_json) = 'text'
+                        AND instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') = 0
+                        AND trim(NEW.allowed_consumers_json, {_ws}) != ''
+                        AND json_valid(NEW.allowed_consumers_json)
+                        AND json_type(NEW.allowed_consumers_json) = 'array'
+                    ) THEN '[]'
+                    WHEN EXISTS (
+                        SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS nb
+                        WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                    ) THEN '[]'
+                    WHEN EXISTS (
+                        SELECT 1 FROM json_each(pe.prev_json) AS pb
+                        WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                    ) THEN '[]'
+                    WHEN typeof(NEW.explicit_consumer_scope) = 'integer'
+                     AND NEW.explicit_consumer_scope = 1
+                     AND (
+                         typeof(NEW.explicit_allowed_consumers_json) != 'text'
+                         OR instr(CAST(NEW.explicit_allowed_consumers_json AS BLOB), X'00') > 0
+                         OR trim(NEW.explicit_allowed_consumers_json, {_ws}) = ''
+                         OR NOT (
+                             json_valid(NEW.explicit_allowed_consumers_json)
+                             AND json_type(NEW.explicit_allowed_consumers_json) = 'array'
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM json_each(NEW.explicit_allowed_consumers_json) AS neb
+                             WHERE neb.type != 'text' OR trim(neb.value, {_ws}) = ''
+                         )
+                         OR {_nul_only_array_sql('NEW.explicit_allowed_consumers_json')}
+                     ) THEN '[]'
+                    ELSE COALESCE(
+                        (SELECT json_group_array(val) FROM (
+                            SELECT DISTINCT n.value AS val
+                            FROM json_each(NEW.allowed_consumers_json) AS n
+                            WHERE n.type = 'text'
+                              AND instr(CAST(n.value AS BLOB), X'00') = 0
+                              AND trim(n.value, {_ws}) != ''
+                              AND EXISTS (
+                                  SELECT 1
+                                  FROM json_each(pe.prev_json) AS p
+                                  WHERE p.type = 'text'
+                                    AND instr(CAST(p.value AS BLOB), X'00') = 0
+                                    AND trim(p.value, {_ws}) != ''
+                                    AND {_sql_norm('p.value')} = {_sql_norm('n.value')}
+                              )
+                              AND (
+                                  NOT (
+                                      typeof(NEW.explicit_consumer_scope) = 'integer'
+                                      AND NEW.explicit_consumer_scope = 1
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM json_each(NEW.explicit_allowed_consumers_json) AS ne
+                                      WHERE ne.type = 'text'
+                                        AND instr(CAST(ne.value AS BLOB), X'00') = 0
+                                        AND trim(ne.value, {_ws}) != ''
+                                        AND {_sql_norm('ne.value')} = {_sql_norm('n.value')}
+                                  )
+                              )
+                            ORDER BY lower(trim(n.value))
+                        )),
+                        '[]'
+                    )
+                END FROM (SELECT ({_old_explicit_expr}) AS prev_json) pe)
+            """
+
+            _ensure_trigger(
+                "trg_bindings_preserve_explicit_scope_reactivate_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_preserve_explicit_scope_reactivate_v1
+                AFTER UPDATE OF allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json ON document_bindings
+                WHEN COALESCE(OLD.is_active, 0) = 0
+                 AND COALESCE(NEW.is_active, 0) = 1
+                 AND COALESCE(NEW.consumer_scope_write_ver, 0) = COALESCE(OLD.consumer_scope_write_ver, 0)
+                BEGIN
+                    -- 1. Legacy in-place reactivation of a binding with prior explicit scope:
+                    --    narrow BOTH explicit_allowed_consumers_json and allowed_consumers_json so
+                    --    withholding applied during reactivation survives subsequent period edits.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = ({_reactivate_intersect_expr})
+                    WHERE rowid = NEW.rowid
+                      AND typeof(OLD.explicit_consumer_scope) = 'integer'
+                      AND OLD.explicit_consumer_scope = 1;
+                    UPDATE document_bindings
+                    SET allowed_consumers_json = explicit_allowed_consumers_json
+                    WHERE rowid = NEW.rowid
+                      AND typeof(OLD.explicit_consumer_scope) = 'integer'
+                      AND OLD.explicit_consumer_scope = 1;
+
+                    -- 2. Malformed or blank consumer allowlists or invalid scope flags on binding,
+                    --    prior binding, account, or ledger ALWAYS fail closed to explicit empty allowlist.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = '[]',
+                        allowed_consumers_json = '[]'
+                    WHERE rowid = NEW.rowid
+                      AND ({_malformed_scope_cond} OR {_old_malformed_cond});
+
+                    -- 3. Conservative classification for reactivated implicit bindings.
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = NEW.allowed_consumers_json
+                    WHERE rowid = NEW.rowid
+                      AND typeof(explicit_consumer_scope) = 'integer'
+                      AND explicit_consumer_scope = 0
+                      AND {_conservative_explicit_cond};
+
+                    -- 4. Strip consumers excluded for this account while preserving explicit intent.
+                    {_strip_exclusions_stmt}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_bindings_preserve_explicit_scope_update_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_preserve_explicit_scope_update_v1
+                AFTER UPDATE OF allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json ON document_bindings
+                WHEN (
+                    (
+                        typeof(NEW.explicit_consumer_scope) = 'integer'
+                        AND NEW.explicit_consumer_scope = 1
+                    )
+                    OR typeof(NEW.explicit_consumer_scope) != 'integer'
+                    OR NEW.explicit_consumer_scope NOT IN (0, 1)
+                    OR (
+                        (typeof(OLD.explicit_consumer_scope) != 'integer' OR OLD.explicit_consumer_scope NOT IN (0, 1))
+                        AND COALESCE(NEW.consumer_scope_write_ver, 0) = COALESCE(OLD.consumer_scope_write_ver, 0)
+                    )
+                )
+                 AND NOT (
+                     COALESCE(OLD.is_active, 0) = 0
+                     AND COALESCE(NEW.is_active, 0) = 1
+                     AND COALESCE(NEW.consumer_scope_write_ver, 0) = COALESCE(OLD.consumer_scope_write_ver, 0)
+                     AND typeof(OLD.explicit_consumer_scope) = 'integer'
+                     AND OLD.explicit_consumer_scope = 1
+                 )
+                BEGIN
+                    UPDATE document_bindings
+                    SET explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = '[]',
+                        allowed_consumers_json = '[]'
+                    WHERE rowid = NEW.rowid
+                      AND (
+                          typeof(NEW.explicit_consumer_scope) != 'integer'
+                          OR NEW.explicit_consumer_scope NOT IN (0, 1)
+                          OR (
+                              (typeof(OLD.explicit_consumer_scope) != 'integer' OR OLD.explicit_consumer_scope NOT IN (0, 1))
+                              AND COALESCE(NEW.consumer_scope_write_ver, 0) = COALESCE(OLD.consumer_scope_write_ver, 0)
+                          )
+                      );
+
+                    UPDATE document_bindings
+                    SET explicit_allowed_consumers_json = '[]',
+                        allowed_consumers_json = '[]'
+                    WHERE rowid = NEW.rowid
+                      AND typeof(NEW.explicit_consumer_scope) = 'integer'
+                      AND NEW.explicit_consumer_scope = 1
+                      AND typeof(OLD.explicit_consumer_scope) = 'integer'
+                      AND OLD.explicit_consumer_scope IN (0, 1)
+                      AND (
+                          typeof(NEW.explicit_allowed_consumers_json) != 'text'
+                          OR instr(CAST(NEW.explicit_allowed_consumers_json AS BLOB), X'00') > 0
+                          OR trim(NEW.explicit_allowed_consumers_json, {_ws}) = ''
+                          OR NOT (
+                              json_valid(NEW.explicit_allowed_consumers_json)
+                              AND json_type(NEW.explicit_allowed_consumers_json) = 'array'
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM json_each(NEW.explicit_allowed_consumers_json) AS pb
+                              WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                          )
+                          OR {_nul_only_array_sql('NEW.explicit_allowed_consumers_json')}
+                      );
+
+                    UPDATE document_bindings
+                    SET allowed_consumers_json = CASE
+                        WHEN lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) != 'ledger' THEN '[]'
+                        WHEN NOT (
+                            typeof(NEW.allowed_consumers_json) = 'text'
+                            AND instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') = 0
+                            AND json_valid(NEW.allowed_consumers_json)
+                            AND json_type(NEW.allowed_consumers_json) = 'array'
+                        ) THEN '[]'
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) THEN '[]'
+                        WHEN NOT (
+                            typeof(NEW.explicit_allowed_consumers_json) = 'text'
+                            AND instr(CAST(NEW.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                            AND trim(NEW.explicit_allowed_consumers_json, {_ws}) != ''
+                            AND json_valid(NEW.explicit_allowed_consumers_json)
+                            AND json_type(NEW.explicit_allowed_consumers_json) = 'array'
+                        ) THEN '[]'
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.explicit_allowed_consumers_json) AS pb
+                            WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                        ) THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT n.value AS val
+                                FROM json_each(NEW.allowed_consumers_json) AS n
+                                WHERE n.type = 'text'
+                                  AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                  AND trim(n.value, {_ws}) != ''
+                                  AND EXISTS (
+                                      SELECT 1
+                                      FROM json_each(NEW.explicit_allowed_consumers_json) AS p
+                                      WHERE p.type = 'text'
+                                        AND instr(CAST(p.value AS BLOB), X'00') = 0
+                                        AND trim(p.value, {_ws}) != ''
+                                        AND {_sql_norm('p.value')} = {_sql_norm('n.value')}
+                                  )
+                                ORDER BY lower(trim(n.value))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE rowid = NEW.rowid
+                      AND typeof(NEW.explicit_consumer_scope) = 'integer'
+                      AND NEW.explicit_consumer_scope = 1
+                      AND typeof(OLD.explicit_consumer_scope) = 'integer'
+                      AND OLD.explicit_consumer_scope IN (0, 1)
+                      AND (
+                          (lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) != 'ledger' AND NEW.allowed_consumers_json != '[]')
+                          OR NOT (
+                              typeof(NEW.allowed_consumers_json) = 'text'
+                              AND instr(CAST(NEW.allowed_consumers_json AS BLOB), X'00') = 0
+                              AND json_valid(NEW.allowed_consumers_json)
+                              AND json_type(NEW.allowed_consumers_json) = 'array'
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM json_each(NEW.allowed_consumers_json) AS nb
+                              WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                          )
+                          OR NOT (
+                              typeof(NEW.explicit_allowed_consumers_json) = 'text'
+                              AND instr(CAST(NEW.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                              AND trim(NEW.explicit_allowed_consumers_json, {_ws}) != ''
+                              AND json_valid(NEW.explicit_allowed_consumers_json)
+                              AND json_type(NEW.explicit_allowed_consumers_json) = 'array'
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM json_each(NEW.explicit_allowed_consumers_json) AS pb
+                              WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                          )
+                          OR EXISTS (
+                              SELECT 1
+                              FROM json_each(NEW.allowed_consumers_json) AS n
+                              WHERE n.type != 'text'
+                                 OR instr(CAST(n.value AS BLOB), X'00') > 0
+                                 OR trim(n.value, {_ws}) = ''
+                                 OR NOT EXISTS (
+                                     SELECT 1
+                                     FROM json_each(NEW.explicit_allowed_consumers_json) AS p
+                                     WHERE p.type = 'text'
+                                       AND instr(CAST(p.value AS BLOB), X'00') = 0
+                                       AND trim(p.value, {_ws}) != ''
+                                       AND {_sql_norm('p.value')} = {_sql_norm('n.value')}
+                                 )
+                          )
+                      );
+                END
+                """,
+            )
+            def _ledger_revocation_enforce_body() -> str:
+                return f"""
+                    UPDATE ledgers
+                    SET consumers_json = '[]'
+                    WHERE ledger_id = NEW.ledger_id
+                      AND (
+                          typeof(NEW.consumers_json) != 'text'
+                          OR instr(CAST(NEW.consumers_json AS BLOB), X'00') > 0
+                          OR trim(NEW.consumers_json, {_ws}) = ''
+                          OR NOT (json_valid(NEW.consumers_json) AND json_type(NEW.consumers_json) = 'array')
+                      );
+                    UPDATE ledgers
+                    SET consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) OR {_nul_only_array_sql('NEW.consumers_json')} THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT s.val AS val
+                                FROM (
+                                    SELECT n.value AS val,
+                                           {_sql_norm('NEW.ledger_id')} AS nlid,
+                                           {_sql_norm('n.value')} AS cn
+                                    FROM json_each(NEW.consumers_json) AS n
+                                    WHERE n.type = 'text'
+                                      AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                ) s
+                                WHERE NOT {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                                ORDER BY lower(trim(s.val))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE ledger_id = NEW.ledger_id
+                      AND typeof(NEW.consumers_json) = 'text'
+                      AND instr(CAST(NEW.consumers_json AS BLOB), X'00') = 0
+                      AND json_valid(NEW.consumers_json)
+                      AND json_type(NEW.consumers_json) = 'array'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM (
+                              SELECT n.type AS tp,
+                                     n.value AS val,
+                                     {_sql_norm('NEW.ledger_id')} AS nlid,
+                                     CASE WHEN n.type = 'text' AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                          THEN {_sql_norm('n.value')} END AS cn
+                              FROM json_each(NEW.consumers_json) AS n
+                          ) s
+                          WHERE s.tp != 'text'
+                             OR trim(s.val, {_ws}) = ''
+                             OR instr(CAST(s.val AS BLOB), X'00') > 0
+                             OR {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                      );
+                """
+
+            def _ledger_has_ws_sql(ref: str) -> str:
+                return f"""(
+                    typeof({ref}.consumers_json) = 'text'
+                    AND instr(CAST({ref}.consumers_json AS BLOB), X'00') = 0
+                    AND json_valid({ref}.consumers_json)
+                    AND json_type({ref}.consumers_json) = 'array'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM json_each({ref}.consumers_json) AS lb
+                        WHERE lb.type != 'text' OR trim(lb.value, {_ws}) = ''
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM json_each({ref}.consumers_json) AS lc
+                        WHERE lc.type = 'text'
+                          AND {_sql_is_ws('lc.value')}
+                    )
+                )"""
+
+            def _ledger_revocation_record_body(*, include_old_epoch_bump: bool) -> str:
+                epoch_bump = (
+                    f"""
+                    INSERT INTO schema_meta(key, value)
+                    SELECT
+                        'consumer_grant_epoch:' || json_array(s.nlid, '{WORKSPACES_CONSUMER}'),
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch:' || json_array(s.nlid, '{WORKSPACES_CONSUMER}')
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (SELECT {_sql_norm('NEW.ledger_id')} AS nlid, {_sql_norm('OLD.ledger_id')} AS olid) s
+                    WHERE lower(trim(COALESCE(OLD.status, ''), {_ws})) = 'active'
+                      AND trim(COALESCE(OLD.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                      AND {_ledger_has_ws_sql('OLD')}
+                      AND NOT {_ledger_consumer_revoked_norm_sql('s.olid', f"'{WORKSPACES_CONSUMER}'")}
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                    """
+                    if include_old_epoch_bump
+                    else ""
+                )
+                return f"""
+                    {epoch_bump}
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('ledger_consumer_revoked:' || json_array({_sql_norm('NEW.ledger_id')}, '{WORKSPACES_CONSUMER}'), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                    UPDATE ledgers
+                    SET consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT n.value AS val
+                                FROM json_each(NEW.consumers_json) AS n
+                                WHERE n.type = 'text'
+                                  AND {_sql_not_ws('n.value')}
+                                ORDER BY lower(trim(n.value))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE ledger_id = NEW.ledger_id
+                      AND {_ledger_has_ws_sql('NEW')};
+                    UPDATE accounts
+                    SET consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT n.value AS val
+                                FROM json_each(consumers_json) AS n
+                                WHERE n.type = 'text'
+                                  AND {_sql_not_ws('n.value')}
+                                ORDER BY lower(trim(n.value))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE account_id IN (
+                        SELECT a.account_id FROM v_account_consumers_norm_v1 a
+                        WHERE a.lid_norm = {_sql_norm('NEW.ledger_id')}
+                          AND lower(trim(COALESCE(a.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE(a.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                          AND a.cons_norm = '{WORKSPACES_CONSUMER}'
+                    );
+                    UPDATE document_bindings
+                    SET allowed_consumers_json = '[]',
+                        explicit_consumer_scope = 1,
+                        explicit_allowed_consumers_json = '[]',
+                        consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1
+                    WHERE rowid IN (
+                        SELECT b.rowid
+                        FROM document_bindings b, (SELECT {_sql_norm('NEW.ledger_id')} AS nlid) s
+                        WHERE {_sql_norm('b.ledger_id')} = s.nlid
+                          AND lower(trim(COALESCE(b.owner_scope, ''), {_ws})) = 'ledger'
+                          AND (
+                              typeof(b.allowed_consumers_json) != 'text'
+                              OR instr(CAST(b.allowed_consumers_json AS BLOB), X'00') > 0
+                              OR trim(b.allowed_consumers_json, {_ws}) = ''
+                              OR NOT (json_valid(b.allowed_consumers_json) AND json_type(b.allowed_consumers_json) = 'array')
+                              OR EXISTS (
+                                  SELECT 1 FROM json_each(b.allowed_consumers_json) AS nb
+                                  WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                              )
+                          )
+                    );
+                    UPDATE document_bindings
+                    SET allowed_consumers_json = COALESCE(
+                        (SELECT json_group_array(val) FROM (
+                            SELECT DISTINCT n.value AS val
+                            FROM json_each(allowed_consumers_json) AS n
+                            WHERE n.type = 'text'
+                              AND {_sql_not_ws('n.value')}
+                            ORDER BY lower(trim(n.value))
+                        )),
+                        '[]'
+                    )
+                    WHERE rowid IN (
+                        SELECT b.rowid
+                        FROM document_bindings b, (SELECT {_sql_norm('NEW.ledger_id')} AS nlid) s
+                        WHERE {_sql_norm('b.ledger_id')} = s.nlid
+                          AND lower(trim(COALESCE(b.owner_scope, ''), {_ws})) = 'ledger'
+                          AND typeof(b.allowed_consumers_json) = 'text'
+                          AND instr(CAST(b.allowed_consumers_json AS BLOB), X'00') = 0
+                          AND json_valid(b.allowed_consumers_json)
+                          AND json_type(b.allowed_consumers_json) = 'array'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each(b.allowed_consumers_json) AS nb
+                              WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                          )
+                          AND EXISTS (
+                              SELECT 1 FROM json_each(b.allowed_consumers_json) AS n
+                              WHERE n.type = 'text'
+                                AND {_sql_is_ws('n.value')}
+                          )
+                    );
+                """
+
+            conn.execute(
+                f"""
+                INSERT INTO schema_meta(key, value)
+                SELECT 'acl_ledger:' || lower(trim(ledger_id, {_ws})), '1'
+                FROM ledgers
+                WHERE trim(COALESCE(required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                ON CONFLICT(key) DO UPDATE SET value = '1'
+                """
+            )
+            has_ledger_members_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_members'"
+                ).fetchone()
+                is not None
+            )
+            if has_ledger_members_table:
+                conn.execute(
+                    f"""
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT 'acl_ledger:' || lower(trim(ledger_id, {_ws})), '1'
+                    FROM ledger_members
+                    WHERE trim(COALESCE(ledger_id, ''), {_ws}) != ''
+                    ON CONFLICT(key) DO UPDATE SET value = '1'
+                    """
+                )
+
+            def _is_acl_ledger_sql(lid_expr: str) -> str:
+                member_clause = (
+                    f"""
+                    OR EXISTS (
+                        SELECT 1 FROM ledger_members lm_acl
+                        WHERE lower(trim(lm_acl.ledger_id, {_ws})) = lower(trim({lid_expr}, {_ws}))
+                    )"""
+                    if has_ledger_members_table
+                    else ""
+                )
+                return f"""(
+                    EXISTS (
+                        SELECT 1 FROM ledgers wl_acl
+                        WHERE lower(trim(wl_acl.ledger_id, {_ws})) = lower(trim({lid_expr}, {_ws}))
+                          AND trim(COALESCE(wl_acl.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM schema_meta m_acl
+                        WHERE m_acl.key = 'acl_ledger:' || lower(trim({lid_expr}, {_ws}))
+                          AND m_acl.value = '1'
+                    ){member_clause}
+                )"""
+
+            _ensure_trigger(
+                "trg_ledgers_record_acl_provenance_insert_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_record_acl_provenance_insert_v1
+                AFTER INSERT ON ledgers
+                WHEN trim(COALESCE(NEW.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('acl_ledger:' || lower(trim(NEW.ledger_id, {_ws})), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_record_acl_provenance_update_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_record_acl_provenance_update_v1
+                AFTER UPDATE OF required_group ON ledgers
+                WHEN trim(COALESCE(NEW.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('acl_ledger:' || lower(trim(NEW.ledger_id, {_ws})), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                END
+                """,
+            )
+            # Self-heal any ACL-provenance ledger whose required_group was cleared to blank
+            # (e.g. by a legacy binary importing a catalog omitting required_group) so restored
+            # ledgers with zero member rows never fall through to nonmember owner access.
+            conn.execute(
+                f"""
+                UPDATE ledgers
+                SET required_group = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                WHERE trim(COALESCE(required_group, ''), {_ws}) = ''
+                  AND {_is_acl_ledger_sql('ledgers.ledger_id')}
+                """
+            )
+            _ensure_trigger(
+                "trg_ledgers_preserve_acl_required_group_insert_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_preserve_acl_required_group_insert_v1
+                AFTER INSERT ON ledgers
+                WHEN trim(COALESCE(NEW.required_group, ''), {_ws}) = ''
+                  AND {_is_acl_ledger_sql('NEW.ledger_id')}
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('_suppress_acl_rg_epoch:' || lower(trim(NEW.ledger_id, {_ws})), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                    UPDATE ledgers
+                    SET required_group = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    WHERE ledger_id = NEW.ledger_id;
+                    DELETE FROM schema_meta
+                    WHERE key = '_suppress_acl_rg_epoch:' || lower(trim(NEW.ledger_id, {_ws}));
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_preserve_acl_required_group_update_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_preserve_acl_required_group_update_v1
+                AFTER UPDATE OF required_group ON ledgers
+                WHEN trim(COALESCE(NEW.required_group, ''), {_ws}) = ''
+                  AND (
+                      trim(COALESCE(OLD.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                      OR {_is_acl_ledger_sql('NEW.ledger_id')}
+                  )
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('_suppress_acl_rg_epoch:' || lower(trim(NEW.ledger_id, {_ws})), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                    UPDATE ledgers
+                    SET required_group = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    WHERE ledger_id = NEW.ledger_id;
+                    DELETE FROM schema_meta
+                    WHERE key = '_suppress_acl_rg_epoch:' || lower(trim(NEW.ledger_id, {_ws}));
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_record_consumer_revocation_insert_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_record_consumer_revocation_insert_v1
+                AFTER INSERT ON ledgers
+                WHEN (
+                    trim(COALESCE(NEW.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    OR {_is_acl_ledger_sql('NEW.ledger_id')}
+                )
+                  AND NOT {_ledger_has_ws_sql('NEW')}
+                BEGIN
+                    {_ledger_revocation_record_body(include_old_epoch_bump=False)}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_record_consumer_revocation_update_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_record_consumer_revocation_update_v1
+                AFTER UPDATE OF consumers_json, required_group ON ledgers
+                WHEN (
+                    trim(COALESCE(NEW.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    OR trim(COALESCE(OLD.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    OR {_is_acl_ledger_sql('NEW.ledger_id')}
+                )
+                  AND NOT {_ledger_has_ws_sql('NEW')}
+                BEGIN
+                    {_ledger_revocation_record_body(include_old_epoch_bump=True)}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_enforce_consumer_revocation_insert_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_enforce_consumer_revocation_insert_v1
+                AFTER INSERT ON ledgers
+                BEGIN
+                    {_ledger_revocation_enforce_body()}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_ledgers_enforce_consumer_revocation_update_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_enforce_consumer_revocation_update_v1
+                AFTER UPDATE OF consumers_json, status, required_group ON ledgers
+                BEGIN
+                    {_ledger_revocation_enforce_body()}
+                END
+                """,
+            )
+
+            def _account_has_ws_sql(ref: str) -> str:
+                return f"""(
+                    typeof({ref}.consumers_json) = 'text'
+                    AND instr(CAST({ref}.consumers_json AS BLOB), X'00') = 0
+                    AND json_valid({ref}.consumers_json)
+                    AND json_type({ref}.consumers_json) = 'array'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM json_each({ref}.consumers_json) AS ab
+                        WHERE ab.type != 'text' OR trim(ab.value, {_ws}) = ''
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM json_each({ref}.consumers_json) AS ac
+                        WHERE ac.type = 'text'
+                          AND {_sql_is_ws('ac.value')}
+                    )
+                )"""
+
+            conn.execute("DROP TRIGGER IF EXISTS trg_accounts_record_ws_exclusion_insert_v1")
+            conn.execute("DROP TRIGGER IF EXISTS trg_accounts_record_ws_exclusion_update_v1")
+            _blocked_legacy_ws_grant_sql = f"""(
+                COALESCE(NEW.consumer_grant_write_ver, 0) = COALESCE(OLD.consumer_grant_write_ver, 0)
+                AND {_account_has_ws_sql('NEW')}
+                AND {_is_acl_ledger_sql('NEW.ledger_id')}
+                AND (
+                    NOT {_account_has_ws_sql('OLD')}
+                    OR {_sql_norm('OLD.ledger_id')} != {_sql_norm('NEW.ledger_id')}
+                    OR NOT {_is_acl_ledger_sql('OLD.ledger_id')}
+                )
+            )"""
+            _ensure_trigger(
+                "trg_accounts_block_legacy_ws_grant_update_v1",
+                f"""
+                CREATE TRIGGER trg_accounts_block_legacy_ws_grant_update_v1
+                AFTER UPDATE OF consumers_json, ledger_id ON accounts
+                WHEN {_blocked_legacy_ws_grant_sql}
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('_suppress_ws_acct_epoch:' || NEW.account_id, '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                    UPDATE accounts
+                    SET consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT n.value AS val
+                                FROM json_each(NEW.consumers_json) AS n
+                                WHERE n.type = 'text'
+                                  AND {_sql_not_ws('n.value')}
+                                ORDER BY lower(trim(n.value))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE account_id = NEW.account_id;
+                    DELETE FROM schema_meta
+                    WHERE key = '_suppress_ws_acct_epoch:' || NEW.account_id;
+                END
+                """,
+            )
+
+            def _account_exclusion_enforce_body() -> str:
+                return f"""
+                    UPDATE accounts
+                    SET consumers_json = '[]'
+                    WHERE account_id = NEW.account_id
+                      AND (
+                          typeof(NEW.consumers_json) != 'text'
+                          OR instr(CAST(NEW.consumers_json AS BLOB), X'00') > 0
+                          OR trim(NEW.consumers_json, {_ws}) = ''
+                          OR NOT (json_valid(NEW.consumers_json) AND json_type(NEW.consumers_json) = 'array')
+                      );
+                    UPDATE accounts
+                    SET consumers_json = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM json_each(NEW.consumers_json) AS nb
+                            WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                        ) OR {_nul_only_array_sql('NEW.consumers_json')} THEN '[]'
+                        ELSE COALESCE(
+                            (SELECT json_group_array(val) FROM (
+                                SELECT DISTINCT s.val AS val
+                                FROM (
+                                    SELECT n.value AS val,
+                                           {_sql_norm('NEW.ledger_id')} AS nlid,
+                                           {_sql_norm('n.value')} AS cn
+                                    FROM json_each(NEW.consumers_json) AS n
+                                    WHERE n.type = 'text'
+                                      AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                ) s
+                                WHERE NOT {_account_consumer_excluded_norm_sql('s.nlid', 'NEW.account_id', 's.cn')}
+                                  AND NOT {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                                ORDER BY lower(trim(s.val))
+                            )),
+                            '[]'
+                        )
+                    END
+                    WHERE account_id = NEW.account_id
+                      AND typeof(NEW.consumers_json) = 'text'
+                      AND instr(CAST(NEW.consumers_json AS BLOB), X'00') = 0
+                      AND json_valid(NEW.consumers_json)
+                      AND json_type(NEW.consumers_json) = 'array'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM (
+                              SELECT n.type AS tp,
+                                     n.value AS val,
+                                     {_sql_norm('NEW.ledger_id')} AS nlid,
+                                     CASE WHEN n.type = 'text' AND instr(CAST(n.value AS BLOB), X'00') = 0
+                                          THEN {_sql_norm('n.value')} END AS cn
+                              FROM json_each(NEW.consumers_json) AS n
+                          ) s
+                          WHERE s.tp != 'text'
+                             OR trim(s.val, {_ws}) = ''
+                             OR instr(CAST(s.val AS BLOB), X'00') > 0
+                             OR {_account_consumer_excluded_norm_sql('s.nlid', 'NEW.account_id', 's.cn')}
+                             OR {_ledger_consumer_revoked_norm_sql('s.nlid', 's.cn')}
+                      );
+                """
+
+            _ensure_trigger(
+                "trg_accounts_enforce_consumer_exclusions_insert_v1",
+                f"""
+                CREATE TRIGGER trg_accounts_enforce_consumer_exclusions_insert_v1
+                AFTER INSERT ON accounts
+                BEGIN
+                    {_account_exclusion_enforce_body()}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_accounts_enforce_consumer_exclusions_update_v1",
+                f"""
+                CREATE TRIGGER trg_accounts_enforce_consumer_exclusions_update_v1
+                AFTER UPDATE OF consumers_json, ledger_id ON accounts
+                BEGIN
+                    {_account_exclusion_enforce_body()}
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_bindings_enforce_consumer_exclusions_update_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_enforce_consumer_exclusions_update_v1
+                AFTER UPDATE OF allowed_consumers_json, ledger_id, account_id ON document_bindings
+                BEGIN
+                    {_strip_binding_exclusions_stmt('NEW.allowed_consumers_json')}
+                END
+                """,
+            )
+            def _binding_effective_consumers_sql(ref: str) -> str:
+                return f"""
+                    SELECT s.lid, s.cons
+                    FROM (
+                        SELECT {_sql_norm(f'{ref}.ledger_id')} AS lid,
+                               {_sql_norm('c.value')} AS cons
+                        FROM json_each({ref}.allowed_consumers_json) AS c
+                        WHERE COALESCE({ref}.is_active, 0) = 1
+                          AND lower(trim(COALESCE({ref}.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE({ref}.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                          AND lower(trim(COALESCE({ref}.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                          AND typeof({ref}.allowed_consumers_json) = 'text'
+                          AND instr(CAST({ref}.allowed_consumers_json AS BLOB), X'00') = 0
+                          AND json_valid({ref}.allowed_consumers_json)
+                          AND json_type({ref}.allowed_consumers_json) = 'array'
+                          AND instr(CAST({ref}.ledger_id AS BLOB), X'00') = 0
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each({ref}.allowed_consumers_json) AS rb
+                              WHERE rb.type != 'text' OR trim(rb.value, {_ws}) = ''
+                          )
+                          AND c.type = 'text' AND instr(CAST(c.value AS BLOB), X'00') = 0 AND trim(c.value, {_ws}) != ''
+                    ) s
+                    WHERE EXISTS (
+                        SELECT 1 FROM v_documents_norm_v1 wd
+                        WHERE wd.document_id = {ref}.document_id
+                          AND wd.lid_norm = s.lid
+                          AND lower(trim(COALESCE(wd.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE(wd.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                    )
+                    AND (
+                        (typeof({ref}.explicit_consumer_scope) = 'integer' AND {ref}.explicit_consumer_scope = 0)
+                        OR (
+                            typeof({ref}.explicit_consumer_scope) = 'integer'
+                            AND {ref}.explicit_consumer_scope = 1
+                            AND typeof({ref}.explicit_allowed_consumers_json) = 'text'
+                            AND instr(CAST({ref}.explicit_allowed_consumers_json AS BLOB), X'00') = 0
+                            AND trim({ref}.explicit_allowed_consumers_json, {_ws}) != ''
+                            AND json_valid({ref}.explicit_allowed_consumers_json)
+                            AND json_type({ref}.explicit_allowed_consumers_json) = 'array'
+                            AND NOT EXISTS (
+                                SELECT 1 FROM json_each({ref}.explicit_allowed_consumers_json) AS pb
+                                WHERE pb.type != 'text' OR trim(pb.value, {_ws}) = ''
+                            )
+                            AND EXISTS (
+                                SELECT 1 FROM json_each({ref}.explicit_allowed_consumers_json) AS p
+                                WHERE p.type = 'text' AND instr(CAST(p.value AS BLOB), X'00') = 0 AND trim(p.value, {_ws}) != ''
+                                  AND {_sql_norm('p.value')} = s.cons
+                            )
+                        )
+                    )
+                    AND NOT {_account_consumer_excluded_norm_sql('s.lid', f'{ref}.account_id', 's.cons')}
+                    AND NOT {_ledger_consumer_revoked_norm_sql('s.lid', 's.cons')}
+                    AND EXISTS (
+                        SELECT 1 FROM v_ledger_consumers_granted_v1 wlg
+                        WHERE wlg.lid_norm = s.lid AND wlg.cons_norm = s.cons
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM v_account_consumers_norm_v1 wac
+                        WHERE wac.lid_norm = s.lid
+                          AND wac.account_id = {ref}.account_id
+                          AND lower(trim(COALESCE(wac.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE(wac.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                          AND wac.cons_norm = s.cons
+                    )
+                """
+
+            _ensure_trigger(
+                "trg_documents_period_bump_consumer_epoch_v1",
+                """
+                CREATE TRIGGER trg_documents_period_bump_consumer_epoch_v1
+                AFTER UPDATE OF period_start, period_end, period_label ON documents
+                WHEN COALESCE(NEW.period_start, '') != COALESCE(OLD.period_start, '')
+                  OR COALESCE(NEW.period_end, '') != COALESCE(OLD.period_end, '')
+                  OR COALESCE(NEW.period_label, '') != COALESCE(OLD.period_label, '')
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                        FROM v_binding_effective_consumers_v1
+                        WHERE document_id = NEW.document_id
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_documents_visibility_bump_consumer_epoch_v1",
+                f"""
+                CREATE TRIGGER trg_documents_visibility_bump_consumer_epoch_v1
+                AFTER UPDATE OF owner_scope, accounting_role, ledger_id ON documents
+                WHEN COALESCE(NEW.owner_scope, '') != COALESCE(OLD.owner_scope, '')
+                  OR COALESCE(NEW.accounting_role, '') != COALESCE(OLD.accounting_role, '')
+                  OR COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        SELECT 'consumer_grant_epoch:' || json_array(bc.lid, bc.cons) AS k
+                        FROM (SELECT {_sql_norm('NEW.ledger_id')} AS nlid, {_sql_norm('OLD.ledger_id')} AS olid) d
+                        JOIN v_binding_consumers_base_v1 bc ON bc.document_id = NEW.document_id
+                        WHERE (
+                            (
+                                lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) = 'ledger'
+                                AND d.nlid = bc.lid
+                                AND lower(trim(COALESCE(NEW.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                                AND NOT (
+                                    lower(trim(COALESCE(OLD.owner_scope, ''), {_ws})) = 'ledger'
+                                    AND d.olid = bc.lid
+                                    AND lower(trim(COALESCE(OLD.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                                )
+                            )
+                            OR (
+                                lower(trim(COALESCE(OLD.owner_scope, ''), {_ws})) = 'ledger'
+                                AND d.olid = bc.lid
+                                AND lower(trim(COALESCE(OLD.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                                AND NOT (
+                                    lower(trim(COALESCE(NEW.owner_scope, ''), {_ws})) = 'ledger'
+                                    AND d.nlid = bc.lid
+                                    AND lower(trim(COALESCE(NEW.accounting_role, ''), {_ws})) IN ('bind', 'archive')
+                                )
+                            )
+                        )
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_documents_deleted_bump_consumer_epoch_v1",
+                """
+                CREATE TRIGGER trg_documents_deleted_bump_consumer_epoch_v1
+                BEFORE DELETE ON documents
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                        FROM v_binding_effective_consumers_v1
+                        WHERE document_id = OLD.document_id
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_bindings_deleted_bump_consumer_epoch_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_deleted_bump_consumer_epoch_v1
+                AFTER DELETE ON document_bindings
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        SELECT 'consumer_grant_epoch:' || json_array(oe.lid, oe.cons) AS k
+                        FROM ({_binding_effective_consumers_sql('OLD')}) AS oe
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            _binding_non_consumer_changed = """(
+                COALESCE(NEW.is_active, 0) != COALESCE(OLD.is_active, 0)
+                OR COALESCE(NEW.owner_scope, '') != COALESCE(OLD.owner_scope, '')
+                OR COALESCE(NEW.accounting_role, '') != COALESCE(OLD.accounting_role, '')
+                OR COALESCE(NEW.account_id, '') != COALESCE(OLD.account_id, '')
+                OR COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+            )"""
+            _ensure_trigger(
+                "trg_bindings_visibility_bump_consumer_epoch_v1",
+                f"""
+                CREATE TRIGGER trg_bindings_visibility_bump_consumer_epoch_v1
+                AFTER UPDATE OF is_active, allowed_consumers_json, explicit_consumer_scope, explicit_allowed_consumers_json, owner_scope, accounting_role, account_id, ledger_id ON document_bindings
+                WHEN (
+                    COALESCE(NEW.is_active, 0) != COALESCE(OLD.is_active, 0)
+                    OR typeof(NEW.allowed_consumers_json) != typeof(OLD.allowed_consumers_json)
+                    OR COALESCE(NEW.allowed_consumers_json, '') != COALESCE(OLD.allowed_consumers_json, '')
+                    OR COALESCE(CAST(NEW.explicit_consumer_scope AS TEXT), '') != COALESCE(CAST(OLD.explicit_consumer_scope AS TEXT), '')
+                    OR typeof(NEW.explicit_consumer_scope) != typeof(OLD.explicit_consumer_scope)
+                    OR typeof(NEW.explicit_allowed_consumers_json) != typeof(OLD.explicit_allowed_consumers_json)
+                    OR COALESCE(NEW.explicit_allowed_consumers_json, '') != COALESCE(OLD.explicit_allowed_consumers_json, '')
+                    OR COALESCE(NEW.owner_scope, '') != COALESCE(OLD.owner_scope, '')
+                    OR COALESCE(NEW.accounting_role, '') != COALESCE(OLD.accounting_role, '')
+                    OR COALESCE(NEW.account_id, '') != COALESCE(OLD.account_id, '')
+                    OR COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM schema_meta ms_ins
+                    WHERE ms_ins.key = '_suppress_ins_epoch:' || NEW.rowid
+                      AND ms_ins.value = '1'
+                )
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        WITH _ne AS ({_binding_effective_consumers_sql('NEW')}),
+                             _oe AS ({_binding_effective_consumers_sql('OLD')})
+                        SELECT 'consumer_grant_epoch:' || json_array(ne.lid, ne.cons) AS k
+                        FROM _ne AS ne
+                        WHERE {_binding_non_consumer_changed}
+                           OR NOT EXISTS (
+                               SELECT 1 FROM _oe AS oe
+                               WHERE oe.lid = ne.lid AND oe.cons = ne.cons
+                           )
+                        UNION
+                        SELECT 'consumer_grant_epoch:' || json_array(oe.lid, oe.cons) AS k
+                        FROM _oe AS oe
+                        WHERE {_binding_non_consumer_changed}
+                           OR NOT EXISTS (
+                               SELECT 1 FROM _ne AS ne
+                               WHERE ne.lid = oe.lid AND ne.cons = oe.cons
+                           )
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+
+            def _subaccount_epoch_bump_ddl(name: str, table: str, event: str, ref: str) -> str:
+                keys_query = f"""
+                        SELECT 'consumer_grant_epoch:' || json_array(s.lid_norm, s.cons_norm) AS k
+                        FROM (SELECT {_sql_norm(f'{ref}.ledger_id')} AS ref_lid) r
+                        JOIN v_account_consumers_norm_v1 s
+                          ON s.account_id = {ref}.account_id AND s.lid_norm = r.ref_lid
+                        WHERE lower(trim(COALESCE(s.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE(s.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                          AND instr(CAST({ref}.ledger_id AS BLOB), X'00') = 0
+                          AND NOT {_account_consumer_excluded_norm_sql('s.lid_norm', 's.account_id', 's.cons_norm')}
+                          AND NOT {_ledger_consumer_revoked_norm_sql('s.lid_norm', 's.cons_norm')}
+                          AND EXISTS (
+                              SELECT 1 FROM v_ledger_consumers_granted_v1 wlg
+                              WHERE wlg.lid_norm = s.lid_norm AND wlg.cons_norm = s.cons_norm
+                          )
+                    """
+                when_clause = ""
+                if event == "UPDATE" and table == "account_subaccounts":
+                    when_clause = """
+                WHEN COALESCE(NEW.label, '') != COALESCE(OLD.label, '')
+                  OR COALESCE(NEW.kind, '') != COALESCE(OLD.kind, '')
+                  OR COALESCE(NEW.currency, '') != COALESCE(OLD.currency, '')
+                  OR COALESCE(NEW.refs_json, '') != COALESCE(OLD.refs_json, '')
+                  OR COALESCE(NEW.status, '') != COALESCE(OLD.status, '')
+                  OR COALESCE(NEW.cadence, '') != COALESCE(OLD.cadence, '')
+                  OR COALESCE(CAST(NEW.lag_months AS TEXT), '') != COALESCE(CAST(OLD.lag_months AS TEXT), '')
+                  OR COALESCE(NEW.evidence_mode, '') != COALESCE(OLD.evidence_mode, '')
+                  OR COALESCE(NEW.quiet_evidence_json, '') != COALESCE(OLD.quiet_evidence_json, '')
+                  OR COALESCE(NEW.artifact_ids_json, '') != COALESCE(OLD.artifact_ids_json, '')"""
+                return f"""
+                CREATE TRIGGER {name}
+                AFTER {event} ON {table}{when_clause}
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        {keys_query}
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """
+
+            for _tbl, _prefix in (
+                ("account_subaccounts", "trg_account_subaccounts_bump_epoch"),
+            ):
+                _ensure_trigger(f"{_prefix}_ins_v1", _subaccount_epoch_bump_ddl(f"{_prefix}_ins_v1", _tbl, "INSERT", "NEW"))
+                _ensure_trigger(f"{_prefix}_upd_v1", _subaccount_epoch_bump_ddl(f"{_prefix}_upd_v1", _tbl, "UPDATE", "NEW"))
+                _ensure_trigger(f"{_prefix}_del_v1", _subaccount_epoch_bump_ddl(f"{_prefix}_del_v1", _tbl, "DELETE", "OLD"))
+
+            _ensure_trigger(
+                "trg_document_subaccounts_bump_epoch_ins_v1",
+                f"""
+                CREATE TRIGGER trg_document_subaccounts_bump_epoch_ins_v1
+                AFTER INSERT ON document_subaccounts
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('doc_sub_dirty:' || json_array(lower(trim(NEW.ledger_id, {_ws})), NEW.document_id), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_document_subaccounts_bump_epoch_upd_v1",
+                f"""
+                CREATE TRIGGER trg_document_subaccounts_bump_epoch_upd_v1
+                AFTER UPDATE ON document_subaccounts
+                WHEN COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+                  OR COALESCE(NEW.document_id, '') != COALESCE(OLD.document_id, '')
+                  OR COALESCE(NEW.account_id, '') != COALESCE(OLD.account_id, '')
+                  OR COALESCE(NEW.subaccount_id, '') != COALESCE(OLD.subaccount_id, '')
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES
+                        ('doc_sub_dirty:' || json_array(lower(trim(NEW.ledger_id, {_ws})), NEW.document_id), '1'),
+                        ('doc_sub_dirty:' || json_array(lower(trim(OLD.ledger_id, {_ws})), OLD.document_id), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_document_subaccounts_bump_epoch_del_v1",
+                f"""
+                CREATE TRIGGER trg_document_subaccounts_bump_epoch_del_v1
+                AFTER DELETE ON document_subaccounts
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    VALUES ('doc_sub_dirty:' || json_array(lower(trim(OLD.ledger_id, {_ws})), OLD.document_id), '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1';
+                END
+                """,
+            )
+
+            _eff_new_rg_sql = f"""(
+                CASE
+                    WHEN trim(COALESCE(NEW.required_group, ''), {_ws}) = ''
+                     AND (
+                         trim(COALESCE(OLD.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                         OR {_is_acl_ledger_sql('NEW.ledger_id')}
+                     )
+                    THEN '{ACL_REQUIRED_GROUP_SENTINEL}'
+                    ELSE COALESCE(NEW.required_group, '')
+                END
+            )"""
+            _ensure_trigger(
+                "trg_ledgers_consumers_bump_epoch_v1",
+                f"""
+                CREATE TRIGGER trg_ledgers_consumers_bump_epoch_v1
+                AFTER UPDATE OF consumers_json, status, required_group ON ledgers
+                WHEN (
+                    typeof(NEW.consumers_json) != typeof(OLD.consumers_json)
+                    OR COALESCE(NEW.consumers_json, '') != COALESCE(OLD.consumers_json, '')
+                    OR COALESCE(NEW.status, '') != COALESCE(OLD.status, '')
+                    OR {_eff_new_rg_sql} != COALESCE(OLD.required_group, '')
+                )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM schema_meta ms_rg
+                      WHERE ms_rg.key = '_suppress_acl_rg_epoch:' || lower(trim(NEW.ledger_id, {_ws}))
+                        AND ms_rg.value = '1'
+                  )
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        WITH _nc AS (
+                            SELECT {_sql_norm('NEW.ledger_id')} AS lid,
+                                   {_sql_norm('c.value')} AS cons
+                            FROM json_each(NEW.consumers_json) AS c
+                            WHERE typeof(NEW.consumers_json) = 'text'
+                              AND instr(CAST(NEW.consumers_json AS BLOB), X'00') = 0
+                              AND json_valid(NEW.consumers_json)
+                              AND json_type(NEW.consumers_json) = 'array'
+                              AND instr(CAST(NEW.ledger_id AS BLOB), X'00') = 0
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM json_each(NEW.consumers_json) AS nb
+                                  WHERE nb.type != 'text' OR trim(nb.value, {_ws}) = ''
+                              )
+                              AND c.type = 'text' AND instr(CAST(c.value AS BLOB), X'00') = 0 AND trim(c.value, {_ws}) != ''
+                        ),
+                        _oc AS (
+                            SELECT {_sql_norm('OLD.ledger_id')} AS lid,
+                                   {_sql_norm('c.value')} AS cons
+                            FROM json_each(OLD.consumers_json) AS c
+                            WHERE typeof(OLD.consumers_json) = 'text'
+                              AND instr(CAST(OLD.consumers_json AS BLOB), X'00') = 0
+                              AND json_valid(OLD.consumers_json)
+                              AND json_type(OLD.consumers_json) = 'array'
+                              AND instr(CAST(OLD.ledger_id AS BLOB), X'00') = 0
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM json_each(OLD.consumers_json) AS ob
+                                  WHERE ob.type != 'text' OR trim(ob.value, {_ws}) = ''
+                              )
+                              AND c.type = 'text' AND instr(CAST(c.value AS BLOB), X'00') = 0 AND trim(c.value, {_ws}) != ''
+                        )
+                        SELECT 'consumer_grant_epoch:' || json_array(n.lid, n.cons) AS k
+                        FROM _nc n
+                        WHERE NOT {_ledger_consumer_revoked_norm_sql('n.lid', 'n.cons')}
+                          AND (
+                              n.cons != '{WORKSPACES_CONSUMER}'
+                              OR (
+                                  trim({_eff_new_rg_sql}, {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                                  AND lower(trim(COALESCE(NEW.status, ''), {_ws})) = 'active'
+                              )
+                          )
+                          AND (
+                              (
+                                  n.cons = '{WORKSPACES_CONSUMER}'
+                                  AND (
+                                      trim(COALESCE(OLD.required_group, ''), {_ws}) != '{ACL_REQUIRED_GROUP_SENTINEL}'
+                                      OR lower(trim(COALESCE(OLD.status, ''), {_ws})) != 'active'
+                                  )
+                              )
+                              OR NOT EXISTS (SELECT 1 FROM _oc o WHERE o.cons = n.cons)
+                          )
+                        UNION
+                        SELECT 'consumer_grant_epoch:' || json_array(o.lid, o.cons) AS k
+                        FROM _oc o
+                        WHERE NOT {_ledger_consumer_revoked_norm_sql('o.lid', 'o.cons')}
+                          AND (
+                              o.cons != '{WORKSPACES_CONSUMER}'
+                              OR (
+                                  trim(COALESCE(OLD.required_group, ''), {_ws}) = '{ACL_REQUIRED_GROUP_SENTINEL}'
+                                  AND lower(trim(COALESCE(OLD.status, ''), {_ws})) = 'active'
+                              )
+                          )
+                          AND (
+                              (
+                                  o.cons = '{WORKSPACES_CONSUMER}'
+                                  AND (
+                                      trim({_eff_new_rg_sql}, {_ws}) != '{ACL_REQUIRED_GROUP_SENTINEL}'
+                                      OR lower(trim(COALESCE(NEW.status, ''), {_ws})) != 'active'
+                                  )
+                              )
+                              OR NOT EXISTS (SELECT 1 FROM _nc n WHERE n.cons = o.cons)
+                          )
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            def _account_effective_consumers_sql(ref: str) -> str:
+                return f"""
+                    SELECT s.lid, s.cons
+                    FROM (
+                        SELECT {_sql_norm(f'{ref}.ledger_id')} AS lid,
+                               {_sql_norm('c.value')} AS cons
+                        FROM json_each({ref}.consumers_json) AS c
+                        WHERE lower(trim(COALESCE({ref}.owner_scope, ''), {_ws})) = 'ledger'
+                          AND lower(trim(COALESCE({ref}.account_id, ''), {_ws})) NOT LIKE 'unmapped:%'
+                          AND typeof({ref}.consumers_json) = 'text'
+                          AND instr(CAST({ref}.consumers_json AS BLOB), X'00') = 0
+                          AND json_valid({ref}.consumers_json)
+                          AND json_type({ref}.consumers_json) = 'array'
+                          AND instr(CAST({ref}.ledger_id AS BLOB), X'00') = 0
+                          AND NOT EXISTS (
+                              SELECT 1 FROM json_each({ref}.consumers_json) AS ab
+                              WHERE ab.type != 'text' OR trim(ab.value, {_ws}) = ''
+                          )
+                          AND c.type = 'text' AND instr(CAST(c.value AS BLOB), X'00') = 0 AND trim(c.value, {_ws}) != ''
+                    ) s
+                    WHERE NOT {_account_consumer_excluded_norm_sql('s.lid', f'{ref}.account_id', 's.cons')}
+                      AND NOT {_ledger_consumer_revoked_norm_sql('s.lid', 's.cons')}
+                      AND EXISTS (
+                          SELECT 1 FROM v_ledger_consumers_granted_v1 wlg
+                          WHERE wlg.lid_norm = s.lid AND wlg.cons_norm = s.cons
+                      )
+                """
+
+            _account_non_consumer_changed = """(
+                COALESCE(NEW.owner_scope, '') != COALESCE(OLD.owner_scope, '')
+                OR COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+            )"""
+            _ensure_trigger(
+                "trg_accounts_consumers_bump_epoch_v1",
+                f"""
+                CREATE TRIGGER trg_accounts_consumers_bump_epoch_v1
+                AFTER UPDATE OF consumers_json, owner_scope, ledger_id ON accounts
+                WHEN typeof(NEW.consumers_json) != typeof(OLD.consumers_json)
+                  OR COALESCE(NEW.consumers_json, '') != COALESCE(OLD.consumers_json, '')
+                  OR COALESCE(NEW.owner_scope, '') != COALESCE(OLD.owner_scope, '')
+                  OR COALESCE(NEW.ledger_id, '') != COALESCE(OLD.ledger_id, '')
+                BEGIN
+                    INSERT INTO schema_meta(key, value)
+                    SELECT DISTINCT
+                        k,
+                        CAST(
+                            COALESCE(
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = k
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                 WHERE m.key = 'consumer_grant_epoch'
+                                   AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                0
+                            ) + 1 AS TEXT
+                        )
+                    FROM (
+                        WITH _ne AS ({_account_effective_consumers_sql('NEW')}),
+                             _oe AS ({_account_effective_consumers_sql('OLD')})
+                        SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                        FROM (
+                            SELECT lid, cons FROM _ne
+                            EXCEPT
+                            SELECT lid, cons FROM _oe
+                            WHERE NOT {_account_non_consumer_changed}
+                        )
+                        WHERE NOT (cons = '{WORKSPACES_CONSUMER}' AND {_blocked_legacy_ws_grant_sql})
+                        UNION
+                        SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                        FROM (
+                            SELECT lid, cons FROM _oe
+                            EXCEPT
+                            SELECT lid, cons FROM _ne
+                            WHERE NOT {_account_non_consumer_changed}
+                        )
+                        WHERE NOT (
+                            cons = '{WORKSPACES_CONSUMER}'
+                            AND EXISTS (
+                                SELECT 1 FROM schema_meta ms_ws
+                                WHERE ms_ws.key = '_suppress_ws_acct_epoch:' || OLD.account_id
+                                  AND ms_ws.value = '1'
+                            )
+                        )
+                    )
+                    WHERE k IS NOT NULL
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(
+                        CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                             THEN CAST(schema_meta.value AS INTEGER) + 1
+                             ELSE 1
+                        END AS TEXT
+                    );
+                END
+                """,
+            )
+            _ensure_trigger(
+                "trg_accounts_cleanup_consumer_exclusions_del_v1",
+                """
+                CREATE TRIGGER trg_accounts_cleanup_consumer_exclusions_del_v1
+                AFTER DELETE ON accounts
+                BEGIN
+                    DELETE FROM account_consumer_exclusions
+                    WHERE account_id = OLD.account_id;
+                    DELETE FROM schema_meta
+                    WHERE key LIKE 'acct_consumer_excl:[%'
+                      AND json_extract(substr(key, 20), '$[1]') = OLD.account_id;
+                END
+                """,
+            )
+            has_extractions_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'extractions'"
+            ).fetchone()
+            if has_extractions_table is not None:
+                _ensure_trigger(
+                    "trg_extractions_insert_bump_consumer_epoch_v1",
+                    """
+                    CREATE TRIGGER trg_extractions_insert_bump_consumer_epoch_v1
+                    AFTER INSERT ON extractions
+                    BEGIN
+                        INSERT INTO schema_meta(key, value)
+                        SELECT DISTINCT
+                            k,
+                            CAST(
+                                COALESCE(
+                                    (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                     WHERE m.key = k
+                                       AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                    (SELECT CAST(m.value AS INTEGER) FROM schema_meta m
+                                     WHERE m.key = 'consumer_grant_epoch'
+                                       AND m.value GLOB '[0-9]*' AND m.value != ''),
+                                    0
+                                ) + 1 AS TEXT
+                            )
+                        FROM (
+                            SELECT 'consumer_grant_epoch:' || json_array(lid, cons) AS k
+                            FROM v_binding_effective_consumers_v1
+                            WHERE source_sha256 = NEW.source_sha256
+                              AND EXISTS (
+                                  SELECT 1 FROM decoder_promotions dp
+                                  WHERE dp.decoder = NEW.decoder
+                                    AND dp.decoder_version = NEW.decoder_version
+                                    AND dp.id = (
+                                        SELECT MAX(dp2.id) FROM decoder_promotions dp2
+                                        WHERE dp2.decoder = dp.decoder
+                                    )
+                              )
+                        )
+                        WHERE k IS NOT NULL
+                        ON CONFLICT(key) DO UPDATE SET value = CAST(
+                            CASE WHEN schema_meta.value GLOB '[0-9]*' AND schema_meta.value != ''
+                                 THEN CAST(schema_meta.value AS INTEGER) + 1
+                                 ELSE 1
+                            END AS TEXT
+                        );
+                    END
+                    """,
+                )
+            doc_sub_seeded_v2 = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'doc_sub_snap_seeded_v2'"
+            ).fetchone()
+            if doc_sub_seeded_v2 is None:
+                if (
+                    conn.execute(
+                        "SELECT value FROM schema_meta WHERE key = 'doc_sub_snap_seeded_v1'"
+                    ).fetchone()
+                    is not None
+                ):
+                    LibraryStore._reconcile_dirty_doc_subaccounts_conn(conn)
+                conn.execute("DELETE FROM schema_meta WHERE key LIKE 'doc_sub_dirty:%'")
+                conn.execute("DELETE FROM schema_meta WHERE key LIKE 'doc_sub_snap:%'")
+                existing_doc_subs: dict[tuple[str, str], list[list[str]]] = {}
+                for ds_row in conn.execute(
+                    """
+                    SELECT lower(trim(ledger_id)) AS lid, document_id, account_id, subaccount_id
+                    FROM document_subaccounts
+                    ORDER BY lower(trim(ledger_id)), document_id, account_id, subaccount_id
+                    """
+                ):
+                    existing_doc_subs.setdefault((str(ds_row[0]), str(ds_row[1])), []).append(
+                        [str(ds_row[2]), str(ds_row[3])]
+                    )
+                if existing_doc_subs:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                        [
+                            (
+                                LibraryStore._doc_sub_meta_key("doc_sub_snap:", ds_lid, ds_doc),
+                                json.dumps(pairs, separators=(",", ":")),
+                            )
+                            for (ds_lid, ds_doc), pairs in existing_doc_subs.items()
+                        ],
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('doc_sub_snap_seeded_v2', '1')"
+                )
+            else:
+                LibraryStore._reconcile_dirty_doc_subaccounts_conn(conn)
+            # Remove any obsolete per-variant account exclusion mirror keys and canonicalize
+            # persisted ledger_consumer_revoked markers (SQLite triggers now match exact Unicode
+            # str.strip().lower() directly via unicode_lower_map).
+            conn.execute("DELETE FROM schema_meta WHERE key LIKE 'acct_consumer_excl:[%'")
+            revoked_by_lid: dict[str, set[str]] = {}
+            noncanonical_rev_keys: list[str] = []
+            for rev_row in conn.execute(
+                "SELECT key FROM schema_meta WHERE key LIKE 'ledger_consumer_revoked:[%' AND value = '1'"
+            ).fetchall():
+                raw_rev_key = str(rev_row[0])
+                try:
+                    parsed_rev = json.loads(raw_rev_key[len("ledger_consumer_revoked:"):])
+                except ValueError:
+                    continue
+                if isinstance(parsed_rev, list) and len(parsed_rev) == 2:
+                    r_lid = str(parsed_rev[0]).strip().lower()
+                    r_cons = str(parsed_rev[1]).strip().lower()
+                    if r_lid and r_cons:
+                        revoked_by_lid.setdefault(r_lid, set()).add(r_cons)
+                        canon_rev_key = LibraryStore._ledger_consumer_revoked_key(r_lid, r_cons)
+                        if raw_rev_key != canon_rev_key:
+                            noncanonical_rev_keys.append(raw_rev_key)
+            for stale_key in noncanonical_rev_keys:
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (stale_key,))
+            for r_lid, r_cons_set in revoked_by_lid.items():
+                for r_cons in r_cons_set:
+                    LibraryStore._write_ledger_consumer_revoked_conn(
+                        conn, ledger_id=r_lid, consumer=r_cons
+                    )
+                lrow_rev = conn.execute(
+                    "SELECT ledger_id, consumers_json FROM ledgers WHERE lower(trim(ledger_id)) = ?",
+                    (r_lid,),
+                ).fetchone()
+                if lrow_rev is not None:
+                    try:
+                        cur_lc = json.loads(lrow_rev["consumers_json"] or "[]")
+                    except ValueError:
+                        cur_lc = []
+                    if isinstance(cur_lc, list):
+                        kept_lc = [
+                            c
+                            for c in cur_lc
+                            if not (isinstance(c, str) and c.strip().lower() in r_cons_set)
+                        ]
+                        if len(kept_lc) != len(cur_lc):
+                            conn.execute(
+                                "UPDATE ledgers SET consumers_json = ? WHERE ledger_id = ?",
+                                (json.dumps(kept_lc, ensure_ascii=False), lrow_rev["ledger_id"]),
+                            )
+                for arow_rev in conn.execute(
+                    """
+                    SELECT account_id, ledger_id, consumers_json
+                    FROM accounts
+                    WHERE lower(trim(ledger_id)) = ?
+                      AND lower(trim(COALESCE(owner_scope, ''))) = 'ledger'
+                      AND lower(trim(COALESCE(account_id, ''))) NOT LIKE 'unmapped:%'
+                    """,
+                    (r_lid,),
+                ).fetchall():
+                    try:
+                        cur_ac = json.loads(arow_rev["consumers_json"] or "[]")
+                    except ValueError:
+                        cur_ac = []
+                    if isinstance(cur_ac, list):
+                        kept_ac = [
+                            c
+                            for c in cur_ac
+                            if not (isinstance(c, str) and c.strip().lower() in r_cons_set)
+                        ]
+                        if len(kept_ac) != len(cur_ac):
+                            conn.execute(
+                                "UPDATE accounts SET consumers_json = ? WHERE account_id = ? AND ledger_id = ?",
+                                (
+                                    json.dumps(kept_ac, ensure_ascii=False),
+                                    arow_rev["account_id"],
+                                    arow_rev["ledger_id"],
+                                ),
+                            )
+                for brow_rev in conn.execute(
+                    """
+                    SELECT binding_id, allowed_consumers_json
+                    FROM document_bindings
+                    WHERE lower(trim(ledger_id)) = ?
+                      AND lower(trim(COALESCE(owner_scope, ''))) = 'ledger'
+                    """,
+                    (r_lid,),
+                ).fetchall():
+                    try:
+                        cur_bc = json.loads(brow_rev["allowed_consumers_json"] or "[]")
+                    except ValueError:
+                        cur_bc = []
+                    if isinstance(cur_bc, list):
+                        kept_bc = [
+                            c
+                            for c in cur_bc
+                            if not (isinstance(c, str) and c.strip().lower() in r_cons_set)
+                        ]
+                        if len(kept_bc) != len(cur_bc):
+                            conn.execute(
+                                "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                                (json.dumps(kept_bc, ensure_ascii=False), brow_rev["binding_id"]),
+                            )
+            if own_tx:
+                conn.execute("COMMIT")
+        except BaseException:
+            if own_tx and conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _scrub_event_account_counts(conn: sqlite3.Connection) -> None:
@@ -9458,78 +14870,134 @@ class LibraryStore:
         lid = ledger_id.strip().lower()
         now = utc_now_iso()
         with self._tx() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM accounts WHERE account_id = ? AND ledger_id = ?", (account_id, lid)
+            acct_row = conn.execute(
+                "SELECT owner_scope, consumers_json FROM accounts WHERE account_id = ? AND ledger_id = ?",
+                (account_id, lid),
             ).fetchone()
-            if exists is None:
+            if acct_row is None:
                 raise KeyError(account_id)
-            if clean:
-                conn.executemany(
-                    """
-                    INSERT INTO account_subaccounts (
-                        ledger_id, account_id, subaccount_id, label, kind, currency,
-                        refs_json, status, cadence, lag_months, evidence_mode,
-                        quiet_evidence_json, artifact_ids_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(ledger_id, account_id, subaccount_id) DO UPDATE SET
-                        label = excluded.label,
-                        kind = excluded.kind,
-                        currency = excluded.currency,
-                        refs_json = excluded.refs_json,
-                        status = excluded.status,
-                        cadence = excluded.cadence,
-                        lag_months = excluded.lag_months,
-                        evidence_mode = excluded.evidence_mode,
-                        quiet_evidence_json = excluded.quiet_evidence_json,
-                        artifact_ids_json = excluded.artifact_ids_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    [
-                        (
-                            lid,
-                            account_id,
-                            s["subaccount_id"],
-                            s["label"],
-                            s["kind"],
-                            s["currency"],
-                            json.dumps(s["refs"]),
-                            s["status"],
-                            s.get("cadence"),
-                            s.get("lag_months"),
-                            s.get("evidence_mode"),
-                            json.dumps(s.get("quiet_evidence") or {}, sort_keys=True),
-                            json.dumps(s.get("artifact_ids") or []),
-                            now,
-                            now,
-                        )
-                        for s in clean
-                    ],
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=True)
+            existing_rows = {
+                str(r["subaccount_id"]): (
+                    str(r["label"] or ""),
+                    str(r["kind"] or ""),
+                    str(r["currency"] or ""),
+                    str(r["refs_json"] or "[]"),
+                    str(r["status"] or ""),
+                    r["cadence"],
+                    r["lag_months"],
+                    r["evidence_mode"],
+                    str(r["quiet_evidence_json"] or "{}"),
+                    str(r["artifact_ids_json"] or "[]"),
                 )
+                for r in conn.execute(
+                    """
+                    SELECT subaccount_id, label, kind, currency, refs_json, status,
+                           cadence, lag_months, evidence_mode, quiet_evidence_json, artifact_ids_json
+                    FROM account_subaccounts
+                    WHERE ledger_id = ? AND account_id = ?
+                    """,
+                    (lid, account_id),
+                ).fetchall()
+            }
+            incoming_rows = {
+                s["subaccount_id"]: (
+                    s["label"],
+                    s["kind"],
+                    s["currency"],
+                    json.dumps(s["refs"]),
+                    s["status"],
+                    s.get("cadence"),
+                    s.get("lag_months"),
+                    s.get("evidence_mode"),
+                    json.dumps(s.get("quiet_evidence") or {}, sort_keys=True),
+                    json.dumps(s.get("artifact_ids") or []),
+                )
+                for s in clean
+            }
+            to_upsert = [
+                s
+                for s in clean
+                if existing_rows.get(s["subaccount_id"]) != incoming_rows[s["subaccount_id"]]
+            ]
+            any_sub_changed = bool(to_upsert)
+            if clean:
+                if to_upsert:
+                    conn.executemany(
+                        """
+                        INSERT INTO account_subaccounts (
+                            ledger_id, account_id, subaccount_id, label, kind, currency,
+                            refs_json, status, cadence, lag_months, evidence_mode,
+                            quiet_evidence_json, artifact_ids_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(ledger_id, account_id, subaccount_id) DO UPDATE SET
+                            label = excluded.label,
+                            kind = excluded.kind,
+                            currency = excluded.currency,
+                            refs_json = excluded.refs_json,
+                            status = excluded.status,
+                            cadence = excluded.cadence,
+                            lag_months = excluded.lag_months,
+                            evidence_mode = excluded.evidence_mode,
+                            quiet_evidence_json = excluded.quiet_evidence_json,
+                            artifact_ids_json = excluded.artifact_ids_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        [
+                            (
+                                lid,
+                                account_id,
+                                s["subaccount_id"],
+                                *incoming_rows[s["subaccount_id"]],
+                                now,
+                                now,
+                            )
+                            for s in to_upsert
+                        ],
+                    )
                 keep = [s["subaccount_id"] for s in clean]
                 placeholders = ", ".join("?" for _ in keep)
-                conn.execute(
+                del_acct_cur = conn.execute(
                     f"""
                     DELETE FROM account_subaccounts
                     WHERE ledger_id = ? AND account_id = ? AND subaccount_id NOT IN ({placeholders})
                     """,
                     (lid, account_id, *keep),
                 )
-                conn.execute(
+                del_doc_cur = conn.execute(
                     f"""
                     DELETE FROM document_subaccounts
                     WHERE ledger_id = ? AND account_id = ? AND subaccount_id NOT IN ({placeholders})
                     """,
                     (lid, account_id, *keep),
                 )
+                if del_acct_cur.rowcount > 0 or del_doc_cur.rowcount > 0:
+                    any_sub_changed = True
             else:
-                conn.execute(
+                del_acct_cur = conn.execute(
                     "DELETE FROM account_subaccounts WHERE ledger_id = ? AND account_id = ?",
                     (lid, account_id),
                 )
-                conn.execute(
+                del_doc_cur = conn.execute(
                     "DELETE FROM document_subaccounts WHERE ledger_id = ? AND account_id = ?",
                     (lid, account_id),
                 )
+                if del_acct_cur.rowcount > 0 or del_doc_cur.rowcount > 0:
+                    any_sub_changed = True
+            if (
+                any_sub_changed
+                and str(acct_row["owner_scope"] or "") in CONSUMER_READABLE_SCOPES
+                and not str(account_id or "").strip().lower().startswith("unmapped:")
+            ):
+                sub_cons = [
+                    c
+                    for c in self._parse_consumers_json(acct_row["consumers_json"])
+                    if c not in self._account_excluded_consumers_conn(conn, lid, account_id)
+                    and self._ledger_allows_consumer(conn, lid, c)
+                ]
+                if sub_cons:
+                    self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=sub_cons)
+            self._reconcile_dirty_doc_subaccounts_conn(conn, bump=False)
         return clean
 
     def _enrich_unplaced_dedup_provenance_conn(
@@ -9739,25 +15207,55 @@ class LibraryStore:
             missing = [d for d in doc_ids if d not in bound]
             if missing:
                 raise ValueError(f"not bound to {account_id}: {', '.join(missing[:5])}")
-            for i in range(0, len(doc_ids), _SQLITE_IN_CHUNK):
-                chunk = doc_ids[i : i + _SQLITE_IN_CHUNK]
-                placeholders = ", ".join("?" for _ in chunk)
-                conn.execute(
-                    f"""
-                    DELETE FROM document_subaccounts
-                    WHERE ledger_id = ? AND document_id IN ({placeholders})
-                    """,
-                    (lid, *chunk),
-                )
-            if sub_ids:
-                conn.executemany(
+            desired_pairs = {(account_id, sub_id) for sub_id in sub_ids}
+            for doc_id in doc_ids:
+                existing_rows = conn.execute(
                     """
-                    INSERT INTO document_subaccounts (
-                        ledger_id, document_id, account_id, subaccount_id, source, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    SELECT account_id, subaccount_id, source
+                    FROM document_subaccounts
+                    WHERE ledger_id = ? AND document_id = ?
                     """,
-                    [(lid, doc_id, account_id, sub_id, clean_source, now) for doc_id in doc_ids for sub_id in sub_ids],
+                    (lid, doc_id),
+                ).fetchall()
+                existing_by_pair = {
+                    (str(r["account_id"]), str(r["subaccount_id"])): str(r["source"] or "")
+                    for r in existing_rows
+                }
+                existing_pairs = set(existing_by_pair.keys())
+                to_delete = sorted(existing_pairs - desired_pairs)
+                to_insert = sorted(desired_pairs - existing_pairs)
+                to_update_source = sorted(
+                    pair
+                    for pair in (existing_pairs & desired_pairs)
+                    if existing_by_pair[pair] != clean_source
                 )
+                if to_delete:
+                    conn.executemany(
+                        """
+                        DELETE FROM document_subaccounts
+                        WHERE ledger_id = ? AND document_id = ? AND account_id = ? AND subaccount_id = ?
+                        """,
+                        [(lid, doc_id, acct_p, sub_p) for acct_p, sub_p in to_delete],
+                    )
+                if to_insert:
+                    conn.executemany(
+                        """
+                        INSERT INTO document_subaccounts (
+                            ledger_id, document_id, account_id, subaccount_id, source, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [(lid, doc_id, acct_p, sub_p, clean_source, now) for acct_p, sub_p in to_insert],
+                    )
+                if to_update_source:
+                    conn.executemany(
+                        """
+                        UPDATE document_subaccounts
+                        SET source = ?, updated_at = ?
+                        WHERE ledger_id = ? AND document_id = ? AND account_id = ? AND subaccount_id = ?
+                        """,
+                        [(clean_source, now, lid, doc_id, acct_p, sub_p) for acct_p, sub_p in to_update_source],
+                    )
+            self._reconcile_dirty_doc_subaccounts_conn(conn)
         return len(doc_ids)
 
     def set_document_placement_scope(
@@ -9838,6 +15336,7 @@ class LibraryStore:
                 "UPDATE documents SET provenance_json = ? WHERE document_id = ?",
                 (json.dumps(prov, sort_keys=True), document_id),
             )
+            self._reconcile_dirty_doc_subaccounts_conn(conn)
 
     def _apply_document_placement_conn(
         self,
@@ -9903,6 +15402,7 @@ class LibraryStore:
             prov = {}
         meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else None
 
+        old_prov_json = json.dumps(prov, sort_keys=True)
         if clean_scope == "account":
             prov["scope"] = "account"
             prov.pop("placement_scope", None)
@@ -9913,10 +15413,13 @@ class LibraryStore:
                 "DELETE FROM document_subaccounts WHERE ledger_id = ? AND document_id = ?",
                 (lid, document_id),
             )
-            conn.execute(
-                "UPDATE documents SET provenance_json = ? WHERE document_id = ?",
-                (json.dumps(prov, sort_keys=True), document_id),
-            )
+            new_prov_json = json.dumps(prov, sort_keys=True)
+            if new_prov_json != old_prov_json or str(row["provenance_json"] or "") != new_prov_json:
+                conn.execute(
+                    "UPDATE documents SET provenance_json = ? WHERE document_id = ?",
+                    (new_prov_json, document_id),
+                )
+            self._reconcile_dirty_doc_subaccounts_conn(conn)
             return
 
         if clean_scope == "" or parsed_subs is not None:
@@ -9929,25 +15432,62 @@ class LibraryStore:
                     meta.pop("scope", None)
                 if str(meta.get("placement_scope") or "").strip().lower() == "account":
                     meta.pop("placement_scope", None)
-            conn.execute(
-                "UPDATE documents SET provenance_json = ? WHERE document_id = ?",
-                (json.dumps(prov, sort_keys=True), document_id),
-            )
+            new_prov_json = json.dumps(prov, sort_keys=True)
+            if new_prov_json != old_prov_json:
+                conn.execute(
+                    "UPDATE documents SET provenance_json = ? WHERE document_id = ?",
+                    (new_prov_json, document_id),
+                )
 
         if parsed_subs is not None:
-            conn.execute(
-                "DELETE FROM document_subaccounts WHERE ledger_id = ? AND document_id = ?",
+            desired_pairs = {(account_id, sub_id) for sub_id in parsed_subs}
+            existing_rows = conn.execute(
+                """
+                SELECT account_id, subaccount_id, source
+                FROM document_subaccounts
+                WHERE ledger_id = ? AND document_id = ?
+                """,
                 (lid, document_id),
+            ).fetchall()
+            existing_by_pair = {
+                (str(r["account_id"]), str(r["subaccount_id"])): str(r["source"] or "")
+                for r in existing_rows
+            }
+            existing_pairs = set(existing_by_pair.keys())
+            to_delete = sorted(existing_pairs - desired_pairs)
+            to_insert = sorted(desired_pairs - existing_pairs)
+            to_update_source = sorted(
+                pair
+                for pair in (existing_pairs & desired_pairs)
+                if existing_by_pair[pair] != clean_source
             )
-            if parsed_subs:
+            if to_delete:
+                conn.executemany(
+                    """
+                    DELETE FROM document_subaccounts
+                    WHERE ledger_id = ? AND document_id = ? AND account_id = ? AND subaccount_id = ?
+                    """,
+                    [(lid, document_id, acct_p, sub_p) for acct_p, sub_p in to_delete],
+                )
+            if to_insert:
                 conn.executemany(
                     """
                     INSERT INTO document_subaccounts (
                         ledger_id, document_id, account_id, subaccount_id, source, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    [(lid, document_id, account_id, sub_id, clean_source, now) for sub_id in parsed_subs],
+                    [(lid, document_id, acct_p, sub_p, clean_source, now) for acct_p, sub_p in to_insert],
                 )
+            if to_update_source:
+                conn.executemany(
+                    """
+                    UPDATE document_subaccounts
+                    SET source = ?, updated_at = ?
+                    WHERE ledger_id = ? AND document_id = ? AND account_id = ? AND subaccount_id = ?
+                    """,
+                    [(clean_source, now, lid, document_id, acct_p, sub_p) for acct_p, sub_p in to_update_source],
+                )
+            self._reconcile_dirty_doc_subaccounts_conn(conn)
 
     def update_document_placement(
         self,
@@ -10240,11 +15780,14 @@ class LibraryStore:
         ledger_id: str = DEFAULT_LEDGER_ID,
         person: Any = LEDGER_ONLY_VIEWER,
         as_of: date | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return declared statement requirements keyed by account_id (accounts without any are absent)."""
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        if conn is not None:
             return self._list_account_requirements_conn(conn, lid, person=person, as_of=as_of)
+        with self._read_conn() as read_conn:
+            return self._list_account_requirements_conn(read_conn, lid, person=person, as_of=as_of)
 
     def _list_account_requirements_conn(
         self,
@@ -10410,21 +15953,92 @@ class LibraryStore:
         who: str,
         *,
         visible_doc_ids: set[str] | None = None,
+        consumer: str | None = None,
     ) -> list[dict[str, Any]]:
         """Documents of one account with the recorded facts requirements match on."""
+        clean_consumer = normalize_consumer_name(consumer) if consumer is not None else None
         rows = conn.execute(
             f"""
-            SELECT d.document_id, d.parent_document_id, d.filename, d.period_end, d.artifact_family, d.source_mime, b.accounting_role,
+            SELECT d.document_id, d.parent_document_id, d.filename, d.period_end, d.artifact_family, d.source_mime,
+                   d.channel, d.owner_scope AS doc_owner_scope, d.accounting_role AS doc_accounting_role,
+                   b.accounting_role, b.owner_scope AS binding_owner_scope, b.allowed_consumers_json,
+                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
                    d.provenance_json, p.provenance_json AS parent_provenance_json
             FROM documents d
             JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
             LEFT JOIN documents p ON p.document_id = d.parent_document_id
-            WHERE b.ledger_id = ? AND b.account_id = ? AND {self._binding_scope_sql('b')}
+            WHERE b.ledger_id = ? AND b.account_id = ? AND d.ledger_id = b.ledger_id
+              AND {self._binding_scope_sql('b')}
+              AND {self._binding_scope_sql('d')}
             """,
-            (lid, account_id, who),
+            (lid, account_id, who, who),
         ).fetchall()
+        consumer_visible_parents: set[str] | None = None
+        if clean_consumer is not None or who == LEDGER_ONLY_VIEWER:
+            parent_ids = sorted(
+                {
+                    str(r["parent_document_id"])
+                    for r in rows
+                    if r["parent_document_id"] is not None
+                    and str(r["binding_owner_scope"] or "") == "ledger"
+                    and str(r["doc_owner_scope"] or "") == "ledger"
+                    and str(r["accounting_role"] or "") in ("bind", "archive")
+                    and str(r["doc_accounting_role"] or "") in ("bind", "archive")
+                    and (
+                        clean_consumer is None
+                        or _binding_scope_listed_strict(r, clean_consumer)
+                    )
+                }
+            )
+            consumer_visible_parents = set()
+            if parent_ids:
+                if clean_consumer is not None:
+                    allowed_accts = (
+                        self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
+                        if self._ledger_allows_consumer(conn, lid, clean_consumer)
+                        else set()
+                    )
+                else:
+                    allowed_accts = None
+                if allowed_accts is None or allowed_accts:
+                    placeholders = ",".join("?" for _ in parent_ids)
+                    p_rows = conn.execute(
+                        f"""
+                        SELECT b.document_id, b.account_id, b.owner_scope, b.accounting_role,
+                           b.allowed_consumers_json, b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.is_active = 1
+                          AND b.ledger_id = ?
+                          AND b.document_id IN ({placeholders})
+                          AND b.owner_scope = 'ledger'
+                          AND b.accounting_role IN ('bind', 'archive')
+                          AND d.ledger_id = b.ledger_id
+                          AND d.owner_scope = 'ledger'
+                          AND d.accounting_role IN ('bind', 'archive')
+                        """,
+                        (lid, *parent_ids),
+                    ).fetchall()
+                    for pr in p_rows:
+                        if clean_consumer is None or (
+                            str(pr["account_id"] or "") in (allowed_accts or set())
+                            and _binding_scope_listed_strict(pr, clean_consumer)
+                        ):
+                            consumer_visible_parents.add(str(pr["document_id"]))
+
         out: list[dict[str, Any]] = []
+        if clean_consumer is not None and account_id in self._excluded_account_ids_conn(conn, lid, clean_consumer):
+            return out
         for r in rows:
+            if clean_consumer is not None:
+                if (
+                    str(r["binding_owner_scope"] or "") != "ledger"
+                    or str(r["doc_owner_scope"] or "") != "ledger"
+                    or str(r["accounting_role"] or "") not in ("bind", "archive")
+                    or str(r["doc_accounting_role"] or "") not in ("bind", "archive")
+                    or not _binding_scope_listed_strict(r, clean_consumer)
+                ):
+                    continue
             doc_id = str(r["document_id"])
             if visible_doc_ids is not None and doc_id not in visible_doc_ids:
                 continue
@@ -10433,13 +16047,20 @@ class LibraryStore:
             except ValueError:
                 prov = {}
             parent_id = str(r["parent_document_id"]) if r["parent_document_id"] is not None else None
-            if visible_doc_ids is not None and (parent_id is None or parent_id not in visible_doc_ids):
+            if (visible_doc_ids is not None and (parent_id is None or parent_id not in visible_doc_ids)) or (
+                consumer_visible_parents is not None and (parent_id is None or parent_id not in consumer_visible_parents)
+            ):
                 parent: dict[str, Any] = {}
             else:
                 try:
                     parent = json.loads(r["parent_provenance_json"] or "{}")
                 except ValueError:
                     parent = {}
+            eff_role = (
+                "skip"
+                if str(r["doc_accounting_role"] or "") == "skip"
+                else str(r["accounting_role"] or "")
+            )
             out.append(
                 {
                     "document_id": doc_id,
@@ -10447,10 +16068,260 @@ class LibraryStore:
                     "period_end": r["period_end"],
                     "artifact_family": str(r["artifact_family"] or ""),
                     "source_mime": str(r["source_mime"] or ""),
-                    "accounting_role": str(r["accounting_role"] or ""),
+                    "channel": str(r["channel"] or ""),
+                    "accounting_role": eff_role,
+                    "doc_accounting_role": str(r["doc_accounting_role"] or ""),
                     "facts": document_facts(prov, parent),
+                    "provenance": prov if isinstance(prov, Mapping) else {},
+                    "parent_provenance": parent if isinstance(parent, Mapping) else {},
                 }
             )
+        return out
+
+    def list_account_subaccount_evidence(
+        self,
+        person: str,
+        subs_by_account: dict[str, list[dict[str, Any]]],
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        as_of: date | None = None,
+        consumer: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Per account with declared sub-accounts: newest consumer-visible statement per sub-account."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        today_iso = (as_of or date.today()).isoformat()
+        out: dict[str, dict[str, Any]] = {}
+        if not subs_by_account:
+            return out
+        cm = nullcontext(conn) if conn is not None else self._read_snapshot()
+        with cm as active_conn:
+            acct_ids_list = sorted(subs_by_account.keys())
+            acct_channel_meta: dict[str, tuple[str, str | None, str]] = {}
+            for i in range(0, len(acct_ids_list), _SQLITE_IN_CHUNK):
+                chunk = acct_ids_list[i : i + _SQLITE_IN_CHUNK]
+                placeholders = ", ".join("?" for _ in chunk)
+                for ar in active_conn.execute(
+                    f"""
+                    SELECT account_id, channel, secondary_channel, provider
+                    FROM accounts
+                    WHERE ledger_id = ? AND account_id IN ({placeholders})
+                    """,
+                    (lid, *chunk),
+                ):
+                    ch = str(ar["channel"] or "").strip().lower()
+                    sec = str(ar["secondary_channel"] or "").strip().lower() or None
+                    prov = str(ar["provider"] or "").strip().lower()
+                    acct_channel_meta[str(ar["account_id"])] = (ch, sec, prov)
+            for account_id, subs in subs_by_account.items():
+                if not subs:
+                    continue
+                acct_ch, acct_sec, acct_provider = acct_channel_meta.get(account_id, ("", None, ""))
+                is_pure_synci = acct_ch == "synci" and (
+                    acct_sec is None or acct_sec not in STATEMENT_RUNNER_CHANNELS
+                )
+                doc_rows = self._requirement_doc_rows(active_conn, lid, account_id, who, consumer=consumer)
+                explicit_by_doc: dict[str, list[str]] = {}
+                if doc_rows:
+                    doc_ids = sorted({str(r["document_id"]) for r in doc_rows})
+                    for i in range(0, len(doc_ids), _SQLITE_IN_CHUNK):
+                        chunk = doc_ids[i : i + _SQLITE_IN_CHUNK]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        for r in active_conn.execute(
+                            f"""
+                            SELECT document_id, subaccount_id
+                            FROM document_subaccounts
+                            WHERE ledger_id = ? AND account_id = ? AND document_id IN ({placeholders})
+                            ORDER BY document_id ASC, subaccount_id ASC
+                            """,
+                            (lid, account_id, *chunk),
+                        ):
+                            explicit_by_doc.setdefault(str(r["document_id"]), []).append(str(r["subaccount_id"]))
+
+                sub_order = [str(s["subaccount_id"]) for s in subs]
+                sub_set = set(sub_order)
+                sub_ev_mode = {
+                    str(s["subaccount_id"]): str(s.get("evidence_mode") or "any").strip().lower()
+                    for s in subs
+                }
+                sub_req_arts = {
+                    str(s["subaccount_id"]): [
+                        str(a).strip().lower()
+                        for a in (s.get("artifact_ids") or ())
+                        if str(a).strip()
+                    ]
+                    for s in subs
+                }
+                per_sub: dict[str, dict[str, Any]] = {
+                    sid: {
+                        "latest_statement_end": None,
+                        "latest_statement_filename": None,
+                        "document_count": 0,
+                        "evidence_mode": sub_ev_mode.get(sid, "any"),
+                        "official_artifacts": [],
+                    }
+                    for sid in sub_order
+                }
+                per_sub_official_arts: dict[str, set[str]] = {sid: set() for sid in sub_order}
+                per_sub_art_latest: dict[str, dict[str, tuple[str, str]]] = {
+                    sid: {} for sid in sub_order if len(sub_req_arts.get(sid) or ()) >= 2
+                }
+                per_sub_art_counts: dict[str, dict[str, int]] = {
+                    sid: {} for sid in sub_order if len(sub_req_arts.get(sid) or ()) >= 2
+                }
+                from accounts_library.coverage_timeline import (
+                    NON_EVIDENCE_FAMILIES,
+                    ArtifactCapability,
+                    _untagged_doc_matches_artifact,
+                    document_evidence_class,
+                    resolve_artifact_capabilities,
+                )
+
+                all_sub_req_arts = {a for arts in sub_req_arts.values() for a in arts}
+                require_aid_for_untagged = len(all_sub_req_arts) >= 2
+                art_cap_cache: dict[str, ArtifactCapability] = {}
+                if all_sub_req_arts:
+                    for cap in resolve_artifact_capabilities(
+                        acct_provider, requested_artifacts=sorted(all_sub_req_arts)
+                    ):
+                        art_cap_cache[cap.artifact_id.strip().lower()] = cap
+
+                def _untagged_matches_req_art(
+                    ev_cls_val: str,
+                    fam_val: str,
+                    want_aid: str,
+                    *,
+                    _caps: dict[str, ArtifactCapability] = art_cap_cache,
+                    _req_aid: bool = require_aid_for_untagged,
+                ) -> bool:
+                    if ev_cls_val not in ("official", "export"):
+                        return False
+                    cap = _caps.get(want_aid)
+                    cat = cap.category.strip().lower() if cap is not None else ""
+                    fmt = cap.format.strip().lower() if cap is not None else ""
+                    tokens = {t for t in re.split(r"[^a-z0-9]+", want_aid) if t}
+                    if not cat and not fmt:
+                        if tokens & {"csv", "xlsx", "xls", "export", "transactions", "activity"}:
+                            cat = "data_export"
+                        elif tokens & {
+                            "statement",
+                            "estatement",
+                            "pdf",
+                            "report",
+                            "positions",
+                            "holdings",
+                            "custody",
+                            "nav",
+                            "valuation",
+                        }:
+                            cat = "statement"
+                        cap = ArtifactCapability(artifact_id=want_aid, category=cat, format=fmt)
+                    assert cap is not None
+                    if not _untagged_doc_matches_artifact(
+                        ev_cls_val, cap, require_artifact_id=_req_aid
+                    ):
+                        return False
+                    if tokens & {"positions", "holdings", "custody", "nav", "valuation"}:
+                        if fam_val not in {
+                            "broker_report",
+                            "custody_report",
+                            "holdings",
+                            "holdings_csv",
+                            "nav",
+                            "nav_report",
+                        }:
+                            return False
+                    return True
+
+                for d in doc_rows:
+                    role = str(d.get("accounting_role") or "").strip().lower()
+                    doc_role = str(d.get("doc_accounting_role") or role).strip().lower()
+                    if role == "skip" or doc_role == "skip":
+                        continue
+                    fam = str(d.get("artifact_family") or "").strip().lower()
+                    if fam in NON_EVIDENCE_FAMILIES:
+                        continue
+                    ev_cls = document_evidence_class(d)
+                    if ev_cls == "non_evidence":
+                        continue
+                    if ev_cls == "synci":
+                        if not (is_pure_synci and fam == "synci_capture" and role == "bind" and doc_role == "bind"):
+                            continue
+                    elif ev_cls == "export":
+                        if not (role == "bind" and doc_role == "bind"):
+                            continue
+                    pe = str(d.get("period_end") or "").strip()[:10]
+                    if not _is_valid_iso_date10(pe) or pe > today_iso:
+                        continue
+                    doc_id = str(d["document_id"])
+                    prov = d.get("provenance") or {}
+                    pprov = d.get("parent_provenance") or {}
+                    doc_facts = d.get("facts") or {}
+                    doc_art_id = str(
+                        (doc_facts.get("artifact") if isinstance(doc_facts, Mapping) else "")
+                        or (prov.get("artifact_id") if isinstance(prov, Mapping) else "")
+                        or (pprov.get("artifact_id") if isinstance(pprov, Mapping) else "")
+                        or ""
+                    ).strip().lower()
+                    facts = subaccount_facts(prov, pprov)
+                    placed = place_document(subs, facts, explicit_by_doc.get(doc_id))
+                    scope = str(placed.get("scope") or "none")
+                    if scope == "account":
+                        targets = sub_order
+                    elif scope == "subaccounts":
+                        targets = [sid for sid in (placed.get("subaccount_ids") or ()) if sid in sub_set]
+                    else:
+                        targets = []
+                    for sid in targets:
+                        if sub_ev_mode.get(sid) == "official" and ev_cls != "official":
+                            continue
+                        req_arts = sub_req_arts.get(sid) or []
+                        if req_arts:
+                            if len(req_arts) >= 2:
+                                if not doc_art_id or doc_art_id not in req_arts:
+                                    continue
+                                if ev_cls == "official" and doc_art_id:
+                                    per_sub_official_arts[sid].add(doc_art_id)
+                                slot = per_sub[sid]
+                                slot["document_count"] += 1
+                                per_sub_art_counts[sid][doc_art_id] = per_sub_art_counts[sid].get(doc_art_id, 0) + 1
+                                prev_a = per_sub_art_latest[sid].get(doc_art_id)
+                                if prev_a is None or pe > prev_a[0]:
+                                    per_sub_art_latest[sid][doc_art_id] = (pe, str(d.get("filename") or ""))
+                                continue
+                            else:
+                                if doc_art_id:
+                                    if doc_art_id != req_arts[0]:
+                                        continue
+                                elif not _untagged_matches_req_art(ev_cls, fam, req_arts[0]):
+                                    continue
+                        if ev_cls == "official" and doc_art_id:
+                            per_sub_official_arts[sid].add(doc_art_id)
+                        slot = per_sub[sid]
+                        slot["document_count"] += 1
+                        cur_end = slot["latest_statement_end"]
+                        if cur_end is None or pe > cur_end:
+                            slot["latest_statement_end"] = pe
+                            slot["latest_statement_filename"] = str(d.get("filename") or "")
+                for sid in sub_order:
+                    per_sub[sid]["official_artifacts"] = sorted(per_sub_official_arts[sid])
+                for sid, art_map in per_sub_art_latest.items():
+                    req_arts = sub_req_arts.get(sid) or []
+                    if req_arts:
+                        per_sub[sid]["by_artifact"] = {
+                            a: {
+                                "latest_statement_end": pair[0],
+                                "latest_statement_filename": pair[1],
+                                "document_count": per_sub_art_counts[sid].get(a, 1),
+                            }
+                            for a, pair in art_map.items()
+                        }
+                    if req_arts and all(a in art_map for a in req_arts):
+                        min_pair = min((art_map[a] for a in req_arts), key=lambda p: p[0])
+                        per_sub[sid]["latest_statement_end"] = min_pair[0]
+                        per_sub[sid]["latest_statement_filename"] = min_pair[1]
+                out[account_id] = {"per_subaccount": per_sub}
         return out
 
     def list_account_requirement_evidence(
@@ -10460,6 +16331,8 @@ class LibraryStore:
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
         as_of: date | None = None,
+        consumer: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Per account: newest statement per requirement, opted-in zero balances, and uncounted statements."""
         who = _normalize_person(person)
@@ -10468,18 +16341,21 @@ class LibraryStore:
         out: dict[str, dict[str, Any]] = {}
         if not requirements_by_account:
             return out
-        with self._read_conn() as conn:
+        cm = nullcontext(conn) if conn is not None else self._read_conn()
+        with cm as active_conn:
             for account_id, reqs in requirements_by_account.items():
                 evidence = requirement_evidence(
                     reqs,
-                    self._requirement_doc_rows(conn, lid, account_id, who),
-                    self._requirement_assignments(conn, lid, account_id),
+                    self._requirement_doc_rows(active_conn, lid, account_id, who, consumer=consumer),
+                    self._requirement_assignments(active_conn, lid, account_id),
                     today_iso=today_iso,
                     statement_families=CLOSE_ELIGIBLE_ARTIFACT_FAMILIES,
                 )
                 wanted = {r["id"]: zero_balance_currency(r) for r in reqs if zero_balance_currency(r)}
                 if wanted:
-                    zero, zero_through = self._latest_zero_balance_currencies(conn, lid, account_id, who, today_iso)
+                    zero, zero_through = self._latest_zero_balance_currencies(
+                        active_conn, lid, account_id, who, today_iso, consumer=consumer
+                    )
                     for req_id, ccy in wanted.items():
                         if ccy in zero:
                             evidence["per_requirement"][req_id]["zero_balance_through"] = zero_through
@@ -12095,11 +17971,7 @@ class LibraryStore:
             return False
         if row["accounting_role"] not in ("bind", "archive"):
             return False
-        try:
-            allowed = json.loads(row["allowed_consumers_json"] or "[]")
-        except ValueError:
-            return False
-        return _consumer_listed(allowed, consumer)
+        return _binding_scope_listed_strict(row, consumer)
 
     def resolve_alias(
         self,
@@ -12113,12 +17985,14 @@ class LibraryStore:
         `private` and `restricted` bindings are NEVER resolved for internal consumers.
         """
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
-            if not self._ledger_allows_consumer(conn, lid, consumer):
+        clean_consumer = (consumer or "").strip().lower()
+        with self._read_snapshot() as conn:
+            if not self._ledger_allows_consumer(conn, lid, clean_consumer):
                 return None
             row = conn.execute(
                 """
-                SELECT pa.source_sha256, b.owner_scope, b.accounting_role, b.allowed_consumers_json
+                SELECT pa.source_sha256, b.account_id, b.owner_scope, b.accounting_role,
+                       b.allowed_consumers_json, b.explicit_consumer_scope, b.explicit_allowed_consumers_json
                 FROM path_aliases pa
                 JOIN document_bindings b ON b.document_id = pa.document_id
                   AND (b.is_active = 1 OR b.superseded_by IS NOT NULL)
@@ -12143,8 +18017,14 @@ class LibraryStore:
                 """,
                 (lid, legacy_vault_path, lid),
             ).fetchone()
-            if row is None or not self._binding_allows_consumer(row, consumer):
+            if row is None or not self._binding_allows_consumer(row, clean_consumer):
                 return None
+            if str(row["account_id"]) in self._excluded_account_ids_conn(conn, lid, clean_consumer):
+                return None
+            if clean_consumer == WORKSPACES_CONSUMER:
+                granted_account_ids = self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
+                if str(row["account_id"]) not in granted_account_ids:
+                    return None
             return str(row["source_sha256"])
 
     def list_bindings_internal(
@@ -12227,14 +18107,15 @@ class LibraryStore:
         if account_id and account_id.strip():
             clauses.append("b.account_id = ?")
             params.append(account_id.strip())
-        with self._read_snapshot() as conn:
+        with self._read_snapshot_reconciled() as conn:
             if not self._ledger_allows_consumer(conn, lid, clean_consumer):
                 return []
             rows = conn.execute(
                 f"""
                 SELECT b.binding_id, b.document_id, b.ledger_id, b.account_id,
                        b.source_sha256, b.owner_scope, b.accounting_role,
-                       b.allowed_consumers_json, b.is_active, b.superseded_by, b.updated_at,
+                       b.allowed_consumers_json, b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
+                       b.is_active, b.superseded_by, b.updated_at,
                        d.parent_document_id,
                        d.provider, d.channel, d.artifact_family, d.filename, d.title,
                        d.period_start, d.period_end, d.period_label,
@@ -12250,13 +18131,23 @@ class LibraryStore:
                 """,
                 params,
             ).fetchall()
-            allowed_rows = [r for r in rows if self._binding_allows_consumer(r, clean_consumer)]
+            granted_account_ids = self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
+            excluded_account_ids = self._excluded_account_ids_conn(conn, lid, clean_consumer)
+            require_account_grant = clean_consumer == WORKSPACES_CONSUMER
+            allowed_rows = [
+                r
+                for r in rows
+                if self._binding_allows_consumer(r, clean_consumer)
+                and str(r["account_id"]) not in excluded_account_ids
+                and (not require_account_grant or str(r["account_id"]) in granted_account_ids)
+            ]
             if len(clauses) == len(base_clauses):
                 visible_doc_ids = {str(r["document_id"]) for r in allowed_rows}
             else:
                 vis_rows = conn.execute(
                     f"""
-                    SELECT b.document_id, b.owner_scope, b.accounting_role, b.allowed_consumers_json
+                    SELECT b.document_id, b.account_id, b.owner_scope, b.accounting_role,
+                           b.allowed_consumers_json, b.explicit_consumer_scope, b.explicit_allowed_consumers_json
                     FROM document_bindings b
                     JOIN documents d ON d.document_id = b.document_id
                     WHERE {' AND '.join(base_clauses)}
@@ -12267,9 +18158,10 @@ class LibraryStore:
                     str(r["document_id"])
                     for r in vis_rows
                     if self._binding_allows_consumer(r, clean_consumer)
+                    and str(r["account_id"]) not in excluded_account_ids
+                    and (not require_account_grant or str(r["account_id"]) in granted_account_ids)
                 }
             page_rows = allowed_rows[safe_offset : safe_offset + safe_limit]
-            granted_account_ids = self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
             page_granted_accounts = {str(r["account_id"]) for r in page_rows} & granted_account_ids
             requirement_of = self._requirement_ids_for_accounts_conn(
                 conn,
@@ -12361,26 +18253,115 @@ class LibraryStore:
         return matched
 
     @staticmethod
-    def _ledger_allows_consumer(conn: sqlite3.Connection, lid: str, clean_consumer: str) -> bool:
+    def _ledger_is_acl_conn(conn: sqlite3.Connection, lid: str) -> bool:
         ledger_row = conn.execute(
-            "SELECT consumers_json FROM ledgers WHERE ledger_id = ?",
+            "SELECT required_group FROM ledgers WHERE ledger_id = ?",
             (lid,),
         ).fetchone()
         if ledger_row is None:
             return False
-        try:
-            ledger_consumers = json.loads(ledger_row["consumers_json"] or "[]")
-        except ValueError:
+        return str(ledger_row["required_group"] or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+
+    @staticmethod
+    def _ledger_allows_consumer(conn: sqlite3.Connection, lid: str, clean_consumer: str) -> bool:
+        ledger_row = conn.execute(
+            "SELECT consumers_json, required_group, status FROM ledgers WHERE ledger_id = ?",
+            (lid,),
+        ).fetchone()
+        if ledger_row is None:
             return False
-        return _consumer_listed(ledger_consumers, clean_consumer)
+        if (clean_consumer or "").strip().lower() == WORKSPACES_CONSUMER:
+            if str(ledger_row["required_group"] or "").strip() != ACL_REQUIRED_GROUP_SENTINEL:
+                return False
+            if str(ledger_row["status"] or "").strip().lower() != "active":
+                return False
+        return _consumer_listed_strict(ledger_row["consumers_json"], clean_consumer)
+
+    @classmethod
+    def _consumer_account_doc_counts_conn(
+        cls,
+        conn: sqlite3.Connection,
+        lid: str,
+        clean_consumer: str,
+        account_ids: Iterable[str],
+    ) -> dict[str, tuple[int, int]]:
+        """Return ``{account_id: (total_document_count, decoded_document_count)}`` for active bindings."""
+        acct_list = sorted({str(a) for a in account_ids if a})
+        if not acct_list:
+            return {}
+        placeholders = ",".join("?" for _ in acct_list)
+        bnd_rows = conn.execute(
+            f"""
+            SELECT b.account_id, b.document_id, b.source_sha256,
+                   b.owner_scope, b.accounting_role, b.allowed_consumers_json,
+                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json
+            FROM document_bindings b
+            JOIN documents d ON d.document_id = b.document_id
+            WHERE b.is_active = 1
+              AND b.ledger_id = ?
+              AND b.owner_scope = 'ledger'
+              AND b.accounting_role IN ('bind', 'archive')
+              AND d.owner_scope = 'ledger'
+              AND d.ledger_id = b.ledger_id
+              AND d.accounting_role IN ('bind', 'archive')
+              AND b.account_id IN ({placeholders})
+            """,
+            (lid, *acct_list),
+        ).fetchall()
+        excluded_accts = cls._excluded_account_ids_conn(conn, lid, clean_consumer)
+        allowed_rows = [
+            r
+            for r in bnd_rows
+            if str(r["account_id"]) not in excluded_accts and cls._binding_allows_consumer(r, clean_consumer)
+        ]
+        if not allowed_rows:
+            return {a: (0, 0) for a in acct_list}
+
+        prom_rows = conn.execute(
+            """
+            SELECT p.decoder, p.decoder_version
+            FROM decoder_promotions p
+            JOIN (
+                SELECT decoder, MAX(id) AS max_id
+                FROM decoder_promotions
+                GROUP BY decoder
+            ) latest ON latest.max_id = p.id
+            """
+        ).fetchall()
+        decoded_shas: set[str] = set()
+        if prom_rows:
+            shas = sorted({str(r["source_sha256"]) for r in allowed_rows})
+            prom_clauses = " OR ".join("(decoder = ? AND decoder_version = ?)" for _ in prom_rows)
+            prom_params: list[Any] = []
+            for pr in prom_rows:
+                prom_params.extend([str(pr["decoder"]), int(pr["decoder_version"])])
+            for i in range(0, len(shas), _SQLITE_IN_CHUNK):
+                chunk = shas[i : i + _SQLITE_IN_CHUNK]
+                sha_ph = ",".join("?" for _ in chunk)
+                ex_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT source_sha256
+                    FROM extractions
+                    WHERE source_sha256 IN ({sha_ph})
+                      AND status IN ('decoded', 'unassigned')
+                      AND ({prom_clauses})
+                    """,
+                    (*chunk, *prom_params),
+                ).fetchall()
+                decoded_shas.update(str(er["source_sha256"]) for er in ex_rows)
+
+        totals: dict[str, int] = {a: 0 for a in acct_list}
+        decoded: dict[str, int] = {a: 0 for a in acct_list}
+        for r in allowed_rows:
+            aid = str(r["account_id"])
+            totals[aid] = totals.get(aid, 0) + 1
+            if str(r["source_sha256"]) in decoded_shas:
+                decoded[aid] = decoded.get(aid, 0) + 1
+        return {a: (totals.get(a, 0), decoded.get(a, 0)) for a in acct_list}
 
     @staticmethod
     def _account_allows_consumer(raw_consumers_json: Any, clean_consumer: str) -> bool:
-        try:
-            acct_consumers = json.loads(raw_consumers_json or "[]")
-        except ValueError:
-            return False
-        return _consumer_listed(acct_consumers, clean_consumer)
+        return _consumer_listed_strict(raw_consumers_json, clean_consumer)
 
     def _requirement_ids_for_accounts(
         self,
@@ -12455,10 +18436,11 @@ class LibraryStore:
             """,
             (lid,),
         ).fetchall()
+        excluded_acct_ids = self._excluded_account_ids_conn(conn, lid, clean_consumer)
         out: set[str] = set()
         for r in rows:
             account_id = str(r["account_id"] or "")
-            if not account_id or account_id.lower().startswith("unmapped:"):
+            if not account_id or account_id.lower().startswith("unmapped:") or account_id in excluded_acct_ids:
                 continue
             if self._account_allows_consumer(r["consumers_json"], clean_consumer):
                 out.add(account_id)
@@ -12488,12 +18470,13 @@ class LibraryStore:
         clean_consumer = (consumer or "").strip().lower()
         if not lid or not clean_consumer:
             return []
-        with self._read_snapshot() as conn:
+        with self._read_snapshot_reconciled() as conn:
             if not self._ledger_allows_consumer(conn, lid, clean_consumer):
                 return []
             rows = conn.execute(
                 """
-                SELECT account_id, display_name, institution, account_class, currency, status, consumers_json
+                SELECT account_id, display_name, institution, account_class, currency, status,
+                       channel, secondary_channel, provider, opened_on, closed_on, consumers_json
                 FROM accounts
                 WHERE ledger_id = ?
                   AND owner_scope = 'ledger'
@@ -12502,10 +18485,12 @@ class LibraryStore:
                 """,
                 (lid,),
             ).fetchall()
+            excluded_ids = self._excluded_account_ids_conn(conn, lid, clean_consumer)
             allowed_rows = [
                 r
                 for r in rows
                 if str(r["account_id"] or "")
+                and str(r["account_id"]) not in excluded_ids
                 and not str(r["account_id"]).lower().startswith("unmapped:")
                 and self._account_allows_consumer(r["consumers_json"], clean_consumer)
             ]
@@ -12513,8 +18498,15 @@ class LibraryStore:
                 return []
             allowed_ids = [str(r["account_id"]) for r in allowed_rows]
             subs_by_acct = self._load_account_subaccounts(conn, lid, allowed_ids)
-        return [
-            {
+            is_ws = clean_consumer == WORKSPACES_CONSUMER
+            counts_by_acct = (
+                self._consumer_account_doc_counts_conn(conn, lid, clean_consumer, allowed_ids)
+                if is_ws
+                else {}
+            )
+        out: list[dict[str, Any]] = []
+        for r in allowed_rows:
+            item: dict[str, Any] = {
                 "account_id": str(r["account_id"]),
                 "display_name": str(r["display_name"] or ""),
                 "institution": str(r["institution"] or ""),
@@ -12532,8 +18524,1060 @@ class LibraryStore:
                     for s in subs_by_acct.get(str(r["account_id"]), [])
                 ],
             }
-            for r in allowed_rows
-        ]
+            if is_ws:
+                item.update(
+                    {
+                        "channel": str(r["channel"] or ""),
+                        "secondary_channel": (str(r["secondary_channel"]) if r["secondary_channel"] else None),
+                        "provider": str(r["provider"] or ""),
+                        "opened_on": r["opened_on"],
+                        "closed_on": r["closed_on"],
+                        "total_document_count": counts_by_acct.get(str(r["account_id"]), (0, 0))[0],
+                        "decoded_document_count": counts_by_acct.get(str(r["account_id"]), (0, 0))[1],
+                    }
+                )
+            out.append(item)
+        return out
+
+    def list_owner_ledgers_for_consumer(
+        self,
+        *,
+        issuer: str,
+        subject: str,
+        consumer: str = WORKSPACES_CONSUMER,
+    ) -> list[dict[str, Any]]:
+        """List ACL-managed ledgers owned by OIDC ``(issuer, subject)`` that opted into ``consumer``."""
+        clean_issuer = (issuer or "").strip().rstrip("/")
+        clean_sub = (subject or "").strip()
+        clean_consumer = (consumer or "").strip().lower()
+        if not clean_issuer or not clean_sub or not clean_consumer:
+            return []
+        with self._read_snapshot() as conn:
+            rows = conn.execute(
+                """
+                SELECT l.ledger_id, l.display_name, l.consumers_json, l.required_group, l.updated_at
+                FROM users u
+                JOIN ledger_members m ON m.person_id = u.person_id
+                JOIN ledgers l ON l.ledger_id = m.ledger_id
+                WHERE u.issuer = ?
+                  AND u.sub = ?
+                  AND u.status = 'active'
+                  AND m.role = 'owner'
+                  AND l.required_group = ?
+                  AND l.status = 'active'
+                ORDER BY l.updated_at DESC, l.ledger_id ASC
+                """,
+                (clean_issuer, clean_sub, ACL_REQUIRED_GROUP_SENTINEL),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                lid = str(row["ledger_id"])
+                if not self._ledger_allows_consumer(conn, lid, clean_consumer):
+                    continue
+                acct_ids = self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
+                counts = self._consumer_account_doc_counts_conn(conn, lid, clean_consumer, acct_ids)
+                total_docs = sum(t for t, _d in counts.values())
+                decoded_docs = sum(d for _t, d in counts.values())
+                out.append(
+                    {
+                        "ledger_id": lid,
+                        "display_name": str(row["display_name"] or lid),
+                        "account_count": len(acct_ids),
+                        "decoded_document_count": decoded_docs,
+                        "total_document_count": total_docs,
+                        "updated_at": str(row["updated_at"] or ""),
+                    }
+                )
+            return out
+
+    def _get_ledger_household_connect_conn(
+        self,
+        conn: sqlite3.Connection,
+        lid: str,
+        *,
+        lrow: sqlite3.Row | None = None,
+        consumer: str = WORKSPACES_CONSUMER,
+    ) -> dict[str, Any]:
+        clean_consumer = (consumer or WORKSPACES_CONSUMER).strip().lower()
+        row = lrow if lrow is not None else self._get_ledger_row(conn, lid)
+        is_acl = str(row["required_group"] or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
+        is_active = str(row["status"] or "").strip().lower() == "active"
+        has_consent = is_acl and _consumer_listed_strict(row["consumers_json"], clean_consumer)
+        connected = is_acl and is_active and self._ledger_allows_consumer(conn, lid, clean_consumer)
+        acct_rows = conn.execute(
+            """
+            SELECT account_id, display_name, institution, currency, account_class,
+                   owner_scope, status, consumers_json
+            FROM accounts
+            WHERE ledger_id = ?
+              AND owner_scope = 'ledger'
+              AND LOWER(account_id) NOT LIKE 'unmapped:%'
+            ORDER BY display_name COLLATE NOCASE ASC, account_id ASC
+            """,
+            (lid,),
+        ).fetchall()
+        excluded_ids = self._excluded_account_ids_conn(conn, lid, clean_consumer)
+        accounts_out: list[dict[str, Any]] = []
+        for ar in acct_rows:
+            scope = str(ar["owner_scope"] or "")
+            eligible = is_acl and is_active and scope == "ledger"
+            acct_connected = bool(
+                connected
+                and eligible
+                and str(ar["account_id"]) not in excluded_ids
+                and self._account_allows_consumer(ar["consumers_json"], clean_consumer)
+            )
+            accounts_out.append(
+                {
+                    "account_id": str(ar["account_id"]),
+                    "display_name": str(ar["display_name"] or ""),
+                    "institution": str(ar["institution"] or ""),
+                    "currency": str(ar["currency"] or ""),
+                    "account_class": str(ar["account_class"] or ""),
+                    "owner_scope": scope,
+                    "status": str(ar["status"] or "active"),
+                    "eligible": eligible,
+                    "connected": acct_connected,
+                }
+            )
+        can_delete = self._is_personal_deletable_ledger_row(row)
+        is_empty = (
+            sum(self._ledger_content_counts_conn(conn, lid).values()) == 0
+            if can_delete
+            else False
+        )
+        return {
+            "ledger_id": lid,
+            "display_name": str(row["display_name"] or lid),
+            "acl_managed": is_acl,
+            "ledger_active": is_active,
+            "has_consent": has_consent,
+            "connected": connected,
+            "can_delete": can_delete,
+            "is_empty": is_empty,
+            "accounts": accounts_out,
+        }
+
+    def get_ledger_household_connect(
+        self,
+        ledger_id: str,
+        *,
+        consumer: str = WORKSPACES_CONSUMER,
+        actor: str | None = None,
+        groups: Iterable[str] | None = None,
+        require_groups: bool = False,
+        require_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Return Household Accounts opt-in state for ``ledger_id`` and its accounts in one read snapshot."""
+        lid = (ledger_id or "").strip().lower()
+        clean_consumer = (consumer or WORKSPACES_CONSUMER).strip().lower()
+        with self._read_snapshot() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            role: str | None = None
+            if require_owner:
+                info = self._evaluate_ledger_access_conn(
+                    conn,
+                    lrow,
+                    _normalize_person(actor or ""),
+                    groups,
+                    require_groups=require_groups,
+                    min_role="owner",
+                    allow_inactive=True,
+                )
+                role = str(info.get("role") or "")
+            data = self._get_ledger_household_connect_conn(conn, lid, lrow=lrow, consumer=clean_consumer)
+            if require_owner:
+                data["can_manage"] = bool(role == "owner" and data.get("acl_managed"))
+            return data
+
+    @staticmethod
+    def _ledger_consumer_spelling(raw_json: Any, clean_consumer: str) -> str:
+        try:
+            cur = json.loads(raw_json or "[]")
+        except ValueError:
+            cur = []
+        if isinstance(cur, list):
+            for c in cur:
+                if isinstance(c, str) and c.strip() and c.strip().lower() == clean_consumer:
+                    return c.strip()
+        return clean_consumer
+
+    @staticmethod
+    def _update_consumer_list(
+        raw_json: Any,
+        clean_consumer: str,
+        *,
+        enabled: bool,
+        value: str | None = None,
+    ) -> tuple[list[str], bool]:
+        if not _is_strict_consumers_json_raw(raw_json):
+            if enabled:
+                return [value or clean_consumer], True
+            return [], True
+        cleaned = _parse_strict_consumers_json_raw(raw_json)
+        has_it = any(c.lower() == clean_consumer for c in cleaned)
+        if enabled:
+            if has_it:
+                return cleaned, False
+            return [*cleaned, (value or clean_consumer)], True
+        if not has_it:
+            return cleaned, False
+        return [c for c in cleaned if c.lower() != clean_consumer], True
+
+    @staticmethod
+    def _excluded_account_ids_conn(
+        conn: sqlite3.Connection,
+        lid: str,
+        clean_consumer: str,
+    ) -> set[str]:
+        rows = conn.execute(
+            """
+            SELECT account_id
+            FROM account_consumer_exclusions
+            WHERE ledger_id = ? AND consumer = ?
+            """,
+            (lid, clean_consumer),
+        ).fetchall()
+        return {str(r["account_id"]) for r in rows}
+
+    @staticmethod
+    def _account_excluded_consumers_conn(
+        conn: sqlite3.Connection,
+        lid: str,
+        account_id: str,
+    ) -> set[str]:
+        rows = conn.execute(
+            """
+            SELECT consumer
+            FROM account_consumer_exclusions
+            WHERE ledger_id = ? AND account_id = ?
+            """,
+            (lid, account_id),
+        ).fetchall()
+        return {
+            str(r["consumer"]).strip().lower()
+            for r in rows
+            if isinstance(r["consumer"], str)
+            and "\x00" not in r["consumer"]
+            and r["consumer"].strip()
+        }
+
+    @staticmethod
+    def _parse_consumers_json_raw(raw: Any) -> list[str]:
+        if isinstance(raw, (list, tuple)):
+            items: Any = raw
+        else:
+            try:
+                parsed = json.loads(raw or "[]")
+            except (ValueError, TypeError):
+                return []
+            if not isinstance(parsed, list):
+                return []
+            items = parsed
+        if any(not isinstance(c, str) or not c.strip() for c in items):
+            return []
+        return [c for c in items if "\x00" not in c]
+
+    @staticmethod
+    def _parse_consumers_json(raw: Any) -> list[str]:
+        if isinstance(raw, (list, tuple, set)):
+            items: Any = raw
+        else:
+            try:
+                parsed = json.loads(raw or "[]")
+            except ValueError:
+                return []
+            if not isinstance(parsed, list):
+                return []
+            items = parsed
+        if any(not isinstance(c, str) or not c.strip() for c in items):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for c in items:
+            if "\x00" in c:
+                continue
+            lc = c.strip().lower()
+            if lc and lc not in seen:
+                seen.add(lc)
+                out.append(lc)
+        return out
+
+    @staticmethod
+    def _raw_consumers_list(raw: Any) -> list[str]:
+        if isinstance(raw, (list, tuple, set)):
+            items: Any = raw
+        else:
+            try:
+                parsed = json.loads(raw or "[]")
+            except ValueError:
+                parsed = []
+            items = parsed if isinstance(parsed, list) else []
+        return [item.strip() for item in items if isinstance(item, str) and item.strip()]
+
+    @classmethod
+    def _consumer_spelling_in_json(
+        cls,
+        raw_json: Any,
+        clean_consumer: str,
+        fallback: str,
+    ) -> str:
+        for item in cls._raw_consumers_list(raw_json):
+            if item.lower() == clean_consumer:
+                return item
+        return fallback
+
+    @staticmethod
+    def _consumer_grant_epoch_key(ledger_id: str, consumer: str) -> str:
+        return "consumer_grant_epoch:" + json.dumps(
+            [ledger_id.strip().lower(), consumer.strip().lower()],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _ledger_consumer_revoked_key(ledger_id: str, consumer: str) -> str:
+        return "ledger_consumer_revoked:" + json.dumps(
+            [ledger_id.strip().lower(), consumer.strip().lower()],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    @classmethod
+    def _write_ledger_consumer_revoked_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        consumer: str,
+        observed_spellings: Iterable[str] = (),
+    ) -> None:
+        del observed_spellings
+        lid = ledger_id.strip().lower()
+        clean_consumer = consumer.strip().lower()
+        if not lid or not clean_consumer:
+            return
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, '1')",
+            (cls._ledger_consumer_revoked_key(lid, clean_consumer),),
+        )
+
+    @classmethod
+    def _clear_ledger_consumer_revoked_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        consumer: str,
+    ) -> None:
+        lid = ledger_id.strip().lower()
+        clean_consumer = consumer.strip().lower()
+        if not lid or not clean_consumer:
+            return
+        canonical_key = cls._ledger_consumer_revoked_key(lid, clean_consumer)
+        conn.execute("DELETE FROM schema_meta WHERE key = ?", (canonical_key,))
+        for row in conn.execute(
+            """
+            SELECT key
+            FROM schema_meta
+            WHERE key LIKE 'ledger_consumer_revoked:[%'
+              AND length(key) != length(CAST(key AS BLOB))
+            """
+        ).fetchall():
+            k = str(row[0] or "")
+            try:
+                parsed = json.loads(k[len("ledger_consumer_revoked:"):])
+            except ValueError:
+                continue
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 2
+                and str(parsed[0]).strip().lower() == lid
+                and str(parsed[1]).strip().lower() == clean_consumer
+            ):
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (k,))
+
+    @classmethod
+    def _write_account_consumer_excl_variants_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        account_id: str,
+        consumer: str,
+        observed_spellings: Iterable[str] = (),
+    ) -> None:
+        # Triggers enforce account_consumer_exclusions with exact Unicode folding via unicode_lower_map;
+        # no variant keys in schema_meta are needed.
+        del conn, ledger_id, account_id, consumer, observed_spellings
+
+    @classmethod
+    def _clear_account_consumer_excl_variants_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        account_id: str,
+        consumer: str,
+    ) -> None:
+        lid = ledger_id.strip().lower()
+        aid = account_id.strip()
+        clean_consumer = consumer.strip().lower()
+        if not lid or not aid or not clean_consumer:
+            return
+        for row in conn.execute(
+            "SELECT key FROM schema_meta WHERE key LIKE 'acct_consumer_excl:[%'"
+        ).fetchall():
+            k = str(row[0] or "")
+            try:
+                parsed = json.loads(k[len("acct_consumer_excl:"):])
+            except ValueError:
+                continue
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 3
+                and str(parsed[0]).strip().lower() == lid
+                and str(parsed[1]) == aid
+                and str(parsed[2]).strip().lower() == clean_consumer
+            ):
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (k,))
+
+    @classmethod
+    def _epoch_variant_rows_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        lid: str,
+        clean_consumer: str,
+        canonical_key: str,
+    ) -> list[tuple[str, int]]:
+        """Find any non-ASCII-case variant epoch rows written by SQLite's ASCII-only lower()."""
+        variants: list[tuple[str, int]] = []
+        for row in conn.execute(
+            """
+            SELECT key, value
+            FROM schema_meta
+            WHERE key LIKE 'consumer_grant_epoch:[%'
+              AND length(key) != length(CAST(key AS BLOB))
+            """
+        ).fetchall():
+            k = str(row[0] or "")
+            if k == canonical_key or not str(row[1]).isdigit():
+                continue
+            try:
+                parsed = json.loads(k[len("consumer_grant_epoch:"):])
+            except ValueError:
+                continue
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 2
+                and str(parsed[0]).strip().lower() == lid
+                and str(parsed[1]).strip().lower() == clean_consumer
+            ):
+                variants.append((k, int(row[1])))
+        return variants
+
+    @classmethod
+    def _get_consumer_grant_epoch_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        consumer: str,
+    ) -> int:
+        lid = (ledger_id or "").strip().lower()
+        clean_consumer = (consumer or "").strip().lower()
+        if not lid or not clean_consumer:
+            return 0
+        key = cls._consumer_grant_epoch_key(lid, clean_consumer)
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is not None and str(row[0]).isdigit():
+            base = int(row[0])
+        else:
+            legacy_row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'consumer_grant_epoch'"
+            ).fetchone()
+            base = int(legacy_row[0]) if legacy_row is not None and str(legacy_row[0]).isdigit() else 0
+        variants = cls._epoch_variant_rows_conn(
+            conn, lid=lid, clean_consumer=clean_consumer, canonical_key=key
+        )
+        return base + sum(val for _k, val in variants)
+
+    @classmethod
+    def _bump_consumer_grant_epoch_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        consumers: Iterable[str],
+    ) -> None:
+        """Advance per-(ledger, consumer) monotonic grant revisions when consumer visibility changes."""
+        lid = (ledger_id or "").strip().lower()
+        if not lid:
+            return
+        targets = sorted(
+            {
+                str(c).strip().lower()
+                for c in consumers
+                if isinstance(c, str) and "\x00" not in c and c.strip()
+            }
+        )
+        if not targets:
+            return
+        for clean_consumer in targets:
+            key = cls._consumer_grant_epoch_key(lid, clean_consumer)
+            cur = cls._get_consumer_grant_epoch_conn(conn, ledger_id=lid, consumer=clean_consumer)
+            nxt = cur + 1
+            for var_key, _var_val in cls._epoch_variant_rows_conn(
+                conn, lid=lid, clean_consumer=clean_consumer, canonical_key=key
+            ):
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (var_key,))
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                (key, str(nxt)),
+            )
+
+    def set_ledger_consumer_enabled(
+        self,
+        ledger_id: str,
+        *,
+        consumer: str = WORKSPACES_CONSUMER,
+        enabled: bool,
+        actor: str = "system",
+        require_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically grant or revoke ``consumer`` across an ACL-managed ledger, its ledger-scope accounts, and bindings.
+
+        Never touches ``owner_scope = 'private'`` or ``'restricted'`` accounts or bindings,
+        and refuses non-ACL ledgers (such as ``financial``).
+        """
+        lid = (ledger_id or "").strip().lower()
+        clean_consumer = normalize_consumer_name(consumer)
+        now = utc_now_iso()
+        with self._tx() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            if str(lrow["required_group"] or "").strip() != ACL_REQUIRED_GROUP_SENTINEL:
+                raise PermissionError(f"Ledger {lid!r} is not ACL-managed.")
+            if require_owner:
+                self._evaluate_ledger_access_conn(
+                    conn,
+                    lrow,
+                    _normalize_person(actor),
+                    None,
+                    require_groups=False,
+                    min_role="owner",
+                    allow_inactive=True,
+                )
+            if enabled and str(lrow["status"] or "").strip().lower() != "active":
+                raise ValueError("ledger_not_active")
+            already_connected = self._ledger_allows_consumer(conn, lid, clean_consumer)
+            if enabled:
+                self._clear_ledger_consumer_revoked_conn(conn, ledger_id=lid, consumer=consumer)
+            if enabled and already_connected:
+                # Replaying enable on an already-connected ledger is idempotent and preserves
+                # explicit per-account exclusions and document-level restrictions.
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('catalog_seeded_v23', '1')"
+                )
+                return self._get_ledger_household_connect_conn(conn, lid, lrow=lrow, consumer=clean_consumer)
+            observed_spellings: list[str] = [consumer]
+            observed_spellings.extend(self._raw_consumers_list(lrow["consumers_json"]))
+            with self._guard_consumer_pins_conn(
+                conn,
+                ledger_ids={lid},
+                action="ledger_consumer_toggle",
+                actor=actor,
+                now=now,
+            ):
+                ledger_spelling = self._ledger_consumer_spelling(lrow["consumers_json"], clean_consumer)
+                new_ledger_consumers, ledger_changed = self._update_consumer_list(
+                    lrow["consumers_json"], clean_consumer, enabled=enabled, value=ledger_spelling
+                )
+                any_changed = ledger_changed
+                if ledger_changed:
+                    conn.execute(
+                        "UPDATE ledgers SET consumers_json = ?, updated_at = ? WHERE ledger_id = ?",
+                        (json.dumps(new_ledger_consumers, ensure_ascii=False), now, lid),
+                    )
+                acct_rows = conn.execute(
+                    """
+                    SELECT account_id, consumers_json
+                    FROM accounts
+                    WHERE ledger_id = ?
+                      AND owner_scope = 'ledger'
+                      AND LOWER(account_id) NOT LIKE 'unmapped:%'
+                    """,
+                    (lid,),
+                ).fetchall()
+                for ar in acct_rows:
+                    observed_spellings.extend(self._raw_consumers_list(ar["consumers_json"]))
+                excluded_acct_ids = (
+                    self._excluded_account_ids_conn(conn, lid, clean_consumer) if enabled else set()
+                )
+                granted_acct_ids: set[str] = set()
+                for ar in acct_rows:
+                    aid = str(ar["account_id"])
+                    acct_enable = enabled and aid not in excluded_acct_ids
+                    new_ac, ac_changed = self._update_consumer_list(
+                        ar["consumers_json"], clean_consumer, enabled=acct_enable, value=ledger_spelling
+                    )
+                    if ac_changed:
+                        any_changed = True
+                        conn.execute(
+                            "UPDATE accounts SET consumers_json = ?, consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1, updated_at = ? WHERE account_id = ?",
+                            (json.dumps(new_ac), now, aid),
+                        )
+                    if acct_enable:
+                        granted_acct_ids.add(aid)
+
+                if enabled:
+                    if granted_acct_ids or excluded_acct_ids:
+                        live_trash_binding_ids = {
+                            str(r["binding_id"])
+                            for r in conn.execute(
+                                f"SELECT b.binding_id {_LIVE_TRASH_FROM_SQL} AND b.ledger_id = ?",
+                                (lid,),
+                            ).fetchall()
+                        }
+                        live_superseded_binding_ids = {
+                            str(r["binding_id"])
+                            for r in conn.execute(
+                                """
+                                SELECT b.binding_id
+                                FROM document_bindings b
+                                JOIN documents d ON d.document_id = b.document_id
+                                WHERE b.ledger_id = ?
+                                  AND b.owner_scope = 'ledger'
+                                  AND b.accounting_role IN ('bind', 'archive')
+                                  AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                                  AND d.ledger_id = b.ledger_id
+                                  AND d.account_id = b.account_id
+                                  AND d.owner_scope = 'ledger'
+                                  AND d.accounting_role IN ('bind', 'archive')
+                                  AND b.is_active = 0
+                                  AND b.superseded_by IS NOT NULL
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM document_bindings ba
+                                      WHERE ba.document_id = b.document_id
+                                        AND (
+                                            ba.is_active = 1
+                                            OR (
+                                                ba.binding_id != b.binding_id
+                                                AND (
+                                                    ba.updated_at > b.updated_at
+                                                    OR (ba.updated_at = b.updated_at AND ba.rowid > b.rowid)
+                                                )
+                                            )
+                                        )
+                                  )
+                                """,
+                                (lid,),
+                            ).fetchall()
+                        }
+                        bnd_rows = conn.execute(
+                            """
+                            SELECT b.binding_id, b.account_id, b.allowed_consumers_json, b.is_active,
+                                   b.explicit_consumer_scope,
+                                   b.explicit_allowed_consumers_json
+                            FROM document_bindings b
+                            JOIN documents d ON d.document_id = b.document_id
+                            WHERE b.ledger_id = ?
+                              AND b.owner_scope = 'ledger'
+                              AND b.accounting_role IN ('bind', 'archive')
+                              AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                              AND d.ledger_id = b.ledger_id
+                              AND d.owner_scope = 'ledger'
+                              AND d.accounting_role IN ('bind', 'archive')
+                            """,
+                            (lid,),
+                        ).fetchall()
+                        for br in bnd_rows:
+                            b_aid = str(br["account_id"])
+                            if b_aid in granted_acct_ids:
+                                binding_spelling = ledger_spelling
+                                b_scope = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+                                if b_scope is None:
+                                    continue
+                                if b_scope == 1:
+                                    raw_exp = br["explicit_allowed_consumers_json"]
+                                    if not _consumer_listed_strict(raw_exp, clean_consumer):
+                                        continue
+                                    binding_spelling = self._consumer_spelling_in_json(
+                                        raw_exp, clean_consumer, ledger_spelling
+                                    )
+                                is_active = int(br["is_active"] or 0) == 1
+                                bnd_id = str(br["binding_id"])
+                                if (
+                                    not is_active
+                                    and bnd_id not in live_trash_binding_ids
+                                    and bnd_id not in live_superseded_binding_ids
+                                ):
+                                    continue
+                                if not _is_strict_consumers_json_raw(br["allowed_consumers_json"]):
+                                    continue
+                                new_bc, bc_changed = self._update_consumer_list(
+                                    br["allowed_consumers_json"],
+                                    clean_consumer,
+                                    enabled=True,
+                                    value=binding_spelling,
+                                )
+                                if bc_changed:
+                                    any_changed = True
+                                    if is_active:
+                                        conn.execute(
+                                            "UPDATE document_bindings SET allowed_consumers_json = ?, consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                                            (json.dumps(new_bc, ensure_ascii=False), now, br["binding_id"]),
+                                        )
+                                    else:
+                                        conn.execute(
+                                            "UPDATE document_bindings SET allowed_consumers_json = ?, consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                                            (json.dumps(new_bc, ensure_ascii=False), br["binding_id"]),
+                                        )
+                            elif b_aid in excluded_acct_ids:
+                                was_malformed = not _is_strict_consumers_json_raw(br["allowed_consumers_json"])
+                                new_bc, bc_changed = self._update_consumer_list(
+                                    br["allowed_consumers_json"], clean_consumer, enabled=False
+                                )
+                                if bc_changed:
+                                    any_changed = True
+                                    if was_malformed:
+                                        if int(br["is_active"] or 0) == 0:
+                                            conn.execute(
+                                                "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                                                (br["binding_id"],),
+                                            )
+                                        else:
+                                            conn.execute(
+                                                "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                                                (now, br["binding_id"]),
+                                            )
+                                    elif int(br["is_active"] or 0) == 0:
+                                        conn.execute(
+                                            "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                                            (json.dumps(new_bc), br["binding_id"]),
+                                        )
+                                    else:
+                                        conn.execute(
+                                            "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                                            (json.dumps(new_bc), now, br["binding_id"]),
+                                        )
+                else:
+                    bnd_rows = conn.execute(
+                        """
+                        SELECT b.binding_id, b.allowed_consumers_json, b.is_active, b.superseded_by
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.ledger_id = ?
+                          AND b.owner_scope = 'ledger'
+                          AND b.accounting_role IN ('bind', 'archive')
+                          AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                          AND d.ledger_id = b.ledger_id
+                          AND d.owner_scope = 'ledger'
+                          AND d.accounting_role IN ('bind', 'archive')
+                        """,
+                        (lid,),
+                    ).fetchall()
+                    for br in bnd_rows:
+                        observed_spellings.extend(self._raw_consumers_list(br["allowed_consumers_json"]))
+                        was_malformed = not _is_strict_consumers_json_raw(br["allowed_consumers_json"])
+                        new_bc, bc_changed = self._update_consumer_list(
+                            br["allowed_consumers_json"], clean_consumer, enabled=False
+                        )
+                        if bc_changed:
+                            any_changed = True
+                            if was_malformed:
+                                if int(br["is_active"] or 0) == 0:
+                                    conn.execute(
+                                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                                        (br["binding_id"],),
+                                    )
+                                else:
+                                    conn.execute(
+                                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                                        (now, br["binding_id"]),
+                                    )
+                            elif int(br["is_active"] or 0) == 0:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                                    (json.dumps(new_bc, ensure_ascii=False), br["binding_id"]),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                                    (json.dumps(new_bc, ensure_ascii=False), now, br["binding_id"]),
+                                )
+            if not enabled:
+                self._write_ledger_consumer_revoked_conn(
+                    conn,
+                    ledger_id=lid,
+                    consumer=consumer,
+                    observed_spellings=observed_spellings,
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('catalog_seeded_v23', '1')"
+            )
+            if any_changed and (enabled or already_connected):
+                self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=(clean_consumer,))
+            return self._get_ledger_household_connect_conn(conn, lid, consumer=clean_consumer)
+
+    def set_account_consumer_enabled(
+        self,
+        ledger_id: str,
+        account_id: str,
+        *,
+        consumer: str = WORKSPACES_CONSUMER,
+        enabled: bool,
+        actor: str = "system",
+        require_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically grant or revoke ``consumer`` on a single ledger-scope account and its bindings."""
+        lid = (ledger_id or "").strip().lower()
+        aid = (account_id or "").strip()
+        clean_consumer = normalize_consumer_name(consumer)
+        now = utc_now_iso()
+        with self._tx() as conn:
+            lrow = self._get_ledger_row(conn, lid)
+            if str(lrow["required_group"] or "").strip() != ACL_REQUIRED_GROUP_SENTINEL:
+                raise PermissionError(f"Ledger {lid!r} is not ACL-managed.")
+            if require_owner:
+                self._evaluate_ledger_access_conn(
+                    conn,
+                    lrow,
+                    _normalize_person(actor),
+                    None,
+                    require_groups=False,
+                    min_role="owner",
+                    allow_inactive=True,
+                )
+            if enabled and str(lrow["status"] or "").strip().lower() != "active":
+                raise ValueError("ledger_not_active")
+            if enabled and not self._ledger_allows_consumer(conn, lid, clean_consumer):
+                raise ValueError("ledger_not_connected")
+            arow = conn.execute(
+                """
+                SELECT account_id, owner_scope, consumers_json
+                FROM accounts
+                WHERE ledger_id = ? AND account_id = ?
+                """,
+                (lid, aid),
+            ).fetchone()
+            if arow is None or aid.lower().startswith("unmapped:") or str(arow["owner_scope"] or "") != "ledger":
+                raise KeyError(aid)
+            ledger_allows = self._ledger_allows_consumer(conn, lid, clean_consumer)
+            excluded_before = clean_consumer in self._account_excluded_consumers_conn(conn, lid, aid)
+            was_account_granted = (
+                ledger_allows
+                and not excluded_before
+                and self._account_allows_consumer(arow["consumers_json"], clean_consumer)
+            )
+            with self._guard_consumer_pins_conn(
+                conn,
+                ledger_ids={lid},
+                action="account_consumer_toggle",
+                actor=actor,
+                now=now,
+            ):
+                if enabled:
+                    conn.execute(
+                        """
+                        DELETE FROM account_consumer_exclusions
+                        WHERE ledger_id = ? AND account_id = ? AND consumer = ?
+                        """,
+                        (lid, aid, clean_consumer),
+                    )
+                    self._clear_account_consumer_excl_variants_conn(
+                        conn, ledger_id=lid, account_id=aid, consumer=consumer
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO account_consumer_exclusions (
+                            ledger_id, account_id, consumer, excluded_at
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (lid, aid, clean_consumer, now),
+                    )
+                    self._write_account_consumer_excl_variants_conn(
+                        conn,
+                        ledger_id=lid,
+                        account_id=aid,
+                        consumer=consumer,
+                        observed_spellings=[
+                            consumer,
+                            *self._raw_consumers_list(lrow["consumers_json"]),
+                            *self._raw_consumers_list(arow["consumers_json"]),
+                        ],
+                    )
+                ledger_spelling = self._ledger_consumer_spelling(lrow["consumers_json"], clean_consumer)
+                new_ac, ac_changed = self._update_consumer_list(
+                    arow["consumers_json"], clean_consumer, enabled=enabled, value=ledger_spelling
+                )
+                any_changed = (
+                    (ac_changed and ledger_allows and (enabled or was_account_granted))
+                    or (enabled and excluded_before and ledger_allows)
+                )
+                if ac_changed:
+                    conn.execute(
+                        "UPDATE accounts SET consumers_json = ?, consumer_grant_write_ver = COALESCE(consumer_grant_write_ver, 0) + 1, updated_at = ? WHERE account_id = ?",
+                        (json.dumps(new_ac), now, aid),
+                    )
+                if enabled:
+                    live_trash_binding_ids = {
+                        str(r["binding_id"])
+                        for r in conn.execute(
+                            f"SELECT b.binding_id {_LIVE_TRASH_FROM_SQL} AND b.ledger_id = ? AND b.account_id = ?",
+                            (lid, aid),
+                        ).fetchall()
+                    }
+                    live_superseded_binding_ids = {
+                        str(r["binding_id"])
+                        for r in conn.execute(
+                            """
+                            SELECT b.binding_id
+                            FROM document_bindings b
+                            JOIN documents d ON d.document_id = b.document_id
+                            WHERE b.ledger_id = ?
+                              AND b.account_id = ?
+                              AND b.owner_scope = 'ledger'
+                              AND b.accounting_role IN ('bind', 'archive')
+                              AND d.ledger_id = b.ledger_id
+                              AND d.account_id = b.account_id
+                              AND d.owner_scope = 'ledger'
+                              AND d.accounting_role IN ('bind', 'archive')
+                              AND b.is_active = 0
+                              AND b.superseded_by IS NOT NULL
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM document_bindings ba
+                                  WHERE ba.document_id = b.document_id
+                                    AND (
+                                        ba.is_active = 1
+                                        OR (
+                                            ba.binding_id != b.binding_id
+                                            AND (
+                                                ba.updated_at > b.updated_at
+                                                OR (ba.updated_at = b.updated_at AND ba.rowid > b.rowid)
+                                            )
+                                        )
+                                    )
+                              )
+                            """,
+                            (lid, aid),
+                        ).fetchall()
+                    }
+                    bnd_rows = conn.execute(
+                        """
+                        SELECT b.binding_id, b.allowed_consumers_json, b.is_active,
+                               b.explicit_consumer_scope,
+                               b.explicit_allowed_consumers_json
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.ledger_id = ?
+                          AND b.account_id = ?
+                          AND b.owner_scope = 'ledger'
+                          AND b.accounting_role IN ('bind', 'archive')
+                          AND d.ledger_id = b.ledger_id
+                          AND d.owner_scope = 'ledger'
+                          AND d.accounting_role IN ('bind', 'archive')
+                        """,
+                        (lid, aid),
+                    ).fetchall()
+                    for br in bnd_rows:
+                        binding_spelling = ledger_spelling
+                        b_scope = _parse_explicit_consumer_scope(br["explicit_consumer_scope"])
+                        if b_scope is None:
+                            continue
+                        if b_scope == 1:
+                            raw_exp = br["explicit_allowed_consumers_json"]
+                            if not _consumer_listed_strict(raw_exp, clean_consumer):
+                                continue
+                            binding_spelling = self._consumer_spelling_in_json(
+                                raw_exp, clean_consumer, ledger_spelling
+                            )
+                        is_active = int(br["is_active"] or 0) == 1
+                        bnd_id = str(br["binding_id"])
+                        if (
+                            not is_active
+                            and bnd_id not in live_trash_binding_ids
+                            and bnd_id not in live_superseded_binding_ids
+                        ):
+                            continue
+                        if not _is_strict_consumers_json_raw(br["allowed_consumers_json"]):
+                            continue
+                        new_bc, bc_changed = self._update_consumer_list(
+                            br["allowed_consumers_json"],
+                            clean_consumer,
+                            enabled=True,
+                            value=binding_spelling,
+                        )
+                        if bc_changed:
+                            any_changed = True
+                            if is_active:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ?, consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                                    (json.dumps(new_bc, ensure_ascii=False), now, br["binding_id"]),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ?, consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                                    (json.dumps(new_bc, ensure_ascii=False), br["binding_id"]),
+                                )
+                else:
+                    bnd_rows = conn.execute(
+                        """
+                        SELECT b.binding_id, b.allowed_consumers_json, b.is_active, b.superseded_by
+                        FROM document_bindings b
+                        JOIN documents d ON d.document_id = b.document_id
+                        WHERE b.ledger_id = ?
+                          AND b.account_id = ?
+                          AND b.owner_scope = 'ledger'
+                          AND b.accounting_role IN ('bind', 'archive')
+                          AND d.ledger_id = b.ledger_id
+                          AND d.owner_scope = 'ledger'
+                          AND d.accounting_role IN ('bind', 'archive')
+                        """,
+                        (lid, aid),
+                    ).fetchall()
+                    for br in bnd_rows:
+                        was_malformed = not _is_strict_consumers_json_raw(br["allowed_consumers_json"])
+                        new_bc, bc_changed = self._update_consumer_list(
+                            br["allowed_consumers_json"], clean_consumer, enabled=False
+                        )
+                        if bc_changed:
+                            if ledger_allows and (
+                                was_account_granted
+                                or (clean_consumer != WORKSPACES_CONSUMER and not excluded_before)
+                            ):
+                                any_changed = True
+                            if was_malformed:
+                                if int(br["is_active"] or 0) == 0:
+                                    conn.execute(
+                                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1 WHERE binding_id = ?",
+                                        (br["binding_id"],),
+                                    )
+                                else:
+                                    conn.execute(
+                                        "UPDATE document_bindings SET allowed_consumers_json = '[]', explicit_consumer_scope = 1, explicit_allowed_consumers_json = '[]', consumer_scope_write_ver = COALESCE(consumer_scope_write_ver, 0) + 1, updated_at = ? WHERE binding_id = ?",
+                                        (now, br["binding_id"]),
+                                    )
+                            elif int(br["is_active"] or 0) == 0:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ? WHERE binding_id = ?",
+                                    (json.dumps(new_bc), br["binding_id"]),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE document_bindings SET allowed_consumers_json = ?, updated_at = ? WHERE binding_id = ?",
+                                    (json.dumps(new_bc), now, br["binding_id"]),
+                                )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('catalog_seeded_v23', '1')"
+            )
+            if any_changed:
+                self._bump_consumer_grant_epoch_conn(conn, ledger_id=lid, consumers=(clean_consumer,))
+            return self._get_ledger_household_connect_conn(conn, lid, consumer=clean_consumer)
 
     def _is_internal_consumer_allowed_conn(
         self,
@@ -12551,7 +19595,8 @@ class LibraryStore:
             return False
         rows = conn.execute(
             """
-            SELECT b.owner_scope, b.accounting_role, b.allowed_consumers_json
+            SELECT b.account_id, b.owner_scope, b.accounting_role, b.allowed_consumers_json,
+                   b.explicit_consumer_scope, b.explicit_allowed_consumers_json
             FROM document_bindings b
             JOIN documents d ON d.document_id = b.document_id
             WHERE b.source_sha256 = ? AND (b.is_active = 1 OR b.superseded_by IS NOT NULL) AND b.ledger_id = ?
@@ -12574,7 +19619,20 @@ class LibraryStore:
             """,
             (digest, lid),
         ).fetchall()
-        return any(self._binding_allows_consumer(r, clean_consumer) for r in rows)
+        excluded_account_ids = self._excluded_account_ids_conn(conn, lid, clean_consumer)
+        if clean_consumer == WORKSPACES_CONSUMER:
+            granted_account_ids = self._list_consumer_account_ids_conn(conn, lid, clean_consumer)
+            return any(
+                str(r["account_id"]) in granted_account_ids
+                and str(r["account_id"]) not in excluded_account_ids
+                and self._binding_allows_consumer(r, clean_consumer)
+                for r in rows
+            )
+        return any(
+            str(r["account_id"]) not in excluded_account_ids
+            and self._binding_allows_consumer(r, clean_consumer)
+            for r in rows
+        )
 
     @contextmanager
     def _guard_consumer_pins_conn(
@@ -12799,6 +19857,11 @@ class LibraryStore:
         clean_consumer = normalize_consumer_name(consumer)
         clean_ref = normalize_pin_ref(pin_ref)
         with self._tx() as conn:
+            if clean_consumer == WORKSPACES_CONSUMER and (
+                not self._ledger_is_acl_conn(conn, lid)
+                or not self._ledger_allows_consumer(conn, lid, clean_consumer)
+            ):
+                return 0
             if sha256s is None:
                 cur = conn.execute(
                     """
@@ -12838,6 +19901,11 @@ class LibraryStore:
         clean_consumer = normalize_consumer_name(consumer)
         clean_ref = normalize_pin_ref(pin_ref) if pin_ref is not None else None
         with self._read_snapshot() as conn:
+            if clean_consumer == WORKSPACES_CONSUMER and (
+                not self._ledger_is_acl_conn(conn, lid)
+                or not self._ledger_allows_consumer(conn, lid, clean_consumer)
+            ):
+                return []
             pin_sql = """
                 SELECT source_sha256, pin_ref, created_at
                 FROM consumer_pins
@@ -12983,7 +20051,7 @@ class LibraryStore:
         """
         digest = validate_sha256(sha256)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        with self._read_snapshot_reconciled() as conn:
             return self._is_internal_consumer_allowed_conn(
                 conn, digest, ledger_id=lid, consumer=consumer
             )
@@ -13103,6 +20171,17 @@ class LibraryStore:
         return True, (str(role_row["role"]) if role_row is not None else None), member_count
 
     @staticmethod
+    def _has_acl_provenance_conn(conn: sqlite3.Connection, lid: str) -> bool:
+        clean_lid = (lid or "").strip().lower()
+        if not clean_lid:
+            return False
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (f"acl_ledger:{clean_lid}",),
+        ).fetchone()
+        return row is not None and str(row["value"] or "").strip() == "1"
+
+    @staticmethod
     def _is_user_suspended_conn(conn: sqlite3.Connection, person: str) -> bool:
         row = conn.execute("SELECT status FROM users WHERE person_id = ?", (person,)).fetchone()
         return row is not None and str(row["status"] or "active").lower() != "active"
@@ -13116,6 +20195,7 @@ class LibraryStore:
         *,
         require_groups: bool = True,
         min_role: str = "viewer",
+        allow_inactive: bool = False,
     ) -> dict[str, Any]:
         lid = str(row["ledger_id"])
         clean_min_role = (min_role or "viewer").strip().lower()
@@ -13123,16 +20203,18 @@ class LibraryStore:
             raise ValueError(f"Invalid min_role: {min_role!r}")
         if self._is_user_suspended_conn(conn, person):
             raise PermissionError(f"User {person!r} is suspended.")
-        if clean_min_role != "viewer" and str(row["status"] or "").strip().lower() != "active":
+        if not allow_inactive and clean_min_role != "viewer" and str(row["status"] or "").strip().lower() != "active":
             raise PermissionError(f"Ledger {lid!r} is not active.")
         allowed_scopes = set(json.loads(row["allowed_scopes_json"]))
         if not (allowed_scopes & ACCOUNT_OWNER_SCOPES):
             raise PermissionError(f"Ledger {lid!r} does not permit human-readable scopes.")
         required_group = str(row["required_group"] or "").strip()
         is_acl_sentinel = required_group == ACL_REQUIRED_GROUP_SENTINEL
+        has_acl_provenance = (not required_group) and self._has_acl_provenance_conn(conn, lid)
         has_members, member_role, member_count = self._ledger_member_info(conn, lid, person)
+        is_acl_managed = is_acl_sentinel or has_members or has_acl_provenance
 
-        if is_acl_sentinel or has_members:
+        if is_acl_managed:
             if member_role is None:
                 raise PermissionError(f"Ledger {lid!r} is not accessible to {person!r}.")
             if LEDGER_ROLE_RANK.get(member_role, 0) < LEDGER_ROLE_RANK[clean_min_role]:
@@ -13155,11 +20237,11 @@ class LibraryStore:
             "display_name": row["display_name"],
             "allowed_scopes": sorted(allowed_scopes),
             "required_group": required_group,
-            "consumers": json.loads(row["consumers_json"]),
+            "consumers": self._parse_consumers_json_raw(row["consumers_json"]),
             "status": row["status"],
             "role": effective_role,
             "member_count": member_count,
-            "acl_managed": bool(is_acl_sentinel or has_members),
+            "acl_managed": bool(is_acl_managed),
         }
 
     def _require_ledger_editor_conn(
@@ -13220,6 +20302,7 @@ class LibraryStore:
         *,
         require_groups: bool = True,
         min_role: str = "viewer",
+        allow_inactive: bool = False,
     ) -> dict[str, Any]:
         """Verify ``person`` (and ``groups``) may access ``ledger_id`` with at least ``min_role``.
 
@@ -13241,6 +20324,7 @@ class LibraryStore:
                 group_set,
                 require_groups=require_groups,
                 min_role=min_role,
+                allow_inactive=allow_inactive,
             )
 
     def _authorize_background_commit_conn(
@@ -13267,8 +20351,10 @@ class LibraryStore:
             raise PermissionError(f"Ledger {lid!r} does not permit human-readable scopes.")
         required_group = str(row["required_group"] or "").strip()
         is_acl_sentinel = required_group == ACL_REQUIRED_GROUP_SENTINEL
+        has_acl_provenance = (not required_group) and self._has_acl_provenance_conn(conn, lid)
         has_members, member_role, member_count = self._ledger_member_info(conn, lid, who)
-        if is_acl_sentinel or has_members:
+        is_acl_managed = is_acl_sentinel or has_members or has_acl_provenance
+        if is_acl_managed:
             if member_role is None:
                 raise PermissionError(f"Ledger {lid!r} is not accessible to {who!r}.")
             if LEDGER_ROLE_RANK.get(member_role, 0) < LEDGER_ROLE_RANK[clean_min_role]:
@@ -13281,11 +20367,11 @@ class LibraryStore:
             "display_name": row["display_name"],
             "allowed_scopes": sorted(allowed_scopes),
             "required_group": required_group,
-            "consumers": json.loads(row["consumers_json"]),
+            "consumers": self._parse_consumers_json_raw(row["consumers_json"]),
             "status": row["status"],
             "role": effective_role,
             "member_count": member_count,
-            "acl_managed": bool(is_acl_sentinel or has_members),
+            "acl_managed": bool(is_acl_managed),
         }
 
     def authorize_background_commit(
@@ -13420,6 +20506,12 @@ class LibraryStore:
                 status="active",
                 now=now,
             )
+            self._revoke_ledger_consumer_conn(
+                conn,
+                ledger_id=lid,
+                consumer=WORKSPACES_CONSUMER,
+                now=now,
+            )
             conn.execute(
                 """
                 INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
@@ -13548,6 +20640,12 @@ class LibraryStore:
                 status="active",
                 now=now,
             )
+            self._revoke_ledger_consumer_conn(
+                conn,
+                ledger_id=lid,
+                consumer=WORKSPACES_CONSUMER,
+                now=now,
+            )
             conn.execute(
                 """
                 INSERT INTO ledger_members (ledger_id, person_id, role, granted_by, granted_at)
@@ -13606,7 +20704,9 @@ class LibraryStore:
         try:
             consumers = json.loads(str(row["consumers_json"] or "[]"))
         except Exception:
-            consumers = ["_invalid"]
+            return False
+        if not isinstance(consumers, list):
+            return False
         return not bool(consumers)
 
     @staticmethod
@@ -13818,7 +20918,7 @@ class LibraryStore:
                 if self._is_user_suspended_conn(conn, clean_granter):
                     raise PermissionError(f"User {clean_granter!r} is suspended.")
                 g_has_members, g_role, _ = self._ledger_member_info(conn, lid, clean_granter)
-                if req_group == ACL_REQUIRED_GROUP_SENTINEL or g_has_members:
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or g_has_members or (not req_group and self._has_acl_provenance_conn(conn, lid)):
                     if g_role != "owner":
                         raise PermissionError(f"Actor {clean_granter!r} is not an owner of ledger {lid!r}.")
             existing = conn.execute(
@@ -13889,7 +20989,7 @@ class LibraryStore:
                 if self._is_user_suspended_conn(conn, clean_actor):
                     raise PermissionError(f"User {clean_actor!r} is suspended.")
                 a_has_members, a_role, _ = self._ledger_member_info(conn, lid, clean_actor)
-                if req_group == ACL_REQUIRED_GROUP_SENTINEL or a_has_members:
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or a_has_members or (not req_group and self._has_acl_provenance_conn(conn, lid)):
                     if clean_actor == who:
                         if a_role is None:
                             return False
@@ -14063,7 +21163,7 @@ class LibraryStore:
         if self._is_user_suspended_conn(conn, inv):
             return False
         has_members, inv_role, _ = self._ledger_member_info(conn, ledger_id, inv)
-        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, ledger_id)):
             return inv_role == "owner"
         return True
 
@@ -14081,7 +21181,7 @@ class LibraryStore:
                 if self._is_user_suspended_conn(conn, clean_actor):
                     raise PermissionError(f"User {clean_actor!r} is suspended.")
                 has_members, a_role, _ = self._ledger_member_info(conn, lid, clean_actor)
-                if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+                if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, lid)):
                     if a_role != "owner":
                         raise PermissionError(f"Actor {clean_actor!r} is not an owner of ledger {lid!r}.")
             cur = conn.execute(
@@ -14616,7 +21716,7 @@ class LibraryStore:
                     )
                 req_group = str(lrow["required_group"] or "").strip()
                 has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
-                if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+                if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, lid))) and creator_role is None:
                     raise SynciTokenRevokedError(
                         "Synci token contributor left the workspace — rotate with a new API token to resume."
                     )
@@ -14651,7 +21751,7 @@ class LibraryStore:
             raise PermissionError(f"User {who!r} is suspended.")
         req_group = str(lrow["required_group"] or "").strip()
         has_members, role, _ = self._ledger_member_info(conn, lid, who)
-        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members:
+        if req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, lid)):
             if role != "owner":
                 raise PermissionError(f"Actor {who!r} is not an owner of ledger {lid!r}.")
         return lrow
@@ -15150,7 +22250,7 @@ class LibraryStore:
                         continue
                     req_group = str(lrow["required_group"] or "").strip()
                     has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
-                    if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+                    if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, lid))) and creator_role is None:
                         continue
                 try:
                     token = decrypt_secret(raw_enc, aad=self._synci_aad(lid, cid), keys=keys)
@@ -15239,7 +22339,7 @@ class LibraryStore:
                 return False
             req_group = str(lrow["required_group"] or "").strip()
             has_members, creator_role, _ = self._ledger_member_info(conn, lid, creator)
-            if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members) and creator_role is None:
+            if (req_group == ACL_REQUIRED_GROUP_SENTINEL or has_members or (not req_group and self._has_acl_provenance_conn(conn, lid))) and creator_role is None:
                 return False
         return True
 
@@ -15760,6 +22860,37 @@ class LibraryStore:
             actor=actor,
             now=ts,
         ):
+            sup_bump_consumers: set[str] = set()
+            if owner_scope in CONSUMER_READABLE_SCOPES and not account_id.lower().startswith("unmapped:"):
+                sup_ph = ",".join("?" for _ in to_supersede)
+                sup_bnd_rows = conn.execute(
+                    f"""
+                    SELECT b.account_id, b.allowed_consumers_json,
+                           b.explicit_consumer_scope,
+                           b.explicit_allowed_consumers_json
+                    FROM document_bindings b
+                    JOIN documents d ON d.document_id = b.document_id
+                    WHERE b.owner_scope = 'ledger'
+                      AND b.accounting_role IN ('bind', 'archive')
+                      AND d.owner_scope = 'ledger'
+                      AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                      AND d.accounting_role IN ('bind', 'archive')
+                      AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                      AND b.binding_id IN ({sup_ph})
+                    """,
+                    tuple(bnd_id for bnd_id, _, _ in to_supersede),
+                ).fetchall()
+                for sbr in sup_bnd_rows:
+                    sup_bump_consumers.update(
+                        self._effective_binding_consumers_conn(
+                            conn,
+                            ledger_id=ledger_id,
+                            account_id=str(sbr["account_id"] or ""),
+                            allowed_consumers=self._parse_consumers_json(sbr["allowed_consumers_json"]),
+                            explicit_consumer_scope=sbr["explicit_consumer_scope"],
+                            explicit_allowed_consumers_json=sbr["explicit_allowed_consumers_json"],
+                        )
+                    )
             for bnd_id, old_doc_id, _ in to_supersede:
                 conn.execute(
                     "UPDATE document_bindings SET is_active = 0, superseded_by = ?, updated_at = ? WHERE binding_id = ?",
@@ -15767,6 +22898,10 @@ class LibraryStore:
                 )
                 if superseded_doc_ids_out is not None and old_doc_id not in superseded_doc_ids_out:
                     superseded_doc_ids_out.append(old_doc_id)
+            if sup_bump_consumers:
+                self._bump_consumer_grant_epoch_conn(
+                    conn, ledger_id=ledger_id, consumers=sup_bump_consumers
+                )
         return len(to_supersede)
 
     def supersede_documents(
@@ -15922,10 +23057,45 @@ class LibraryStore:
                     actor=actor,
                     now=now,
                 ):
+                    sup_bump_consumers: set[str] = set()
+                    if sup_scope in CONSUMER_READABLE_SCOPES:
+                        bnd_ph = ",".join("?" for _ in binding_ids_to_update)
+                        sup_bnd_rows = conn.execute(
+                            f"""
+                            SELECT b.account_id, b.allowed_consumers_json,
+                                   b.explicit_consumer_scope,
+                                   b.explicit_allowed_consumers_json
+                            FROM document_bindings b
+                            JOIN documents d ON d.document_id = b.document_id
+                            WHERE b.owner_scope = 'ledger'
+                              AND b.accounting_role IN ('bind', 'archive')
+                              AND d.owner_scope = 'ledger'
+                              AND LOWER(d.ledger_id) = LOWER(b.ledger_id)
+                              AND d.accounting_role IN ('bind', 'archive')
+                              AND LOWER(b.account_id) NOT LIKE 'unmapped:%'
+                              AND b.binding_id IN ({bnd_ph})
+                            """,
+                            tuple(binding_ids_to_update),
+                        ).fetchall()
+                        for sbr in sup_bnd_rows:
+                            sup_bump_consumers.update(
+                                self._effective_binding_consumers_conn(
+                                    conn,
+                                    ledger_id=sup_ledger,
+                                    account_id=str(sbr["account_id"] or ""),
+                                    allowed_consumers=self._parse_consumers_json(sbr["allowed_consumers_json"]),
+                                    explicit_consumer_scope=sbr["explicit_consumer_scope"],
+                                    explicit_allowed_consumers_json=sbr["explicit_allowed_consumers_json"],
+                                )
+                            )
                     for bnd_id in binding_ids_to_update:
                         conn.execute(
                             "UPDATE document_bindings SET is_active = 0, superseded_by = ?, updated_at = ? WHERE binding_id = ?",
                             (sup_id, now, bnd_id),
+                        )
+                    if sup_bump_consumers:
+                        self._bump_consumer_grant_epoch_conn(
+                            conn, ledger_id=sup_ledger, consumers=sup_bump_consumers
                         )
             total_with_children = updated_count + len(cascaded_child_bindings)
             return {
@@ -16440,6 +23610,7 @@ class LibraryStore:
         person: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return privacy-safe per-account clean-check state for accounts visible to ``person``.
 
@@ -16451,8 +23622,9 @@ class LibraryStore:
         """
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
-            visible = conn.execute(
+        cm = nullcontext(conn) if conn is not None else self._read_conn()
+        with cm as active_conn:
+            visible = active_conn.execute(
                 f"""
                 SELECT account_id, provider, owner_scope
                 FROM accounts a
@@ -16475,7 +23647,7 @@ class LibraryStore:
                 and not str(r["account_id"] or "").startswith("unmapped:")
             ]
             # 1. Caller's own sync-state rows (scoped + legacy '')
-            own_rows = conn.execute(
+            own_rows = active_conn.execute(
                 """
                 SELECT provider, artifact_id, account_id, covered_to, exhausted, last_status, details_json
                 FROM provider_sync_state
@@ -16488,7 +23660,7 @@ class LibraryStore:
             ledger_rows: list[sqlite3.Row] = []
             if ledger_acct_ids:
                 placeholders = ",".join("?" for _ in ledger_acct_ids)
-                ledger_rows = conn.execute(
+                ledger_rows = active_conn.execute(
                     f"""
                     SELECT provider, artifact_id, account_id, covered_to, exhausted, last_status, details_json
                     FROM provider_sync_state
@@ -16700,12 +23872,14 @@ class LibraryStore:
         person: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """Return explicit ``artifact`` values declared in ``routing_rules`` per visible account."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
-            rows = conn.execute(
+        cm = nullcontext(conn) if conn is not None else self._read_conn()
+        with cm as active_conn:
+            rows = active_conn.execute(
                 f"""
                 SELECT r.account_id, r.rule_json
                 FROM routing_rules r
@@ -16741,6 +23915,8 @@ class LibraryStore:
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
         as_of: date | None = None,
+        consumer: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Return SQL-backed feed health (checkpoints + latest run per provider + quiet warnings).
 
@@ -16756,8 +23932,9 @@ class LibraryStore:
         by_channel: dict[str, dict[str, Any]] = {}
         by_provider: dict[str, dict[str, Any]] = {}
         quiet_accounts: set[str] = set()
-        with self._read_conn() as conn:
-            latest_runs = conn.execute(
+        cm = nullcontext(conn) if conn is not None else self._read_conn()
+        with cm as active_conn:
+            latest_runs = active_conn.execute(
                 f"""
                 SELECT channel, provider, status, started_at, finished_at, details_json
                 FROM (
@@ -16775,7 +23952,7 @@ class LibraryStore:
                 """,
                 (lid, who),
             ).fetchall()
-            latest_ok_runs = conn.execute(
+            latest_ok_runs = active_conn.execute(
                 f"""
                 SELECT channel, provider, COALESCE(finished_at, started_at) AS ok_at
                 FROM (
@@ -16794,7 +23971,7 @@ class LibraryStore:
                 """,
                 (lid, who),
             ).fetchall()
-            checkpoints = conn.execute(
+            checkpoints = active_conn.execute(
                 """
                 SELECT source_name, updated_at
                 FROM source_checkpoints
@@ -16802,7 +23979,7 @@ class LibraryStore:
                 """,
                 (lid,),
             ).fetchall()
-            latest_events = conn.execute(
+            latest_events = active_conn.execute(
                 f"""
                 SELECT e.account_id, e.status
                 FROM (
@@ -16821,21 +23998,44 @@ class LibraryStore:
                 """,
                 (lid, who, who),
             ).fetchall()
-            latest_captures = conn.execute(
+            clean_consumer = (consumer or "").strip().lower()
+            latest_capture_rows = active_conn.execute(
                 f"""
-                SELECT b.account_id, MAX(substr(d.period_end, 1, 10)) AS latest_end
+                SELECT b.account_id, substr(d.period_end, 1, 10) AS pe,
+                       b.owner_scope, b.accounting_role, b.allowed_consumers_json,
+                       b.explicit_consumer_scope, b.explicit_allowed_consumers_json,
+                       d.owner_scope AS doc_owner_scope, d.accounting_role AS doc_accounting_role
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
-                WHERE b.ledger_id = ? AND d.artifact_family = 'synci_capture'
+                WHERE b.ledger_id = ? AND d.ledger_id = b.ledger_id
+                  AND d.artifact_family = 'synci_capture'
                   AND b.accounting_role = 'bind'
+                  AND d.accounting_role != 'skip'
                   AND d.period_end IS NOT NULL AND length(d.period_end) >= 10
                   AND date(substr(d.period_end, 1, 10)) = substr(d.period_end, 1, 10)
                   AND substr(d.period_end, 1, 10) <= ?
                   AND {self._binding_scope_sql('b')}
-                GROUP BY b.account_id
+                  AND {self._binding_scope_sql('d')}
                 """,
-                (lid, today_iso, who),
+                (lid, today_iso, who, who),
             ).fetchall()
+            latest_capture_max: dict[str, str] = {}
+            excluded_capture_accts = (
+                self._excluded_account_ids_conn(active_conn, lid, clean_consumer) if clean_consumer else set()
+            )
+            for r in latest_capture_rows:
+                if clean_consumer and (
+                    str(r["account_id"] or "") in excluded_capture_accts
+                    or not self._binding_allows_consumer(r, clean_consumer)
+                    or str(r["doc_owner_scope"] or "") not in CONSUMER_READABLE_SCOPES
+                    or str(r["doc_accounting_role"] or "") not in ("bind", "archive")
+                ):
+                    continue
+                aid = str(r["account_id"] or "")
+                pe = str(r["pe"] or "")
+                if aid and pe and (aid not in latest_capture_max or pe > latest_capture_max[aid]):
+                    latest_capture_max[aid] = pe
+            latest_captures = [{"account_id": k, "latest_end": v} for k, v in latest_capture_max.items()]
 
         ok_by_key: dict[str, str] = {}
         for r in latest_ok_runs:
@@ -16919,6 +24119,7 @@ class LibraryStore:
         *,
         actor: str | None = None,
         account_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         """List explicit coverage marks (`unavailable` | `beyond_lookback`) for a ledger or account.
 
@@ -16951,8 +24152,9 @@ class LibraryStore:
                 sql += " AND account_id = ?"
                 params.append(account_id.strip())
             sql += " ORDER BY account_id, artifact_family, period"
-        with self._read_conn() as conn:
-            rows = conn.execute(sql, tuple(params)).fetchall()
+        cm = nullcontext(conn) if conn is not None else self._read_conn()
+        with cm as active_conn:
+            rows = active_conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
     def upsert_coverage_mark(
