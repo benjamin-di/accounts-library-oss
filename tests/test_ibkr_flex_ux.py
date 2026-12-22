@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from accounts_library.extractors import ExtractedPart, extract_structured
+from accounts_library.sources import portfolio_flex
 from accounts_library.sources.base import SourceRunner
 from accounts_library.sources.portfolio_flex import (
     PortfolioFlexExportSource,
@@ -218,3 +224,169 @@ def test_maintenance_backfill_repairs_historical_ibkr_flex_idempotently(tmp_path
     assert "| Window | YTD |" in sec_by_loc["summary"]["markdown"]
     assert "| From | 2026-01-01 |" in sec_by_loc["summary"]["markdown"]
     assert sec_by_loc["equity-summary-in-base"]["title"] == "Equity Summary (Base)"
+
+
+def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """The content of every XML document parsed from now on."""
+    parsed: list[bytes] = []
+    real = portfolio_flex.DefusedET.fromstring
+
+    def counting(data: bytes, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(data)
+        return real(data, *args, **kwargs)
+
+    monkeypatch.setattr(portfolio_flex.DefusedET, "fromstring", counting)
+    return parsed
+
+
+def test_unchanged_flex_files_are_never_parsed_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    for day in range(1, 6):
+        (feed / f"2026-11-{day:02d}-ibkr-flex.xml").write_bytes(
+            _flex_xml(from_date=f"202611{day:02d}", to_date=f"202611{day:02d}", ending_cash=f"{day}.0")
+        )
+    source = PortfolioFlexExportSource(feed)
+    first = source.pull({})
+    assert len(first.items) == 5
+
+    parsed = _count_parses(monkeypatch)
+    second = source.pull(first.next_checkpoint)
+    assert (second.items, len(second.skipped), parsed) == ((), 5, [])
+    assert second.next_checkpoint == first.next_checkpoint
+
+    # One changed and one new file: only those two are parsed.
+    changed = feed / "2026-11-03-ibkr-flex.xml"
+    changed.write_bytes(_flex_xml(from_date="20261103", to_date="20261103", ending_cash="33.0"))
+    added = feed / "2026-11-06-ibkr-flex.xml"
+    added.write_bytes(_flex_xml(from_date="20261106", to_date="20261106", ending_cash="6.0"))
+    third = source.pull(second.next_checkpoint)
+    assert [i.filename for i in third.items] == ["2026-11-03-ibkr-flex.xml", "2026-11-06-ibkr-flex.xml"]
+    assert third.items[0].data == changed.read_bytes()
+    assert set(parsed) == {changed.read_bytes(), added.read_bytes()}
+    assert len(third.skipped) == 4
+
+
+def test_flex_checkpoint_from_an_older_release_is_completed_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    path = feed / "2026-11-27-ibkr-flex.xml"
+    path.write_bytes(_flex_xml(from_date="20261101", to_date="20261127", ending_cash="100.0"))
+    source = PortfolioFlexExportSource(feed)
+    current = source.pull({}).next_checkpoint
+    older = {"seen_shas": current["seen_shas"]}
+
+    upgraded = source.pull(older)
+    assert upgraded.items == ()
+    assert upgraded.next_checkpoint == current
+
+    # A plain hash alone never hides a file the library has not taken in.
+    assert len(source.pull({"raw_shas": current["raw_shas"]}).items) == 1
+
+    # The same statement generated again has other bytes: parsed once, not ingested, then remembered.
+    path.write_bytes(path.read_bytes().replace(b"20261205;010000", b"20261206;020202"))
+    parsed = _count_parses(monkeypatch)
+    regenerated = source.pull(current)
+    assert regenerated.items == () and parsed
+    parsed.clear()
+    assert source.pull(regenerated.next_checkpoint).items == () and parsed == []
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced", "directory swapped for a link"])
+def test_new_flex_files_wait_when_the_export_changes_while_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    feed = tmp_path / "feed"
+    (feed / "sub").mkdir(parents=True)
+    known, first, second = (feed / "sub" / f"2026-11-{day}-ibkr-flex.xml" for day in (26, 27, 28))
+    known.write_bytes(_flex_xml(from_date="20261126", to_date="20261126", ending_cash="1.0"))
+    source = PortfolioFlexExportSource(feed)
+    checkpoint = source.pull({}).next_checkpoint
+    for path, day in ((first, 27), (second, 28)):
+        path.write_bytes(_flex_xml(from_date=f"202611{day}", to_date=f"202611{day}", ending_cash="1.0"))
+
+    real_list = source._hash_files
+
+    def list_then_change() -> dict[str, str]:
+        listed = real_list()
+        if change == "removed":
+            first.unlink()
+        elif change == "replaced":
+            first.write_bytes(first.read_bytes().replace(b'cash="1.0"', b'cash="2.0"'))
+        else:
+            outside = tmp_path / "outside"
+            (feed / "sub").rename(outside)
+            (outside / first.name).write_bytes(b"<Other/>")
+            (feed / "sub").symlink_to(outside)
+        return listed
+
+    monkeypatch.setattr(source, "_hash_files", list_then_change)
+    batch = source.pull(checkpoint)
+    assert batch.items == ()
+    assert batch.next_checkpoint == checkpoint
+
+    monkeypatch.setattr(source, "_hash_files", real_list)
+    expected = {"removed": [second.name], "replaced": [first.name, second.name]}.get(change, [])
+    assert [i.filename for i in source.pull(batch.next_checkpoint).items] == expected
+
+
+def test_an_older_statement_never_replaces_a_newer_one_when_the_export_generation_changes(tmp_path: Path) -> None:
+    feed = tmp_path / "feed"
+
+    def statement(hour: str, cash: str) -> bytes:
+        return _flex_xml(from_date="20261101", to_date="20261130", when_generated=f"20261130;{hour}0000", ending_cash=cash)
+
+    for gen, files in {
+        "gen-1": {"b.xml": statement("09", "110.0")},
+        "gen-2": {"b.xml": statement("18", "200.0"), "c.xml": statement("12", "150.0")},
+    }.items():
+        (feed / "snapshots" / gen).mkdir(parents=True)
+        for name, data in files.items():
+            (feed / "snapshots" / gen / name).write_bytes(data)
+    (feed / "CURRENT").write_text("gen-1")
+    source = PortfolioFlexExportSource(feed)
+    real_list, flipped = source._hash_files, []
+
+    def list_then_flip() -> dict[str, str]:
+        listed = real_list()
+        if not flipped:
+            (feed / "CURRENT").write_text("gen-2")
+            flipped.append(True)
+        return listed
+
+    source._hash_files = list_then_flip  # type: ignore[method-assign]
+    store = LibraryStore(tmp_path / "data")
+    for _ in range(2):
+        SourceRunner(store).run(source)
+    with store._read_conn() as conn:
+        active = conn.execute(
+            """
+            SELECT d.source_sha256 FROM documents d
+            JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+            """
+        ).fetchall()
+    assert [r["source_sha256"] for r in active] == [hashlib.sha256(statement("18", "200.0")).hexdigest()]
+
+
+def test_the_export_lock_is_free_while_flex_files_are_parsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    (feed / "input.lock").write_bytes(b"")
+    (feed / "a.xml").write_bytes(_flex_xml(from_date="20261127", to_date="20261127"))
+    real = portfolio_flex.DefusedET.fromstring
+    held: list[bool] = []
+
+    def parse(data: bytes) -> Any:
+        with (feed / "input.lock").open("rb") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        return real(data)
+
+    monkeypatch.setattr(portfolio_flex.DefusedET, "fromstring", parse)
+    assert len(PortfolioFlexExportSource(feed).pull({}).items) == 1
+    assert held and not any(held)

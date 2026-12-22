@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.84.1] - 2026-12-23
+
+### Fixed
+
+- The IBKR export sync no longer re-reads and re-parses every past file on each run. With a few hundred files that took over a minute every 15 minutes, slowed other requests and kept several hundred MB of memory in use. Now only new or changed files are read, one at a time. The first sync after the upgrade still parses every file once.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.84.0`.
+
 ## [4.84.0] - 2026-12-22
 
 ### Added

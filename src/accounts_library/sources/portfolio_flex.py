@@ -8,6 +8,8 @@ import hashlib
 import logging
 import re
 import xml.etree.ElementTree as stdlib_et
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -251,8 +253,8 @@ def parse_flex_statement_metadata(data: bytes) -> dict[str, str | None]:
 class PortfolioFlexExportSource:
     """Read-only consumer of an IBKR Flex XML export directory.
 
-    Acquires a shared ``LOCK_SH`` on ``<export_root>/input.lock`` strictly around the read
-    phase and releases it before returning ``IngestBatch`` — never nested with
+    Acquires a shared ``LOCK_SH`` on ``<export_root>/input.lock`` only while listing and reading
+    files, never while parsing them or returning ``IngestBatch``, and never nested with
     ``accounts-library``'s own export lock. Refuses symlinks.
     """
 
@@ -292,50 +294,65 @@ class PortfolioFlexExportSource:
         if name:
             self.name = name.strip()
 
-    def _read_snapshot_files(self) -> list[tuple[str, str, bytes]]:
-        if not self.export_root.is_dir() or self.export_root.is_symlink():
-            return []
+    @contextmanager
+    def _shared_lock(self) -> Iterator[None]:
+        """Hold the producer's shared lock, so no file is read while the export is being rewritten."""
         lock_path = self.export_root / self.lock_filename
         if lock_path.is_symlink():
             raise PermissionError(f"Symlink refused at portfolio Flex lock path: {lock_path}")
+        if not lock_path.is_file():
+            yield
+            return
+        with lock_path.open("rb") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
-        def _scan() -> list[tuple[str, str, bytes]]:
-            # Support optional CURRENT pointer file (generation directory) or direct XML files.
-            scan_root = self.export_root
-            current_file = self.export_root / "CURRENT"
-            if current_file.is_symlink():
-                raise PermissionError(f"Symlink refused at portfolio Flex CURRENT pointer: {current_file}")
-            if current_file.exists():
-                if not current_file.is_file():
-                    raise FileNotFoundError(f"Invalid portfolio Flex CURRENT pointer: {current_file}")
-                gen = current_file.read_text(encoding="utf-8").strip()
-                if not gen or "/" in gen or "\\" in gen or ".." in gen:
-                    raise ValueError(f"Invalid portfolio Flex CURRENT generation: {gen!r}")
-                candidate = self.export_root / "snapshots" / gen
-                if candidate.is_symlink():
-                    raise PermissionError(f"Symlink refused at portfolio Flex snapshot: {candidate}")
-                if not candidate.is_dir():
-                    raise FileNotFoundError(f"Dangling portfolio Flex CURRENT snapshot: {candidate}")
-                scan_root = candidate
+    def _scan_root(self) -> Path:
+        """The directory to read: the generation named by an optional CURRENT pointer, else the export root."""
+        current_file = self.export_root / "CURRENT"
+        if current_file.is_symlink():
+            raise PermissionError(f"Symlink refused at portfolio Flex CURRENT pointer: {current_file}")
+        if not current_file.exists():
+            return self.export_root
+        if not current_file.is_file():
+            raise FileNotFoundError(f"Invalid portfolio Flex CURRENT pointer: {current_file}")
+        gen = current_file.read_text(encoding="utf-8").strip()
+        if not gen or "/" in gen or "\\" in gen or ".." in gen:
+            raise ValueError(f"Invalid portfolio Flex CURRENT generation: {gen!r}")
+        candidate = self.export_root / "snapshots" / gen
+        if candidate.is_symlink():
+            raise PermissionError(f"Symlink refused at portfolio Flex snapshot: {candidate}")
+        if not candidate.is_dir():
+            raise FileNotFoundError(f"Dangling portfolio Flex CURRENT snapshot: {candidate}")
+        return candidate
 
-            results: list[tuple[str, str, bytes]] = []
+    def _hash_files(self) -> dict[str, str]:
+        """``{rel_path: SHA-256 of the file}`` for every exported XML file, without keeping any content."""
+        if not self.export_root.is_dir() or self.export_root.is_symlink():
+            return {}
+        with self._shared_lock():
+            scan_root = self._scan_root()
+            hashes: dict[str, str] = {}
             for path in sorted(scan_root.rglob("*.xml")):
                 if not path.is_file() or path.is_symlink():
                     continue
                 rel = path.relative_to(scan_root)
                 if any(part.startswith(".") for part in rel.parts):
                     continue
-                results.append((rel.as_posix(), path.name, path.read_bytes()))
-            return results
+                with path.open("rb") as fh:
+                    hashes[rel.as_posix()] = hashlib.file_digest(fh, "sha256").hexdigest()
+            return hashes
 
-        if lock_path.is_file():
-            with lock_path.open("rb") as lock_fh:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
-                try:
-                    return _scan()
-                finally:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        return _scan()
+    def _read_file(self, rel_path: str) -> bytes | None:
+        """One exported file, or None when it is gone since it was listed."""
+        with self._shared_lock():
+            path = self._scan_root() / rel_path
+            if path.is_symlink() or not path.is_file():
+                return None
+            return path.read_bytes()
 
     def _resolve_target_account(
         self,
@@ -364,13 +381,34 @@ class PortfolioFlexExportSource:
 
     def pull(self, checkpoint: dict[str, Any]) -> IngestBatch:
         seen_shas: dict[str, str] = dict(checkpoint.get("seen_shas") or {})
+        prior_raw: dict[str, str] = dict(checkpoint.get("raw_shas") or {})
+        raw_shas: dict[str, str] = {}
         items: list[IngestItem] = []
         skipped: list[dict[str, Any]] = []
 
-        # Read all bytes under LOCK_SH and release lock BEFORE returning IngestBatch.
-        raw_files = self._read_snapshot_files()
+        # The export keeps every past file, so nearly all of them are the same as last time. The plain hash
+        # tells that without parsing; only a file whose bytes changed is read, one at a time, and parsed.
+        # Everything taken in must come from the export as it was listed: if a file is no longer the one
+        # listed, the export was rewritten meanwhile and all new files wait for the next sync, because an
+        # older statement arriving after a newer one would replace it.
+        rewritten = False
         parsed_entries: list[tuple[str, str, str, str, str, bytes, dict[str, str | None], str, str]] = []
-        for rel_path, filename, data in raw_files:
+        for rel_path, listed_sha in self._hash_files().items():
+            if seen_shas.get(rel_path) and prior_raw.get(rel_path) == listed_sha:
+                raw_shas[rel_path] = listed_sha
+                skipped.append({"rel_path": rel_path, "reason": "unchanged_sha256"})
+                continue
+            data = self._read_file(rel_path)
+            if data is None or hashlib.sha256(data).hexdigest() != listed_sha:
+                rewritten = True
+                continue
+            canon_sha = canonical_flex_xml_sha256(data)
+            if seen_shas.get(rel_path) in (canon_sha, listed_sha):
+                seen_shas[rel_path] = canon_sha
+                raw_shas[rel_path] = listed_sha
+                skipped.append({"rel_path": rel_path, "reason": "unchanged_sha256"})
+                continue
+            filename = Path(rel_path).name
             meta = _parse_flex_full_metadata(data)
             p_start = meta["from_date"]
             p_end = meta["to_date"]
@@ -380,8 +418,6 @@ class PortfolioFlexExportSource:
                     fn_start, fn_end = parse_period_range(rel_path)
                 p_start = p_start or fn_start
                 p_end = fn_end
-            raw_sha = hashlib.sha256(data).hexdigest()
-            canon_sha = canonical_flex_xml_sha256(data)
             parsed_entries.append(
                 (
                     p_start or "",
@@ -391,21 +427,19 @@ class PortfolioFlexExportSource:
                     filename,
                     data,
                     {**meta, "from_date": p_start, "to_date": p_end},
-                    raw_sha,
                     canon_sha,
+                    listed_sha,
                 )
             )
 
-        # Sort snapshot files chronologically by (from_date, to_date, when_generated, rel_path).
+        if rewritten:
+            log.info("The IBKR Flex export was rewritten while it was read; new files wait for the next sync.")
+            parsed_entries.clear()
+
+        # Sort new files chronologically by (from_date, to_date, when_generated, rel_path).
         parsed_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
 
-        for _sort_ps, _sort_pe, _sort_wg, rel_path, filename, data, meta, raw_sha, canon_sha in parsed_entries:
-            prev_sha = seen_shas.get(rel_path)
-            if prev_sha in (canon_sha, raw_sha):
-                seen_shas[rel_path] = canon_sha
-                skipped.append({"rel_path": rel_path, "reason": "unchanged_sha256"})
-                continue
-
+        for _sort_ps, _sort_pe, _sort_wg, rel_path, filename, data, meta, canon_sha, listed_sha in parsed_entries:
             flex_acct = meta["account_id"]
             p_start = meta["from_date"]
             p_end = meta["to_date"]
@@ -473,9 +507,10 @@ class PortfolioFlexExportSource:
                 )
             )
             seen_shas[rel_path] = canon_sha
+            raw_shas[rel_path] = listed_sha
 
         return IngestBatch(
             items=tuple(items),
-            next_checkpoint={"seen_shas": seen_shas},
+            next_checkpoint={"seen_shas": seen_shas, "raw_shas": raw_shas},
             skipped=tuple(skipped),
         )
