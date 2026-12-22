@@ -21,6 +21,7 @@ PUBLIC_SRC_FILES = [
     ROOT / "src/accounts_library/__init__.py",
     ROOT / "src/accounts_library/cas.py",
     ROOT / "src/accounts_library/catalog.py",
+    ROOT / "src/accounts_library/change_log.py",
     ROOT / "src/accounts_library/channels.py",
     ROOT / "src/accounts_library/cli.py",
     ROOT / "src/accounts_library/coverage_timeline.py",
@@ -77,6 +78,7 @@ PUBLIC_STATIC_FILES = [
     ROOT / "src/accounts_library/web_static/assets/app.css",
     ROOT / "src/accounts_library/web_static/assets/app.js",
     ROOT / "src/accounts_library/web_static/assets/core.js",
+    ROOT / "src/accounts_library/web_static/assets/changes.js",
     ROOT / "src/accounts_library/web_static/assets/decoded.js",
     ROOT / "src/accounts_library/web_static/assets/jobs.js",
     ROOT / "src/accounts_library/web_static/assets/reader.js",
@@ -97,6 +99,7 @@ PUBLIC_DOCS_AND_EXAMPLES = [
 ]
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_change_log.py",
     ROOT / "tests/test_consumer_pins.py",
     ROOT / "tests/test_deutsche_bank_decoder.py",
     ROOT / "tests/test_deutsche_bank_csv_decoder.py",
@@ -122,6 +125,7 @@ PUBLIC_TEST_FILES = [
     ROOT / "tests/test_storage_durability.py",
     ROOT / "tests/test_workspace_access.py",
     ROOT / "tests/js/api_client.test.mjs",
+    ROOT / "tests/js/change_log.test.mjs",
     ROOT / "tests/js/core.test.mjs",
     ROOT / "tests/js/coverage_ui.test.mjs",
     ROOT / "tests/js/decoded_view.test.mjs",

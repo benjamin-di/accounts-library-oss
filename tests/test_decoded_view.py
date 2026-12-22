@@ -133,6 +133,17 @@ def test_the_version_in_use_wins_over_a_newer_trial(env: Env) -> None:
     assert (body["decoder_version"], body["in_use"]) == (1, True)
 
 
+def test_a_newer_trial_that_works_is_shown_when_the_version_in_use_failed(env: Env) -> None:
+    doc = env.add("shared")
+    env.decode(make_failed_extraction(
+        decoder="synthetic-bank", decoder_version=1, source_sha256=doc.source_sha256, catalog_id=None,
+        source_kind="official", error="decoder_exception:valueerror",
+    ))
+    env.decode(_payload(doc.source_sha256, version=2), promote=False)
+    body = env.get(doc).json()
+    assert (body["status"], body["decoder_version"], body["in_use"]) == ("decoded", 2, False)
+
+
 def test_a_failure_is_reported_and_an_untouched_file_is_not_found(env: Env) -> None:
     failed, untouched = env.add("shared", "a"), env.add("shared", "b")
     env.decode(make_failed_extraction(

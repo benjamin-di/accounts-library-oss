@@ -4627,6 +4627,28 @@ def build_web_routes(
         limit = _parse_int_param(qp.get("limit"), 50, minimum=1, maximum=200)
         if limit is None:
             return _json({"error": "invalid_limit"}, 400)
+        if qp.get("view") == "changes":
+            before = _parse_int_param(qp.get("before"), 0, minimum=0)
+            if before is None:
+                return _json({"error": "invalid_before"}, 400)
+            try:
+                changes, has_more = await anyio.to_thread.run_sync(
+                    lambda: store.list_changes(
+                        person,  # type: ignore[arg-type]
+                        ledger_id=ledger_id,
+                        account_id=account_id,
+                        before=before or None,
+                        limit=limit,
+                        viewer_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
+                        enforce_ledger_access=True,
+                    )
+                )
+            except (KeyError, ValueError):
+                return _json({"error": "not_found"}, 404)
+            except PermissionError:
+                return _json({"error": "forbidden_ledger"}, 403)
+            return _json({"changes": changes, "has_more": has_more})
         try:
             events = await anyio.to_thread.run_sync(
                 lambda: store.list_capture_events(

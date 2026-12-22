@@ -141,6 +141,10 @@ With `transport: api`, a route key must equal the connection's slug (`<instituti
 
 To trial the API next to an existing directory feed, add a second Synci source under a name other than `synci`, with `transport: api`, `shadow: true` and `compare_dir` pointing at the directory captures. A shadow source ingests nothing and never writes to `compare_dir`; it compares settled booked transactions (older than 48 hours) on both sides and reports mismatches, stale sides and one-sided connections as findings.
 
+## Who Changed What
+
+**Sync & Coverage → Activity & Logs → Changes** lists who moved, shared, trashed, restored or permanently deleted a document, who joined or left the workspace, and what was connected to or excluded from Household Accounts. Each entry is written in the same transaction as the change it describes. People see an entry only while they can see the document or account it is about, in that workspace; its name is looked up when the list is opened, so nothing needs to be hidden afterwards when something becomes private, moves or changes owner. A permanent deletion replaces the document's earlier entries and keeps its name, for the people who could see it at that moment. Restricted documents never appear. The log starts with the release that introduced it; earlier changes are not reconstructed.
+
 ## Decoded Extractions
 
 Accounts Library can decode stored statements and feeds into immutable `extraction/1` canonical JSON payloads stored in CAS and indexed in SQLite (`extractions`, `decoder_promotions`).

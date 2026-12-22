@@ -159,10 +159,10 @@ def test_empty_trash_keeps_pinned_documents_and_says_so(env: Env, monkeypatch: p
         env.store.trash_document("alice", doc.document_id)
     real = LibraryStore._purge_document_conn
 
-    def refuse(self: LibraryStore, conn, document_id: str):
+    def refuse(self: LibraryStore, conn, document_id: str, **kwargs):
         if document_id == pinned.document_id:
             raise PinnedDocumentError([{"consumer": "x", "pin_ref": "y", "sha256": pinned.source_sha256}])
-        return real(self, conn, document_id)
+        return real(self, conn, document_id, **kwargs)
 
     monkeypatch.setattr(LibraryStore, "_purge_document_conn", refuse)
     body = _empty(env, ALICE, "shared").json()

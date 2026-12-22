@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.84.0] - 2026-12-22
+
+### Added
+
+- Activity & Logs has a **Changes** section: who moved, shared, trashed, restored or permanently deleted a document, who joined or left the workspace, and what was connected to or excluded from Household Accounts. You see an entry only while you can see the document or account it is about. A permanent deletion replaces the document's earlier entries and keeps its name, for the people who could see it at that moment. Restricted documents never appear. The list starts with this release.
+
+### Fixed
+
+- `library_add_document` stores a document and its sub-accounts together, so an error can no longer leave it filed without them.
+- When one decoder version failed on a document and another one read it, the Decoded tab shows the figures.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.83.2`. That version ignores the new `change_log` table and records nothing in it.
+
 ## [4.83.2] - 2026-12-22
 
 ### Fixed

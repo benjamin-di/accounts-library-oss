@@ -392,6 +392,7 @@ def ingest_document_bytes(
     authorize_actor_ledger: bool = False,
     actor_groups: Iterable[str] | None = None,
     require_ledger_groups: bool = False,
+    subaccount_ids: list[str] | None = None,
 ) -> tuple[DocumentRecord, bool]:
     """Shared non-HTTP document ingest from raw bytes (used by web upload and MCP add_document)."""
     if not raw:
@@ -626,6 +627,7 @@ def ingest_document_bytes(
             require_existing_writable_account=bool(
                 require_existing_writable_account and not resolved_acct.lower().startswith("unmapped:")
             ),
+            subaccount_ids=subaccount_ids,
         )
     except KeyError as exc:
         raise ServiceError("not_found", 404, detail="Account not found.") from exc

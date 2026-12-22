@@ -981,18 +981,8 @@ def build_mcp_server(
                 authorize_actor_ledger=True,
                 actor_groups=caller_groups,
                 require_ledger_groups=require_ledger_groups,
+                subaccount_ids=parsed_subaccount_ids or None,
             )
-            if parsed_subaccount_ids and not doc.account_id.lower().startswith("unmapped:"):
-                doc = store.update_document_placement(
-                    doc.account_id,
-                    doc.document_id,
-                    ledger_id=doc.ledger_id,
-                    source="manual",
-                    subaccount_ids=parsed_subaccount_ids,
-                    actor=person,
-                    actor_groups=caller_groups,
-                    require_ledger_groups=require_ledger_groups,
-                ) or doc
         except ServiceError as exc:
             raise ToolError(exc.detail or exc.code) from exc
         except PinnedDocumentError as exc:

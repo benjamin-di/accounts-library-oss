@@ -81,6 +81,7 @@ import {
 import { openAccountRulesModal, openMoveDocumentModal, renderTriageView } from "./triage.js";
 import { openDocument } from "./reader.js";
 import { decodeStatusChip } from "./decoded.js";
+import { loadChanges } from "./changes.js";
 
 export function renderLedgerSwitcher() {
   const sel = document.getElementById("ledger-switcher");
@@ -3168,6 +3169,7 @@ export function renderActivityContent(events, feedData) {
 
     ${renderFeedHealthStrip(feedData?.sources || [])}
 
+    <section id="change-log"></section>
     <h3 class="u-h3-mid">Ingest Runs &amp; Capture Events</h3>
     <div class="table-scroll"><table class="coverage-table">
       <thead>
@@ -3187,6 +3189,7 @@ export function renderActivityContent(events, feedData) {
       renderCurrentWorkspace();
     });
   });
+  loadChanges(pane.querySelector("#change-log"));
   pane.querySelector("#act-refresh-btn")?.addEventListener("click", () => loadActivity());
   pane.querySelector("#act-sync-btn")?.addEventListener("click", (ev) => hooks.triggerFeedSync(null, ev.currentTarget));
   pane.querySelectorAll(".feed-refresh-btn").forEach((btn) => {

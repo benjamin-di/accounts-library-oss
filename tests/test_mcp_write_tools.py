@@ -1019,3 +1019,34 @@ async def test_update_document_privacy_gate_subaccounts_and_hostile_boundaries(t
                     "account_id": "alice-private",
                 },
             )
+
+
+@pytest.mark.asyncio
+async def test_add_document_files_everything_or_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sub-account removed while a document is being filed must not leave the document half filed."""
+    store = _setup_store(tmp_path)
+    store.upsert_account(
+        account_id="with-subs", institution="Bank", display_name="With subs", owner_scope="ledger", channel="upload",
+        created_by="alice",
+    )
+    store.set_account_subaccounts("with-subs", [{"subaccount_id": "eur", "label": "EUR", "currency": "EUR"}])
+    real = LibraryStore.ingest_bytes
+
+    def remove_first(self: LibraryStore, *args: Any, **kwargs: Any) -> Any:
+        self.set_account_subaccounts("with-subs", [])
+        return real(self, *args, **kwargs)
+
+    args = {
+        "ledger_id": "financial", "account_id": "with-subs", "filename": "a.csv", "content_base64": _b64(b"a,b\n1,2\n"),
+        "subaccount_ids": ["eur"],
+    }
+    async with FastMCPClient(build_mcp_server(store, require_ledger_groups=False, stdio_actor="alice")) as client:
+        with monkeypatch.context() as m:
+            m.setattr(LibraryStore, "ingest_bytes", remove_first)
+            with pytest.raises(ToolError, match="Unknown subaccount_id: eur"):
+                await client.call_tool("library_add_document", args)
+        assert store.list_documents("alice", account_id="with-subs") == []
+        assert store.cas.list_sha256s() == []
+        store.set_account_subaccounts("with-subs", [{"subaccount_id": "eur", "label": "EUR", "currency": "EUR"}])
+        added = _payload(await client.call_tool("library_add_document", args))
+        assert (added["created"], added["subaccount_ids"]) == (True, ["eur"])

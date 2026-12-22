@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from accounts_library.store import LibraryStore
 
 MAX_ENTRIES = 500
-# A file can have several decodes (versions, or two decoders). Prefer the version in use, then the one
-# that got furthest, then the newest.
+# A file can have several decodes (versions, or two decoders). Prefer one with figures over a failure,
+# then the version in use, then the one that got furthest, then the newest.
 _STATUS_RANK = {"decoded": 4, "unassigned": 3, "unreconciled": 2, "failed": 1, "unsupported": 0}
 
 
@@ -36,7 +36,7 @@ def _in_use(row: sqlite3.Row, promoted: Mapping[str, Mapping[str, Any]]) -> bool
 
 def _best_rows(store: LibraryStore, conn: sqlite3.Connection, shas: Collection[str]) -> dict[str, tuple[sqlite3.Row, bool]]:
     promoted = get_promoted_versions(store, conn=conn)
-    best: dict[str, tuple[tuple[bool, int, int], sqlite3.Row]] = {}
+    best: dict[str, tuple[tuple[bool, bool, int, int], sqlite3.Row]] = {}
     for chunk in chunks({s for s in shas if s}):
         for row in conn.execute(
             f"""
@@ -45,11 +45,12 @@ def _best_rows(store: LibraryStore, conn: sqlite3.Connection, shas: Collection[s
             """,
             chunk,
         ):
-            key = (_in_use(row, promoted), _STATUS_RANK.get(str(row["status"]), -1), int(row["seq"]))
+            rank = _STATUS_RANK.get(str(row["status"]), -1)
+            key = (rank >= _STATUS_RANK["unreconciled"], _in_use(row, promoted), rank, int(row["seq"]))
             sha = str(row["source_sha256"])
             if sha not in best or key > best[sha][0]:
                 best[sha] = (key, row)
-    return {sha: (row, key[0]) for sha, (key, row) in best.items()}
+    return {sha: (row, key[1]) for sha, (key, row) in best.items()}
 
 
 def decode_statuses(store: LibraryStore, shas: Collection[str]) -> dict[str, str]:

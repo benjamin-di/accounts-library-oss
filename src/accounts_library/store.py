@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from accounts_library import workspace_access
+from accounts_library import change_log, workspace_access
 from accounts_library.cas import ContentAddressedStore, validate_sha256
 from accounts_library.channels import (
     MANUAL_CHANNELS,
@@ -2033,6 +2033,7 @@ class LibraryStore:
             workspace_access.remove_v480_objects(conn)
             conn.executescript(_ADDITIVE_SCHEMA_SQL)
             conn.executescript(workspace_access.SCHEMA_SQL)
+            conn.executescript(change_log.SCHEMA_SQL)
             self._ensure_subaccount_coverage_columns(conn)
             self._ensure_document_reading_column(conn)
             self._ensure_multiuser_columns(conn)
@@ -3955,8 +3956,12 @@ class LibraryStore:
         actor_groups: Iterable[str] | None = None,
         require_ledger_groups: bool = False,
         require_existing_writable_account: bool = False,
+        subaccount_ids: Sequence[str] | None = None,
     ) -> tuple[DocumentRecord, bool]:
-        """Store raw bytes immutably in CAS, enforce ledger/account/scope invariants, and index."""
+        """Store raw bytes immutably in CAS, enforce ledger/account/scope invariants, and index.
+
+        ``subaccount_ids`` files the document under those sub-accounts in the same transaction.
+        """
         uploader, is_system = _normalize_ingest_actor(uploaded_by)
         scope = _normalize_scope(owner_scope)
         lid = ledger_id.strip().lower()
@@ -4140,6 +4145,22 @@ class LibraryStore:
                 superseded_doc_ids_out=superseded_parent_ids,
                 deferred_cas_writes=pending_cas_writes,
             )
+            if subaccount_ids and not parent_doc.account_id.lower().startswith("unmapped:"):
+                try:
+                    self._apply_document_placement_conn(
+                        conn,
+                        ledger_id=parent_doc.ledger_id,
+                        account_id=parent_doc.account_id,
+                        document_id=parent_doc.document_id,
+                        subaccount_ids=list(subaccount_ids),
+                        now=utc_now_iso(),
+                    )
+                except KeyError as exc:
+                    raise ValueError(f"Unknown subaccount_id: {exc.args[0]}") from exc
+                placed = conn.execute(
+                    "SELECT * FROM documents WHERE document_id = ?", (parent_doc.document_id,)
+                ).fetchone()
+                parent_doc = self._row_to_doc(placed)
             if not parent_inserted:
                 for blob_sha, blob_bytes in pending_cas_writes:
                     if not self.cas.has(blob_sha):
@@ -5938,6 +5959,11 @@ class LibraryStore:
                         actor=clean_actor or "system",
                         now=now,
                     )
+                change_log.merged(conn, document_id, into=canonical_id)
+                if clean_actor and clean_actor != "system":
+                    change_log.record_move(
+                        conn, actor=clean_actor, now=now, was=doc_row, document_id=canonical_id
+                    )
                 refreshed = conn.execute("SELECT * FROM documents WHERE document_id = ?", (canonical_id,)).fetchone()
                 return self._row_to_doc(refreshed), True
 
@@ -6222,6 +6248,10 @@ class LibraryStore:
                     actor=clean_actor or "system",
                     now=now,
                 )
+            if clean_actor and clean_actor != "system":
+                change_log.record_move(
+                    conn, actor=clean_actor, now=now, was=doc_row, document_id=document_id
+                )
             updated = conn.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,)).fetchone()
             return self._row_to_doc(updated), False
 
@@ -6366,7 +6396,7 @@ class LibraryStore:
         """Delete a document and its bindings/sections/FTS/aliases. Run `gc_unreferenced_cas()` to reclaim CAS bytes."""
         with self._tx() as conn:
             doc_row = conn.execute(
-                "SELECT document_id, source_sha256 FROM documents WHERE document_id = ?",
+                "SELECT * FROM documents WHERE document_id = ?",
                 (document_id,),
             ).fetchone()
             if doc_row is None:
@@ -6380,6 +6410,7 @@ class LibraryStore:
                 actor=actor,
             ):
                 self._delete_document_rows_conn(conn, document_id)
+                change_log.record_document(conn, action="deleted", actor=actor, now=utc_now_iso(), document=doc_row)
             return True
 
     def _delete_document_rows_conn(self, conn: sqlite3.Connection, document_id: str) -> None:
@@ -6472,7 +6503,7 @@ class LibraryStore:
                 )
             row = conn.execute(
                 f"""
-                SELECT d.document_id, b.binding_id, b.ledger_id, b.account_id, b.source_sha256,
+                SELECT d.document_id, d.title, d.filename, b.binding_id, b.ledger_id, b.account_id, b.source_sha256,
                        b.owner_scope, b.uploaded_by
                 FROM documents d
                 JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
@@ -6529,6 +6560,7 @@ class LibraryStore:
                     who,
                 ),
             )
+            change_log.record_document(conn, action="trashed", actor=who, now=now, document=row)
         return {"trashed": True, "document_id": document_id, **self._trash_meta(now, who)}
 
     @staticmethod
@@ -6693,16 +6725,19 @@ class LibraryStore:
             )
             conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
             restored = conn.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,)).fetchone()
+            change_log.record_document(conn, action="restored", actor=who, now=now, document=restored)
         return self._row_to_doc(restored)
 
-    def _purge_document_conn(self, conn: sqlite3.Connection, document_id: str) -> dict[str, Any]:
+    def _purge_document_conn(
+        self, conn: sqlite3.Connection, document_id: str, *, actor: str = "system"
+    ) -> dict[str, Any]:
         """Permanently delete one document (all bindings, text, aliases).
 
         ``released`` lists the files that became unreferenced. The caller unlinks them with
         `_unlink_unreferenced` once this transaction has committed, never before.
         """
         doc = conn.execute(
-            "SELECT source_sha256 FROM documents WHERE document_id = ?", (document_id,)
+            "SELECT * FROM documents WHERE document_id = ?", (document_id,)
         ).fetchone()
         if doc is None:
             conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
@@ -6710,6 +6745,7 @@ class LibraryStore:
         sha = str(doc["source_sha256"])
         with self._guard_consumer_pins_conn(conn, sha256s=[sha], action="purge", allow_force=False):
             self._delete_document_rows_conn(conn, document_id)
+            change_log.record_document(conn, action="deleted", actor=actor, now=utc_now_iso(), document=doc)
         return {"document_id": document_id, "purged": True, "released": self._release_blobs_conn(conn, [sha])}
 
     @staticmethod
@@ -6788,7 +6824,7 @@ class LibraryStore:
                     raise FileNotFoundError(f"Document not in Trash: {document_id}") from exc
             if self._active_children_conn(conn, document_id) > 0:
                 raise PermissionError("Files from this archive are back in the library; trash them first.")
-            res = self._purge_document_conn(conn, document_id)
+            res = self._purge_document_conn(conn, document_id, actor=who)
         _files, freed = self._unlink_unreferenced(res.pop("released"))
         return {**res, "freed_bytes": freed}
 
@@ -7773,6 +7809,7 @@ class LibraryStore:
                     )
                     conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (dup_id,))
                     conn.execute("DELETE FROM documents WHERE document_id = ?", (dup_id,))
+                    change_log.merged(conn, dup_id, into=survivor_id)
                     deduped += 1
 
             # 2. Re-evaluate artifact_family across documents so classifier fixes heal historical rows
@@ -13312,6 +13349,30 @@ class LibraryStore:
                 allow_inactive=allow_inactive,
             )
 
+    def list_changes(
+        self,
+        person: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        account_id: str | None = None,
+        before: int | None = None,
+        limit: int = 50,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = False,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Moves, sharing, Trash and permanent deletions this person may know about, newest first."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn, lid, who, viewer_groups, require_ledger_groups=require_ledger_groups, min_role="viewer"
+                )
+            return change_log.entries(
+                conn, ledger_id=lid, person=who, account_id=account_id, before=before, limit=max(1, min(int(limit), 200))
+            )
+
     # ------------------------------------------------------------------ household-workspaces sharing
     def _workspace_connection_conn(self, conn: sqlite3.Connection, lid: str) -> dict[str, Any]:
         row = self._get_ledger_row(conn, lid)
@@ -13380,7 +13441,11 @@ class LibraryStore:
             if enabled and str(row["status"] or "").strip().lower() != "active":
                 raise ValueError("ledger_not_active")
             if account_id is None:
+                was = conn.execute("SELECT 1 FROM workspace_grants WHERE ledger_id = ?", (lid,)).fetchone() is not None
                 workspace_access.set_ledger_grant(conn, lid, enabled=enabled, actor=who, now=now)
+                if was != enabled:
+                    action = "household_connected" if enabled else "household_disconnected"
+                    change_log.record(conn, ledger_id=lid, actor=who, action=action, now=now)
             else:
                 aid = account_id.strip()
                 if enabled and not workspace_access.ledger_connected(conn, lid):
@@ -13392,6 +13457,8 @@ class LibraryStore:
                 if shared is None or aid.lower().startswith("unmapped:"):
                     raise KeyError(aid)
                 workspace_access.set_account_excluded(conn, lid, aid, excluded=not enabled, actor=who, now=now)
+                action = "household_included" if enabled else "household_excluded"
+                change_log.record(conn, ledger_id=lid, actor=who, action=action, now=now, account_id=aid)
             state = self._workspace_connection_conn(conn, lid)
         return {**state, "can_manage": True}
 
@@ -14024,6 +14091,10 @@ class LibraryStore:
                     """,
                     (now, lid, who),
                 )
+            change_log.record(
+                conn, ledger_id=lid, actor=(granted_by or "").strip().lower() or "system", action="member_role", now=now,
+                subject=who, detail=clean_role,
+            )
             return {
                 "ledger_id": lid,
                 "person_id": who,
@@ -14101,6 +14172,10 @@ class LibraryStore:
                     WHERE ledger_id = ? AND LOWER(created_by) = ? AND LENGTH(token_enc) > 0
                     """,
                     (updated_by, now, lid, who),
+                )
+                change_log.record(
+                    conn, ledger_id=lid, actor=updated_by, action="member_left" if updated_by == who else "member_removed",
+                    now=now, subject=who,
                 )
             return cur.rowcount > 0
 
@@ -14384,6 +14459,7 @@ class LibraryStore:
                     """,
                     (lid, who, new_role, str(row["created_by"]), now),
                 )
+            change_log.record(conn, ledger_id=lid, actor=who, action="member_joined", now=now, subject=who, detail=new_role)
             return {
                 "ledger_id": lid,
                 "ledger_display_name": str(row["ledger_display_name"]),

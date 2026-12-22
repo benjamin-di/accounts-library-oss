@@ -543,29 +543,7 @@ function _renderNonOwnerModalBodyFromCachedData(body, targetLedgerId, openSeq, p
     : `<code>${esc(data.ledger_id)}</code>`;
   const prevNewLedgerDraft = String((body.querySelector?.("#ws-new-ledger-name") || _el("ws-new-ledger-name"))?.value || "");
 
-  body.innerHTML = `
-      <div class="ws-section">
-        <div class="ws-section-head">
-          <div>
-            <h4>Current workspace: ${esc(data.display_name || data.ledger_id)} ${defaultCtrlHtml}</h4>
-            <div class="acct-meta">Your role: <b>${esc(data.role)}</b>${isOpaqueUuidId(data.ledger_id) ? "" : ` · ID: ${techIdHtml}`}</div>
-            ${isOpaqueUuidId(data.ledger_id) ? techIdHtml : ""}
-          </div>
-        </div>
-        <div class="ws-list">${membersHtml}</div>
-      </div>
-      ${_exportSectionHtml(data.ledger_id)}
-      <div id="ws-delete-section-slot"></div>
-      <div class="ws-section">
-        <h4>Create new personal workspace</h4>
-        <p class="acct-meta">New workspaces start private to you only and are never shared with other users or downstream apps (like Household Accounts) unless you send a share link or connect them.</p>
-        <form id="ws-create-ledger-form" class="ws-inline-form">
-          <input type="text" id="ws-new-ledger-name" maxlength="80" required placeholder="e.g. Personal Banking, Property, Tax" aria-label="Workspace name" />
-          <button type="submit" class="btn btn-xs">Create workspace</button>
-        </form>
-      </div>
-      <div id="ws-modal-error" class="form-error hidden"></div>
-    `;
+  body.innerHTML = _workspaceFrameHtml({ data, defaultCtrlHtml, techIdHtml, membersHtml });
   const renderedNewNameInp = body.querySelector?.("#ws-new-ledger-name") || _el("ws-new-ledger-name");
   if (renderedNewNameInp && prevNewLedgerDraft) {
     renderedNewNameInp.value = prevNewLedgerDraft;
@@ -864,6 +842,37 @@ function _buildHouseholdConnectSectionHtml(hhConnect) {
                 .join("")}</div>`
             : ""}
         </div>`;
+}
+
+/** The sharing window, for every role: owners get their sections passed in. */
+function _workspaceFrameHtml({
+  data, defaultCtrlHtml, techIdHtml, membersHtml, renameFormHtml = "", ownerSectionsHtml = "", deleteSectionHtml = "",
+}) {
+  return `
+      <div class="ws-section">
+        <div class="ws-section-head">
+          <div>
+            <h4>Current workspace: ${esc(data.display_name || data.ledger_id)} ${defaultCtrlHtml}</h4>
+            <div class="acct-meta">Your role: <b>${esc(data.role)}</b>${isOpaqueUuidId(data.ledger_id) ? "" : ` · ID: ${techIdHtml}`}</div>
+            ${isOpaqueUuidId(data.ledger_id) ? techIdHtml : ""}
+          </div>
+        </div>
+        ${renameFormHtml}
+        <div class="ws-list">${membersHtml}</div>
+      </div>
+      ${ownerSectionsHtml}
+      ${_exportSectionHtml(data.ledger_id)}
+      <div id="ws-delete-section-slot">${deleteSectionHtml}</div>
+      <div class="ws-section">
+        <h4>Create new personal workspace</h4>
+        <p class="acct-meta">New workspaces start private to you only and are never shared with other users or downstream apps (like Household Accounts) unless you send a share link or connect them.</p>
+        <form id="ws-create-ledger-form" class="ws-inline-form">
+          <input type="text" id="ws-new-ledger-name" maxlength="80" required placeholder="e.g. Personal Banking, Property, Tax" aria-label="Workspace name" />
+          <button type="submit" class="btn btn-xs">Create workspace</button>
+        </form>
+      </div>
+      <div id="ws-modal-error" class="form-error hidden"></div>
+    `;
 }
 
 function _exportSectionHtml(ledgerId) {
@@ -2312,32 +2321,10 @@ async function _renderWorkspaceModalBody(freshInvite = null, hhConnectOverride =
         ? _buildHouseholdConnectErrorSectionHtml(hhConnectLoadErr)
         : "";
 
-    body.innerHTML = `
-      <div class="ws-section">
-        <div class="ws-section-head">
-          <div>
-            <h4>Current workspace: ${esc(data.display_name || data.ledger_id)} ${defaultCtrlHtml}</h4>
-            <div class="acct-meta">Your role: <b>${esc(data.role)}</b>${isOpaqueUuidId(data.ledger_id) ? "" : ` · ID: ${techIdHtml}`}</div>
-            ${isOpaqueUuidId(data.ledger_id) ? techIdHtml : ""}
-          </div>
-        </div>
-        ${renameFormHtml}
-        <div class="ws-list">${membersHtml}</div>
-      </div>
-      ${householdConnectSectionHtml}
-      ${inviteSectionHtml}
-      ${_exportSectionHtml(targetLedgerId)}
-      <div id="ws-delete-section-slot">${deleteSectionHtml}</div>
-      <div class="ws-section">
-        <h4>Create new personal workspace</h4>
-        <p class="acct-meta">New workspaces start private to you only and are never shared with other users or downstream apps (like Household Accounts) unless you send a share link or connect them.</p>
-        <form id="ws-create-ledger-form" class="ws-inline-form">
-          <input type="text" id="ws-new-ledger-name" maxlength="80" required placeholder="e.g. Personal Banking, Property, Tax" aria-label="Workspace name" />
-          <button type="submit" class="btn btn-xs">Create workspace</button>
-        </form>
-      </div>
-      <div id="ws-modal-error" class="form-error hidden"></div>
-    `;
+    body.innerHTML = _workspaceFrameHtml({
+      data, defaultCtrlHtml, techIdHtml, membersHtml, renameFormHtml, deleteSectionHtml,
+      ownerSectionsHtml: `${householdConnectSectionHtml}${inviteSectionHtml}`,
+    });
 
     const activeInviteIds = new Set(pendingInvites.map((inv) => String(inv.invite_id || "")));
     const activeMemberIds = new Set((data.members || []).map((m) => String(m.person_id || "")));
