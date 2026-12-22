@@ -22,7 +22,7 @@ from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
 
-from accounts_library.periods import parse_iso_date
+from accounts_library.periods import document_closings, parse_iso_date
 
 _REQ_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CCY_RE = re.compile(r"^[A-Z]{3}$")
@@ -377,7 +377,7 @@ def requirement_evidence(
 ) -> dict[str, Any]:
     """Per requirement: newest qualifying document; plus account-wide uncounted statements.
 
-    ``docs`` rows additionally need ``period_end``, ``artifact_family``, ``accounting_role`` and
+    ``docs`` rows additionally need ``period_start``, ``period_end``, ``artifact_family``, ``accounting_role`` and
     ``source_mime``.
     """
     families = frozenset(statement_families)
@@ -414,6 +414,7 @@ def requirement_evidence(
         r["id"]: {
             "latest_statement_end": None,
             "latest_statement_filename": None,
+            "document_closings": set(),
             "document_count": 0,
             "evidence": effective_evidence[r["id"]],
             "evidence_source": effective_source[r["id"]],
@@ -448,9 +449,14 @@ def requirement_evidence(
         slot = per_req[req_id]
         slot["document_count"] += 1
         counts = official_grade if effective_evidence[req_id] == "official" else export_grade
+        if counts and pe is not None and today_d is not None:
+            started = parse_iso_date(str(doc.get("period_start") or ""))
+            slot["document_closings"].update(d.isoformat() for d in document_closings(started, pe, until=today_d))
         if counts and (slot["latest_statement_end"] is None or period_end > slot["latest_statement_end"]):
             slot["latest_statement_end"] = period_end
             slot["latest_statement_filename"] = doc.get("filename")
+    for slot in per_req.values():
+        slot["document_closings"] = sorted(slot["document_closings"])
     return {
         "per_requirement": per_req,
         "ambiguous_documents": ambiguous,

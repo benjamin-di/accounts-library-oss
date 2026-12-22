@@ -739,3 +739,29 @@ test("header badge hides on explicit zero, falls back to History incomplete, and
     state.coverageMap = prevCoverageMap;
   }
 });
+
+test("a month whose statement was not posted reads as a gap, a quiet month does not", () => {
+  const cell = (extra) => renderMonthGridHtml({
+    this_month: "2026-12",
+    coverage_timeline: {
+      mode: "account", this_period: "2026-12", years: ["2026"], on_demand: false, has_documents: true,
+      periods: [
+        { period: "2026-10", state: "on_file", doc_count: 1, synci_count: 0, other_count: 0 },
+        { period: "2026-11", state: "verified_empty", doc_count: 0, synci_count: 0, other_count: 0, ...extra },
+      ],
+      missing_periods: [], summary: { missing_count: 0, not_posted_count: extra.not_posted ? 1 : 0 },
+    },
+  });
+  const button = (html) => html.match(/<button[^>]*data-month="2026-11"[^>]*>/)[0];
+  const late = cell({ not_posted: true });
+  assert.match(button(late), /is-gap.*statement not posted/);
+  assert.ok(late.includes("1 mo checked, statement not posted"));
+  assert.ok(!late.includes("Every due month has a statement or export"));
+  assert.match(button(cell({})), /is-checked.*nothing issued/);
+});
+
+test("the overview says when a late statement was last looked for", () => {
+  const row = { account_id: "a", coverage_status: "due", next_due_on: "2026-12-15", last_clean_check_to: "2026-12-02", due_checked_on: "2026-12-20" };
+  assert.ok(renderCoverageRows([{ ...row, due_reason: "not_posted" }]).includes("Due 2026-12-15 · checked 2026-12-20"));
+  assert.ok(!renderCoverageRows([row]).includes("checked 2026-12-20"));
+});

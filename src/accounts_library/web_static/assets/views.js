@@ -80,6 +80,7 @@ import {
 } from "./jobs.js";
 import { openAccountRulesModal, openMoveDocumentModal, renderTriageView } from "./triage.js";
 import { openDocument } from "./reader.js";
+import { decodeStatusChip } from "./decoded.js";
 
 export function renderLedgerSwitcher() {
   const sel = document.getElementById("ledger-switcher");
@@ -1098,6 +1099,7 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
       ? ""
       : ` <span class="badge src-badge" title="${esc(fmtChannelDetail(d.channel, srcCtx))}">${esc(srcLabel)}</span>`;
     const fmt = docFormat(d, cleanTitle);
+    const decodeChip = decodeStatusChip(d.decode_status);
     const details = [
       d.filename,
       d.source_bytes ? fmtBytes(d.source_bytes) : "",
@@ -1123,7 +1125,7 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
       <td class="col-period" title="${esc(fmtPeriodExact(d))}">${esc(fmtPeriod(d))}</td>
       ${subacctCol}
       <td class="col-doc">
-        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}${fromArchiveBadgeHtml(d)}
+        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}${decodeChip ? ` ${decodeChip}` : ""}${fromArchiveBadgeHtml(d)}
       </td>
     </tr>`;
   }).join("");
@@ -1614,33 +1616,7 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
 
 
 export function accountExternalLedgerAllowed(acct) {
-  if (!acct || !acct.account_id) return false;
-  if (typeof acct.external_ledger_eligible === "boolean") {
-    return acct.external_ledger_eligible;
-  }
-  const scope = String(acct.owner_scope || "").trim().toLowerCase();
-  if (scope !== "ledger") return false;
-  let consumers = [];
-  if (Array.isArray(acct.consumers)) {
-    consumers = acct.consumers;
-  } else if (typeof acct.consumers_json === "string" && acct.consumers_json.trim()) {
-    try {
-      const parsed = JSON.parse(acct.consumers_json);
-      if (Array.isArray(parsed)) consumers = parsed;
-    } catch (_) {
-      return false;
-    }
-  }
-  const normalized = consumers.map((c) => String(c || "").trim().toLowerCase()).filter(Boolean);
-  if (state.me?.ledger_acl_managed) {
-    return normalized.includes("household-workspaces");
-  }
-  const targetConsumer = String(state.me?.external_ledger_consumer || "").trim().toLowerCase();
-  if (targetConsumer) {
-    return normalized.includes(targetConsumer);
-  }
-  const nonWs = normalized.filter((c) => c !== "household-workspaces");
-  return nonWs.length === 1;
+  return Boolean(acct?.account_id) && acct.external_ledger_eligible === true;
 }
 
 function externalLedgerUrl() {
@@ -1888,7 +1864,7 @@ export function renderSubaccountMonthGridHtml(
       const cls = thisMonth && ym > thisMonth ? "future" : "before";
       return `<span class="month-cell is-${cls}" aria-hidden="true"></span>`;
     }
-    const cssState = Object.hasOwn(TIMELINE_CELL_CLASS, rawState) ? TIMELINE_CELL_CLASS[rawState] : "gap";
+    const cssState = !p.not_posted && Object.hasOwn(TIMELINE_CELL_CLASS, rawState) ? TIMELINE_CELL_CLASS[rawState] : "gap";
     const onFile = Number(p.on_file_buckets || 0);
     const synci = Number(p.synci_buckets || 0);
     const total = Math.max(1, Number(p.total_buckets || row.bucket_count || 1));
@@ -1919,7 +1895,7 @@ export function renderSubaccountMonthGridHtml(
       else desc = "This month, still open";
       shown = hasActivity ? "·" : "";
     } else if (rawState === "verified_empty") {
-      desc = "Portal checked · nothing issued";
+      desc = p.not_posted ? "Portal checked · statement not posted" : "Portal checked · nothing issued";
     } else if (rawState === "waiting_for_confirmation") {
       desc = "Waiting for confirmation";
     } else if (rawState === "beyond_lookback") {
@@ -1956,8 +1932,11 @@ export function renderSubaccountMonthGridHtml(
     gapParts.push("On demand · no scheduled statements");
   } else if (missingNote) {
     gapParts.push(missingNote);
-  } else {
+  } else if (!Number(tlSum.not_posted_count || 0)) {
     gapParts.push("Every due slot has a statement or export");
+  }
+  if (!onDemand && Number(tlSum.not_posted_count || 0) > 0) {
+    gapParts.push(`${Number(tlSum.not_posted_count)} mo checked, statement not posted`);
   }
   if (!onDemand && Number(tlSum.waiting_for_confirmation_count || 0) > 0) {
     gapParts.push(`${Number(tlSum.waiting_for_confirmation_count)} mo need confirmation`);
@@ -2041,7 +2020,8 @@ export function renderMonthGridHtml(overview) {
       return `<span class="month-cell is-${cls}" aria-hidden="true"></span>`;
     }
     const rawState = thisMonth && ym === thisMonth ? "current" : String(p.state || "missing");
-    const cssState = Object.hasOwn(TIMELINE_CELL_CLASS, rawState) ? TIMELINE_CELL_CLASS[rawState] : "gap";
+    // A statement the bank has not posted looks like a gap, not like a quiet month.
+    const cssState = !p.not_posted && Object.hasOwn(TIMELINE_CELL_CLASS, rawState) ? TIMELINE_CELL_CLASS[rawState] : "gap";
     const count = Number(p.doc_count || 0);
     const synci = Number(p.synci_count || 0);
     const other = Number(p.other_count || 0);
@@ -2060,7 +2040,7 @@ export function renderMonthGridHtml(overview) {
       if (synci > 0) mtdParts.push(`${synci} Synci`);
       const mtdText = mtdParts.length ? ` (${mtdParts.join(" + ")})` : "";
       desc = `This month, still open${mtdText}${otherText}`;
-    } else if (rawState === "verified_empty") desc = `Portal checked · nothing issued${otherText}`;
+    } else if (rawState === "verified_empty") desc = `Portal checked · ${p.not_posted ? "statement not posted" : "nothing issued"}${otherText}`;
     else if (rawState === "waiting_for_confirmation") desc = `Waiting for confirmation${otherText}`;
     else if (rawState === "beyond_lookback") desc = `Beyond portal lookback${otherText}`;
     else if (rawState === "pending") desc = onDemand ? `No statement or export${otherText}` : `Not due yet${otherText}`;
@@ -2086,10 +2066,13 @@ export function renderMonthGridHtml(overview) {
     gapParts.push("On demand · no scheduled statements");
   } else if (missingNote) {
     gapParts.push(missingNote);
-  } else {
+  } else if (!Number(tlSum.not_posted_count || 0)) {
     gapParts.push("Every due month has a statement or export");
   }
   if (!onDemand) {
+    if (Number(tlSum.not_posted_count || 0) > 0) {
+      gapParts.push(`${Number(tlSum.not_posted_count)} mo checked, statement not posted`);
+    }
     if (Number(tlSum.waiting_for_confirmation_count || 0) > 0) {
       gapParts.push(`${Number(tlSum.waiting_for_confirmation_count)} mo need confirmation`);
     }
@@ -2134,6 +2117,7 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
   setAccountTrashCount(Number(data.counts?.[acctId] ?? docs.length));
   container.innerHTML = `
     <p class="acct-meta trash-note">Documents in Trash are hidden everywhere (search, coverage, MCP and downstream consumers) and are deleted forever ${esc(retention)} days after they were trashed. A later sync will not bring back the same file while it is here.</p>
+    ${docs.length > 1 && canEditLedger() ? `<div class="toolbar-row u-mb-10"><button type="button" class="btn btn-xs btn-danger" id="trash-empty-btn">Empty Trash</button></div>` : ""}
     <div class="table-scroll"><table class="coverage-table trash-table">
       <thead><tr><th>Document</th><th>Type</th><th>Period</th><th>Trashed</th><th>Deleted in</th><th></th></tr></thead>
       <tbody>
@@ -2173,6 +2157,29 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
       }
       await rerender();
     });
+  });
+  container.querySelector("#trash-empty-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    if (btn.dataset.confirming !== "1") {
+      btn.dataset.confirming = "1";
+      btn.textContent = `Confirm: delete all ${docs.length} forever`;
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await api("/api/trash/empty", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ledger_id: state.ledgerId, account_id: acctId }),
+      });
+      const kept = Object.keys(res.kept || {}).length;
+      showToast(`Deleted ${res.deleted} forever.${kept ? ` ${kept} kept because a closed bookkeeping month or another file needs ${kept === 1 ? "it" : "them"}.` : ""}`);
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`Empty Trash failed: ${err.message}`, "err");
+      return;
+    }
+    await rerender();
   });
   container.querySelectorAll("[data-trash-purge]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -2671,7 +2678,7 @@ export function renderCoverageRows(rows) {
       const cad = r.cadence || r.close_cadence || "monthly";
       const lag = r.lag_months ? ` (+${r.lag_months}m)` : "";
       const dueNote = r.next_due_on && st !== "closed" && st !== "on_demand"
-        ? `<div class="acct-meta">${(st === "due" || st === "missing") ? "Due" : "Next"} ${esc(r.next_due_on)}</div>`
+        ? `<div class="acct-meta">${(st === "due" || st === "missing") ? "Due" : "Next"} ${esc(r.next_due_on)}${r.due_reason === "not_posted" ? ` · checked ${esc(r.due_checked_on)}` : ""}</div>`
         : "";
       const through = r.evidence_through || "—";
       const docCount = Number(r.document_count ?? 0);
@@ -3304,7 +3311,10 @@ export async function loadActivity(seq = ++state.renderSeq) {
 }
 
 
-export async function runSearch(query) {
+const SEARCH_PAGE = 20;
+const SEARCH_MAX = 100;
+
+export async function runSearch(query, limit = SEARCH_PAGE) {
   const host = document.getElementById("cmd-results");
   if (!host) return;
   const reqLedger = String(state.ledgerId || "");
@@ -3335,7 +3345,7 @@ export async function runSearch(query) {
   const famQ = state.searchFamily ? `&family=${encodeURIComponent(state.searchFamily)}` : "";
   let data;
   try {
-    data = await api(`/api/search?q=${encodeURIComponent(q)}&${reqLedgerQ}${acctQ}${famQ}&limit=20`);
+    data = await api(`/api/search?q=${encodeURIComponent(q)}&${reqLedgerQ}${acctQ}${famQ}&limit=${limit}`);
   } catch (err) {
     if (isStaleSearch()) return;
     host.innerHTML = `<div class="loading">Search failed: ${esc(err.message)}</div>`;
@@ -3371,8 +3381,16 @@ export async function runSearch(query) {
       </a>`
     )
     .join("");
-  host.innerHTML = acctHtml + hitsHtml;
+  const moreHtml = !data.has_more
+    ? ""
+    : limit < SEARCH_MAX
+      ? `<div class="load-more-row"><button type="button" class="btn btn-xs" id="search-more-btn">Show more matches</button></div>`
+      : `<div class="acct-meta load-more-row">Only the best ${SEARCH_MAX} matches are shown. Add a word to narrow the search.</div>`;
+  const scrollTop = limit > SEARCH_PAGE ? host.scrollTop : 0;
+  host.innerHTML = acctHtml + hitsHtml + moreHtml;
+  host.scrollTop = scrollTop;
   state.cmdIdx = 0;
+  host.querySelector("#search-more-btn")?.addEventListener("click", () => runSearch(query, Math.min(limit + 40, SEARCH_MAX)));
   host.querySelectorAll("[data-jump-acct]").forEach((a) => {
     a.addEventListener("click", (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button === 1) return;

@@ -856,6 +856,9 @@ export function primaryAccountStatus(cov, docCount, coverageStatus = state.cover
     if (cov.status === "closed") {
       return { cls: "warn", label: "Closed · final statement due" };
     }
+    if (cov.due_reason === "not_posted") {
+      return { cls: "warn", label: duePeriod ? `Not posted yet ${duePeriod}` : "Not posted yet" };
+    }
     return { cls: "warn", label: duePeriod ? `Due ${duePeriod}` : "Due" };
   }
   const fh = cov.feed_health?.status;
@@ -1159,7 +1162,12 @@ export async function api(path, opts = {}) {
   let body = null;
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
-    body = await res.json().catch(() => null);
+    try {
+      body = await res.json();
+    } catch (err) {
+      // A cancelled or cut-off answer is not an empty one; only an error page may lack a readable body.
+      if (res.ok || err?.name === "AbortError") throw err;
+    }
   }
   if (!res.ok) {
     if (res.status === 401) {

@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import anyio
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Route
 
 from accounts_library import __version__
@@ -34,6 +34,8 @@ from accounts_library.decode_service import (
     list_decoder_registry_status,
     list_extractions_internal,
 )
+from accounts_library.decoded_view import MAX_ENTRIES, decode_statuses, decoded_document
+from accounts_library.export import export_zip
 from accounts_library.extractors import (
     PREVIEW_DEFAULT_ROWS,
     PREVIEW_MAX_ROWS,
@@ -64,7 +66,6 @@ from accounts_library.mcp_server import (
     get_identity_actor_header,
 )
 from accounts_library.models import (
-    ACL_REQUIRED_GROUP_SENTINEL,
     DEFAULT_ACCOUNT_CLASSES,
     DEFAULT_CHANNELS,
     DEFAULT_LEDGER_ID,
@@ -112,8 +113,6 @@ from accounts_library.store import (
     SynciTokenRevokedError,
     TrashRestoreConflictError,
     is_month_key,
-    normalize_consumer_name,
-    resolve_default_external_ledger_consumer,
     sanitize_fetch_options,
     sanitize_period_repair_history,
     validate_provenance_scalar,
@@ -1024,13 +1023,11 @@ def build_web_routes(
         ledger_id = str(request.path_params["ledger_id"]).strip().lower()
         try:
             state_data = await anyio.to_thread.run_sync(
-                lambda: store.get_ledger_household_connect(
+                lambda: store.get_workspace_connection(
                     ledger_id,
-                    consumer=WORKSPACES_CONSUMER,
                     actor=person,  # type: ignore[arg-type]
                     groups=groups,
                     require_groups=require_ledger_groups,
-                    require_owner=True,
                 )
             )
         except (KeyError, ValueError):
@@ -1046,7 +1043,6 @@ def build_web_routes(
         return _json(
             {
                 **state_data,
-                "can_manage": bool(state_data.get("can_manage")),
                 "external_ledger_url": ext_url,
             }
         )
@@ -1077,21 +1073,13 @@ def build_web_routes(
             account_id = None
 
         def _toggle() -> dict[str, Any]:
-            if account_id is not None:
-                return store.set_account_consumer_enabled(
-                    ledger_id,
-                    account_id,
-                    consumer=WORKSPACES_CONSUMER,
-                    enabled=raw_enabled,
-                    actor=person,  # type: ignore[arg-type]
-                    require_owner=True,
-                )
-            return store.set_ledger_consumer_enabled(
+            return store.set_workspace_connection(
                 ledger_id,
-                consumer=WORKSPACES_CONSUMER,
                 enabled=raw_enabled,
+                account_id=account_id,
                 actor=person,  # type: ignore[arg-type]
-                require_owner=True,
+                groups=groups,
+                require_groups=require_ledger_groups,
             )
 
         try:
@@ -1100,20 +1088,8 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         except PermissionError as exc:
             return _json({"error": "forbidden_ledger", "detail": str(exc)}, 403)
-        except PinnedDocumentError as exc:
-            return _json({"error": "pinned_by_consumer", "detail": str(exc)}, 409)
         except ValueError as exc:
             return _json({"error": str(exc) or "invalid_request"}, 400)
-
-        catalog_export_pending = False
-        try:
-            await anyio.to_thread.run_sync(store.export_catalog_yaml)
-        except Exception:
-            catalog_export_pending = True
-            log.warning(
-                "household-connect committed for ledger=%s but catalog YAML export failed; reconciliation needed",
-                ledger_id,
-            )
 
         raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
         ext_url = (
@@ -1124,9 +1100,7 @@ def build_web_routes(
         return _json(
             {
                 **state_data,
-                "can_manage": True,
                 "external_ledger_url": ext_url,
-                "catalog_export_pending": catalog_export_pending,
             }
         )
 
@@ -2179,31 +2153,9 @@ def build_web_routes(
             }
         )
         raw_ext_ledger = os.environ.get("AL_EXTERNAL_LEDGER_URL", "").strip()
-        raw_ext_consumer = os.environ.get("AL_EXTERNAL_LEDGER_CONSUMER", "").strip()
-        configured_ext_consumer = normalize_consumer_name(raw_ext_consumer) if raw_ext_consumer else ""
-        active_consumers = {
-            str(c).strip().lower()
-            for c in (active_ledger_info.get("consumers") or ())
-            if isinstance(c, str) and c.strip()
-        }
-        active_ledger_status = str(active_ledger_info.get("status") or "").strip().lower()
-        resolved_ext_consumer = ""
-        if ledger_id == DEFAULT_LEDGER_ID:
-            if active_consumers:
-                resolved_ext_consumer = resolve_default_external_ledger_consumer(
-                    active_consumers, configured_ext_consumer
-                )
-                ext_ledger_allowed = bool(resolved_ext_consumer)
-            else:
-                ext_ledger_allowed = not configured_ext_consumer
-        else:
-            ext_ledger_allowed = (
-                str(active_ledger_info.get("required_group") or "").strip() == ACL_REQUIRED_GROUP_SENTINEL
-                and active_ledger_status == "active"
-                and WORKSPACES_CONSUMER in active_consumers
-            )
-            if ext_ledger_allowed:
-                resolved_ext_consumer = WORKSPACES_CONSUMER
+        ext_ledger_allowed = ledger_id == DEFAULT_LEDGER_ID or await anyio.to_thread.run_sync(
+            store.is_workspace_connected, ledger_id
+        )
         external_ledger_url = (
             raw_ext_ledger
             if (raw_ext_ledger.startswith(("https://", "http://")) and ext_ledger_allowed)
@@ -2246,7 +2198,6 @@ def build_web_routes(
                 "person_labels": effective_labels,
                 "suite": suite_items,
                 "external_ledger_url": external_ledger_url,
-                "external_ledger_consumer": resolved_ext_consumer,
                 "oidc_enabled": browser_auth is not None,
             }
         )
@@ -3460,6 +3411,119 @@ def build_web_routes(
             )
         return _json({"status": "purged", "document_id": doc_id, "freed_bytes": res.get("freed_bytes", 0)})
 
+    async def _api_trash_empty(request: Request) -> Response:
+        """Delete forever everything in one account's Trash that this person may delete; report the rest."""
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        if not _origin_matches(request, browser_auth=browser_auth, public_url=public_url):
+            return _json({"error": "forbidden_origin"}, 403)
+        body = await _read_json_dict(request)
+        if isinstance(body, Response):
+            return body
+        ledger_id = str(body.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        account_id = body.get("account_id")
+        if not isinstance(account_id, str) or not account_id.strip():
+            return _json({"error": "invalid_request", "detail": "account_id is required"}, 400)
+        if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
+            return lerr
+        if aerr := await _require_writable_account(account_id.strip(), ledger_id, person):  # type: ignore[arg-type]
+            return aerr
+
+        def _empty() -> dict[str, Any]:
+            deleted = freed = 0
+            kept: dict[str, str] = {}
+            while True:
+                rows = store.list_trashed_documents(
+                    person,  # type: ignore[arg-type]
+                    ledger_id=ledger_id,
+                    account_id=account_id.strip(),
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                todo = [doc.document_id for doc, _ in rows if doc.document_id not in kept]
+                if not todo:
+                    return {"deleted": deleted, "freed_bytes": freed, "kept": kept}
+                for doc_id in todo:
+                    try:
+                        res = store.purge_trashed_document(
+                            person,  # type: ignore[arg-type]
+                            doc_id,
+                            ledger_id=ledger_id,
+                            authorize_actor_ledger=True,
+                            actor_groups=groups,
+                            require_ledger_groups=require_ledger_groups,
+                        )
+                    except PinnedDocumentError:
+                        kept[doc_id] = "pinned_by_consumer"
+                    except PermissionError as exc:
+                        if str(exc).startswith("forbidden_ledger:"):
+                            raise
+                        kept[doc_id] = "cannot_purge"
+                    except FileNotFoundError:
+                        kept[doc_id] = "not_found"
+                    else:
+                        deleted += 1
+                        freed += int(res["freed_bytes"])
+
+        try:
+            return _json(await anyio.to_thread.run_sync(_empty))
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+
+    async def _api_ledger_export(request: Request) -> Response:
+        """Every original this person can see in the workspace, as one streamed ZIP."""
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        ledger_id = str(request.path_params["ledger_id"]).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        access: dict[str, Any] = {
+            "ledger_id": ledger_id,
+            "viewer_groups": groups,
+            "require_ledger_groups": require_ledger_groups,
+        }
+
+        def _plan() -> tuple[list[DocumentRecord], dict[str, str], str]:
+            with store.read_snapshot():
+                docs: list[DocumentRecord] = []
+                while page := store.list_documents(person, **access, enforce_ledger_access=True, limit=1000, offset=len(docs)):  # type: ignore[arg-type]
+                    docs += page
+                accounts = store.list_accounts(person, **access, enforce_ledger_access=True)  # type: ignore[arg-type]
+                names = {str(a["account_id"]): str(a["display_name"]) for a in accounts}
+                info = store.assert_ledger_access_in_snapshot(
+                    person, ledger_id, groups, require_groups=require_ledger_groups  # type: ignore[arg-type]
+                )
+                return docs, names, str(info.get("display_name") or ledger_id)
+
+        def _read(document_id: str) -> bytes | None:
+            # Checked again per file: a long download must not outlive the person's access.
+            try:
+                loaded = store.get_document_raw(person, document_id, **access, enforce_ledger_access=True)  # type: ignore[arg-type]
+            except (PermissionError, KeyError, ValueError):
+                return None
+            return loaded[1] if loaded is not None else None
+
+        try:
+            docs, names, ledger_name = await anyio.to_thread.run_sync(_plan)
+        except (KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        now = datetime.now(UTC)
+        return StreamingResponse(
+            export_zip(docs, names, _read, ledger_name=ledger_name, exported_at=now.isoformat(timespec="seconds")),
+            media_type="application/zip",
+            headers={
+                **API_SECURITY_HEADERS,
+                "Content-Disposition": f'attachment; filename="accounts-library-{now:%Y-%m-%d}.zip"',
+            },
+        )
+
     async def _api_document_restore(request: Request) -> Response:
         person, groups, err = _require_actor(request)
         if err is not None:
@@ -4075,7 +4139,7 @@ def build_web_routes(
             if raw_leg and raw_leg.strip() and kwargs["account_id"]:
                 kwargs["leg_id"] = raw_leg
 
-            def _load_docs() -> tuple[list[Any], list[dict[str, str]], dict[str, str | None], list[dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
+            def _load_docs() -> tuple[list[Any], list[dict[str, str]], dict[str, str | None], list[dict[str, Any]], dict[str, dict[str, Any]], set[str], dict[str, str]]:
                 with store.read_snapshot():
                     docs = store.list_documents(
                         person,  # type: ignore[arg-type]
@@ -4094,9 +4158,10 @@ def build_web_routes(
                         [d.parent_document_id for d in docs if d.parent_document_id],
                         ledger_id=ledger_id,  # type: ignore[arg-type]
                     )
-                    return docs, tags, doc_tags, subs, placements, visible_parents
+                    states = decode_statuses(store, [d.source_sha256 for d in docs])
+                    return docs, tags, doc_tags, subs, placements, visible_parents, states
 
-            docs, acct_tags, doc_tags, acct_subs, placements, visible_parents = await anyio.to_thread.run_sync(_load_docs)
+            docs, acct_tags, doc_tags, acct_subs, placements, visible_parents, decode_states = await anyio.to_thread.run_sync(_load_docs)
         except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
         except PermissionError:
@@ -4104,6 +4169,7 @@ def build_web_routes(
         payload = []
         for d in docs:
             item = _doc_json(d, parent_visible=bool(d.parent_document_id and d.parent_document_id in visible_parents))
+            item["decode_status"] = decode_states.get(d.source_sha256)
             if kwargs["account_id"]:
                 p = placements.get(d.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}
                 sub_ids = list(p["subaccount_ids"])
@@ -4155,7 +4221,8 @@ def build_web_routes(
                     in store.visible_document_ids(person, [doc.parent_document_id], ledger_id=doc.ledger_id)  # type: ignore[arg-type]
                 )
                 english = section_english(store, person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-                return doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english
+                decode_state = decode_statuses(store, [doc.source_sha256]).get(doc.source_sha256)
+                return doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english, decode_state
 
         try:
             loaded = await anyio.to_thread.run_sync(_load)
@@ -4165,8 +4232,9 @@ def build_web_routes(
             return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english = loaded
+        doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english, decode_state = loaded
         doc_payload = _doc_json(doc, parent_visible=parent_visible)
+        doc_payload["decode_status"] = decode_state
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
         if acct_name:
             doc_payload["account_display_name"] = acct_name
@@ -4185,6 +4253,52 @@ def build_web_routes(
         }
         if english:
             payload["translation_label"] = TRANSLATION_LABEL
+        return _json(payload)
+
+    async def _api_document_extraction(request: Request) -> Response:
+        """What the file states, decoded. Access is exactly the document's own."""
+        person, groups, err = _require_actor(request)
+        if err is not None:
+            return err
+        qp = request.query_params
+        doc_id = request.path_params["document_id"]
+        ledger_id = (qp.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
+        if lerr := _authorize_local_ledger(person, ledger_id, groups):  # type: ignore[arg-type]
+            return lerr
+        offset = _parse_int_param(qp.get("offset"), 0, minimum=0)
+        if offset is None:
+            return _json({"error": "invalid_offset"}, 400)
+        limit = _parse_int_param(qp.get("limit"), MAX_ENTRIES, minimum=1, maximum=MAX_ENTRIES)
+        if limit is None:
+            return _json({"error": "invalid_limit"}, 400)
+
+        def _load() -> dict[str, Any] | None:
+            with store.read_snapshot():
+                doc = store.get_document(
+                    person,  # type: ignore[arg-type]
+                    doc_id,
+                    ledger_id=ledger_id,
+                    viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                    enforce_ledger_access=True,
+                )
+                if doc is None:
+                    return None
+                return decoded_document(
+                    store, doc, offset=offset, limit=limit, account_ref=qp.get("account_ref") or None
+                )
+
+        try:
+            payload = await anyio.to_thread.run_sync(_load)
+        except (CorruptedObjectError, SymlinkRejectedError) as exc:
+            log.error("CAS integrity/symlink failure for the extraction of %s: %s", doc_id, exc)
+            return _json({"error": "storage_integrity_error"}, 500)
+        except (FileNotFoundError, KeyError, ValueError):
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
+        if payload is None:
+            return _json({"error": "not_found"}, 404)
         return _json(payload)
 
     async def _api_document_raw(request: Request) -> Response:
@@ -4479,7 +4593,7 @@ def build_web_routes(
                 "provider": qp.get("provider") or None,
                 "artifact_family": qp.get("family") or None,
                 "exclude_synci": (qp.get("exclude_synci") or "").strip().lower() in ("1", "true", "yes"),
-                "limit": limit,
+                "limit": limit + 1,
                 "hide_archive_containers": True,
                 "highlight_start": "\x01",
                 "highlight_end": "\x02",
@@ -4498,7 +4612,7 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
-        return _json({"hits": [asdict(h) for h in hits]})
+        return _json({"hits": [asdict(h) for h in hits[:limit]], "has_more": len(hits) > limit})
 
     async def _api_events(request: Request) -> Response:
         person, groups, err = _require_actor(request)
@@ -5300,11 +5414,7 @@ def build_web_routes(
         if not issuer or not subject:
             return _json({"error": "invalid_request", "detail": "issuer and sub are required"}, 400)
         ledgers = await anyio.to_thread.run_sync(
-            lambda: store.list_owner_ledgers_for_consumer(
-                issuer=issuer,
-                subject=subject,
-                consumer=consumer,
-            )
+            lambda: store.list_workspace_owner_ledgers(issuer=issuer, subject=subject)
         )
         return _json({"consumer": consumer, "ledgers": ledgers})
 
@@ -5367,6 +5477,9 @@ def build_web_routes(
         consumer = (qp.get("consumer") or DEFAULT_CONSUMER).strip().lower()
         if not verify_internal_consumer_bearer(request.headers.get("authorization"), internal_consumer_tokens, consumer):
             return _json({"error": "unauthorized"}, 401)
+        if consumer == WORKSPACES_CONSUMER:
+            # Its access is the user's to withdraw at any time, so it may not hold documents in place.
+            return _json({"error": "forbidden_consumer"}, 403)
         body = await _read_json_dict(request)
         if isinstance(body, Response):
             return body
@@ -5543,9 +5656,12 @@ def build_web_routes(
         Route("/api/documents/{document_id}", _api_document_delete, methods=["DELETE"]),
         Route("/api/documents/{document_id}/restore", _api_document_restore, methods=["POST"]),
         Route("/api/trash", _api_trash, methods=["GET"]),
+        Route("/api/trash/empty", _api_trash_empty, methods=["POST"]),
+        Route("/api/ledgers/{ledger_id}/export", _api_ledger_export, methods=["GET"]),
         Route("/api/ocr/requeue", _api_ocr_requeue, methods=["POST"]),
         Route("/api/documents/{document_id}/raw", _api_document_raw, methods=["GET"]),
         Route("/api/documents/{document_id}/clean", _api_document_clean, methods=["GET"]),
+        Route("/api/documents/{document_id}/extraction", _api_document_extraction, methods=["GET"]),
         Route("/api/documents/{document_id}/preview", _api_document_preview, methods=["GET"]),
         Route("/api/documents/{document_id}/diff/{other_id}", _api_document_diff, methods=["GET"]),
         Route("/api/search", _api_search, methods=["GET"]),

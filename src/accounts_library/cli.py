@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -40,6 +41,7 @@ from accounts_library.pins import PinnedDocumentError
 from accounts_library.reading import reader_token as resolve_reader_token
 from accounts_library.reading import reader_url as resolve_reader_url
 from accounts_library.reading import reread_photos
+from accounts_library.storage_check import verify_library
 from accounts_library.store import LibraryStore, default_oidc_required_group
 from accounts_library.translation import TranslateConfig, TranslationLane, run_translation_loop
 from accounts_library.web_api import build_web_routes
@@ -749,6 +751,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Override active consumer pins with a recorded audit reason",
     )
 
+    p_gc = sub.add_parser("gc", help="Remove stored files nothing refers to any more (dry-run by default)")
+    p_gc.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+    p_gc.add_argument("--apply", action="store_true", help="Delete the files (default: only count them)")
+
+    p_verify = sub.add_parser("verify", help="Check a library or restored backup without writing to it")
+    p_verify.add_argument("--data-dir", default=os.environ.get("ACCOUNTS_LIBRARY_DATA_DIR", "./data"))
+    p_verify.add_argument("--check-hashes", action="store_true", help="Also read every file and compare its SHA-256")
+    p_verify.add_argument(
+        "--immutable", action="store_true", help="Open a snapshot on read-only storage (nothing else may have it open)"
+    )
+
     p_pins = sub.add_parser("pins", help="List active consumer document pins")
     p_pins.add_argument("--consumer", default=None, help="Filter by consumer name")
     p_pins.add_argument("--ref", default=None, help="Filter by pin reference")
@@ -846,6 +859,11 @@ def main(argv: list[str] | None = None) -> int:
         "--fts-only",
         action="store_true",
         help="Rebuild fts_chunks from stored sections without re-extracting CAS blobs",
+    )
+    p_reindex.add_argument(
+        "--truncated",
+        action="store_true",
+        help="Extract again only the documents whose text was cut at a size limit (PDFs go back to the queue)",
     )
 
     p_translate = sub.add_parser(
@@ -1100,6 +1118,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0 if missing_count == 0 else 1
+    if args.cmd == "gc":
+        print(json.dumps(LibraryStore(args.data_dir).gc_unreferenced_cas(dry_run=not args.apply), indent=2))
+        return 0
+    if args.cmd == "verify":
+        try:
+            report = verify_library(args.data_dir, immutable=args.immutable, check_hashes=args.check_hashes)
+        except (OSError, sqlite3.DatabaseError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
     if args.cmd == "delete-document":
         if args.force_pinned is not None and not args.force_pinned.strip():
             parser.error("--force-pinned requires a non-empty reason")
@@ -1194,6 +1223,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "reindex":
         store = LibraryStore(args.data_dir)
+        if args.truncated:
+            print(json.dumps(store.reread_truncated_documents(dry_run=args.dry_run), indent=2))
+            return 0
         summary = store.reindex_documents(
             artifact_family=args.artifact_family,
             account_id=args.account_id,

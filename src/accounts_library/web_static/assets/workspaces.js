@@ -554,6 +554,7 @@ function _renderNonOwnerModalBodyFromCachedData(body, targetLedgerId, openSeq, p
         </div>
         <div class="ws-list">${membersHtml}</div>
       </div>
+      ${_exportSectionHtml(data.ledger_id)}
       <div id="ws-delete-section-slot"></div>
       <div class="ws-section">
         <h4>Create new personal workspace</h4>
@@ -863,6 +864,14 @@ function _buildHouseholdConnectSectionHtml(hhConnect) {
                 .join("")}</div>`
             : ""}
         </div>`;
+}
+
+function _exportSectionHtml(ledgerId) {
+  return `<div class="ws-section">
+        <h4>Export</h4>
+        <p class="acct-meta">One ZIP with every original file you can see here, sorted by account, and a list of them (manifest.json). Trash is not included.</p>
+        <a class="btn btn-xs" id="ws-export-link" href="/api/ledgers/${encodeURIComponent(ledgerId)}/export" download>Download ZIP</a>
+      </div>`;
 }
 
 function _buildDeleteSectionHtml(targetLedgerId, canDeleteEligible, isEmpty) {
@@ -2317,6 +2326,7 @@ async function _renderWorkspaceModalBody(freshInvite = null, hhConnectOverride =
       </div>
       ${householdConnectSectionHtml}
       ${inviteSectionHtml}
+      ${_exportSectionHtml(targetLedgerId)}
       <div id="ws-delete-section-slot">${deleteSectionHtml}</div>
       <div class="ws-section">
         <h4>Create new personal workspace</h4>

@@ -22,7 +22,9 @@ from accounts_library.periods import (
     NON_PERIODIC_CADENCES,
     PERIOD_END_TOLERANCE_DAYS,
     PERIODIC_CADENCES,
+    document_months,
     due_on,
+    issues_regularly,
     iter_calendar_months,
     latest_due_period_end,
     month_end,
@@ -309,10 +311,10 @@ def document_evidence_class(
     role = str(doc.get("accounting_role") or "").strip().lower()
     if role == "skip":
         return "non_evidence"
-    if family in NON_EVIDENCE_FAMILIES:
-        return "non_evidence"
     if channel == "synci" or family == "synci_capture":
         return "synci"
+    if family in NON_EVIDENCE_FAMILIES:
+        return "non_evidence"
     if _doc_is_zip(doc):
         return "non_evidence"
 
@@ -633,6 +635,7 @@ class PeriodCell:
     other_count: int = 0
     families: tuple[str, ...] = ()
     missing_artifacts: tuple[str, ...] = ()
+    not_posted: bool = False  # checked without a document, although the account normally gets one
     proven: bool = False  # on file, and its decoded statements reconcile and join the previous period
 
     def to_dict(self) -> dict[str, Any]:
@@ -647,6 +650,8 @@ class PeriodCell:
             out["families"] = list(self.families)
         if self.missing_artifacts:
             out["missing_artifacts"] = list(self.missing_artifacts)
+        if self.not_posted:
+            out["not_posted"] = True
         if self.proven:
             out["proven"] = True
         return out
@@ -999,15 +1004,7 @@ def compute_period_coverage(
         p_label = str(d.get("period_label") or "").strip()
         yms: list[str] = []
         if p_end is not None:
-            if p_start is not None and p_start <= p_end:
-                span_days = (p_end - p_start).days
-                if span_days <= 35 and (p_start.year, p_start.month) != (p_end.year, p_end.month) and p_start.day > 1:
-                    if p_end <= ref_today:
-                        yms = [f"{p_end.year:04d}-{p_end.month:02d}"]
-                else:
-                    yms = [ym for ym, _ms, _me in iter_calendar_months(p_start, min(p_end, ref_today))]
-            elif p_end <= ref_today:
-                yms = [f"{p_end.year:04d}-{p_end.month:02d}"]
+            yms = document_months(p_start, p_end, until=ref_today)
         elif len(p_label) >= 7 and p_label[:4].isdigit() and p_label[4] == "-" and p_label[5:7].isdigit():
             if p_label[:7] <= this_ym:
                 yms = [p_label[:7]]
@@ -1236,6 +1233,23 @@ def compute_period_coverage(
                 missing_artifacts=tuple(missing_arts),
             )
         )
+
+    # A checked month without a document is quiet for some accounts and a late statement for others.
+    # A month the owner marked unavailable is settled either way.
+    marked = _extract_unavailable_marks(mark_list)
+    ended = str(account.get("status") or "").strip().lower() == "closed" or (
+        closed_on is not None and closed_on <= ref_today
+    )
+    cells = [
+        replace(c, not_posted=True)
+        if not ended
+        and c.state == PeriodState.VERIFIED_EMPTY
+        and c.period not in marked
+        and issues_regularly(doc_counts, month_end(int(c.period[:4]), int(c.period[5:7])), cadence)
+        else c
+        for c in cells
+    ]
+    summary["not_posted_count"] = sum(1 for c in cells if c.not_posted)
 
     return AccountCoverageTimeline(
         account_id=acct_id,
@@ -1470,15 +1484,7 @@ def compute_account_coverage_grid(
         p_label = str(d.get("period_label") or "").strip()
         yms: list[str] = []
         if p_end is not None:
-            if p_start is not None and p_start <= p_end:
-                span_days = (p_end - p_start).days
-                if span_days <= 35 and (p_start.year, p_start.month) != (p_end.year, p_end.month) and p_start.day > 1:
-                    if p_end <= ref_today:
-                        yms = [f"{p_end.year:04d}-{p_end.month:02d}"]
-                else:
-                    yms = [ym for ym, _ms, _me in iter_calendar_months(p_start, min(p_end, ref_today))]
-            elif p_end <= ref_today:
-                yms = [f"{p_end.year:04d}-{p_end.month:02d}"]
+            yms = document_months(p_start, p_end, until=ref_today)
         elif len(p_label) >= 7 and p_label[:4].isdigit() and p_label[4] == "-" and p_label[5:7].isdigit():
             if p_label[:7] <= base_tl.this_period:
                 yms = [p_label[:7]]
@@ -1546,6 +1552,8 @@ def compute_account_coverage_grid(
                 "doc_count": sum(c.doc_count for c in clist),
                 "synci_count": sum(c.synci_count for c in clist),
             }
+            if st == PeriodState.VERIFIED_EMPTY and any(c.not_posted for c in clist):
+                row_periods[ym]["not_posted"] = True
         grid_rows.append(
             {
                 "id": item["id"],
@@ -1591,6 +1599,7 @@ def compute_account_coverage_grid(
         **out.get("summary", {}),
         "missing_count": len(sub_missing_display),
         "waiting_for_confirmation_count": len(sub_waiting_yms),
+        "not_posted_count": len({c.period for stl in sub_tl_by_id.values() for c in stl.periods if c.not_posted}),
     }
     out["mode"] = "subaccounts"
     out["grouped"] = grouped

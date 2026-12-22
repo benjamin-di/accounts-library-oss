@@ -13,6 +13,7 @@ import re
 import time
 import uuid
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -26,7 +27,8 @@ from lxml import etree as lxml_etree
 from lxml import html as lxml_html
 from pypdf import PdfReader
 
-MAX_EXTRACTED_CHARS = 500_000
+# Search over ten 4 MB documents takes ~0.1 s, so these bound a runaway file, not a long statement.
+MAX_EXTRACTED_CHARS = 5_000_000
 MAX_PDF_FALLBACK_PAGES = 200
 MAX_ZIP_MEMBERS = 32
 MAX_XLSX_ENTRIES = 512
@@ -35,7 +37,7 @@ MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ZIP_DEPTH = 2
 MAX_SHEETS = 20
 MAX_COLS = 200
-MAX_ROWS = 5000
+MAX_ROWS = 100_000
 # Appended where a size cap cut extraction short; readers (MCP) flag such documents.
 TRUNCATION_MARKER = "[accounts-library: extraction limit reached; later content is not indexed]"
 PREVIEW_DEFAULT_ROWS = 250
@@ -146,6 +148,18 @@ def strip_truncation_marker(text: str) -> str:
     return text.replace(TRUNCATION_MARKER, "") if TRUNCATION_MARKER in text else text
 
 
+def _page_draws_images(page: Any) -> bool:
+    try:
+        resources = page.get("/Resources")
+        xobjects = resources.get_object().get("/XObject") if resources is not None else None
+        return any(
+            obj.get_object().get("/Subtype") in ("/Image", "/Form")
+            for obj in (xobjects.get_object().values() if xobjects is not None else ())
+        )
+    except Exception:
+        return True
+
+
 def extract_pdf_text_fallback(
     data: bytes,
     filename: str,
@@ -169,6 +183,7 @@ def extract_pdf_text_fallback(
         parts: list[ExtractedPart] = []
         remaining = budget
         cut = False
+        unread = False  # a page whose content this reader cannot see (a scan, a photo)
         for idx, page in enumerate(reader.pages):
             if idx >= page_cap:
                 cut = True
@@ -176,9 +191,11 @@ def extract_pdf_text_fallback(
             try:
                 raw_text = page.extract_text() or ""
             except Exception:
+                unread = True
                 continue
             cleaned = raw_text.strip()
             if not cleaned:
+                unread = unread or _page_draws_images(page)
                 continue
             if remaining <= 0:
                 cut = True
@@ -197,7 +214,7 @@ def extract_pdf_text_fallback(
             )
             if cut:
                 break
-        if cut and parts:
+        if (cut or unread) and parts:
             last = parts[-1]
             parts[-1] = ExtractedPart(
                 locator=last.locator, title=last.title, markdown=_mark_truncated(last.markdown), ocr_used=last.ocr_used
@@ -205,6 +222,11 @@ def extract_pdf_text_fallback(
         return parts
     except Exception:
         return []
+
+
+def _has_unread_columns(row: Sequence[Any]) -> bool:
+    """True when a row holds values past MAX_COLS, which no table keeps."""
+    return any(cell is not None and str(cell).strip() for cell in row[MAX_COLS:])
 
 
 def _clean_gfm_cell(value: str) -> str:
@@ -296,6 +318,7 @@ def _extract_csv(data: bytes, filename: str) -> list[ExtractedPart]:
         if idx >= MAX_ROWS:
             capped = True
             break
+        capped = capped or _has_unread_columns(row)
         cleaned = [cell.strip() for cell in row[:MAX_COLS]]
         if any(cleaned):
             rows.append(cleaned)
@@ -609,9 +632,11 @@ def _records_to_gfm(records: list[dict[str, str]], *, truncated: bool = False) -
     seen: set[str] = set()
     for rec in records[:MAX_ROWS]:
         for col in rec:
-            if col not in seen and len(columns) < MAX_COLS:
+            if col not in seen:
                 seen.add(col)
                 columns.append(col)
+    truncated = truncated or len(columns) > MAX_COLS
+    columns = columns[:MAX_COLS]
     rows = [[rec.get(col, "") for col in columns] for rec in records[:MAX_ROWS]]
     return format_gfm_table(columns, rows, truncated=truncated or len(records) > MAX_ROWS)
 
@@ -846,12 +871,15 @@ def _extract_html_table_rows_capped(data: bytes) -> tuple[list[list[str]], str, 
     doc = lxml_html.fromstring(data, parser=parser)
     rows: list[list[str]] = []
     all_rows = doc.xpath("//tr[not(.//table)]")
+    capped = len(all_rows) > MAX_ROWS
     for tr in all_rows[:MAX_ROWS]:
-        cells = [re.sub(r"\s+", " ", td.text_content()).strip() for td in tr.xpath("./th|./td")[:MAX_COLS]]
+        tds = tr.xpath("./th|./td")
+        capped = capped or _has_unread_columns([td.text_content() for td in tds])
+        cells = [re.sub(r"\s+", " ", td.text_content()).strip() for td in tds[:MAX_COLS]]
         if any(cells):
             rows.append(cells)
     fallback_text = _cap_text(re.sub(r"\s+", " ", doc.text_content()).strip()) if not rows else ""
-    return rows, fallback_text, len(all_rows) > MAX_ROWS
+    return rows, fallback_text, capped
 
 
 def _extract_html_table(data: bytes, filename: str) -> list[ExtractedPart]:
@@ -908,7 +936,7 @@ def _extract_xls(data: bytes, filename: str) -> list[ExtractedPart]:
             vals = [_format_xlrd_cell(sheet, book, r, c) for c in range(ncols)]
             if any(vals):
                 rows.append(vals)
-        capped = sheet.nrows > MAX_ROWS or (idx == MAX_SHEETS - 1 and book.nsheets > MAX_SHEETS)
+        capped = sheet.nrows > MAX_ROWS or sheet.ncols > MAX_COLS or (idx == MAX_SHEETS - 1 and book.nsheets > MAX_SHEETS)
         parts.append(
             ExtractedPart(
                 locator=f"sheet-{idx + 1}",
@@ -956,6 +984,7 @@ def _extract_xlsx(data: bytes, filename: str, *, _budget: list[int] | None = Non
                 if r_idx >= MAX_ROWS:
                     capped = True
                     break
+                capped = capped or _has_unread_columns(row)
                 vals = [_format_openpyxl_cell(v) for v in row[:MAX_COLS]]
                 if any(vals):
                     rows.append(vals)

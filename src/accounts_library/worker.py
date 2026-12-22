@@ -740,12 +740,7 @@ def build_staged_library(
                             "route_status": status,
                         },
                         ingest_run_id=run_id,
-                        allowed_consumers=(
-                            None
-                            if (status == "matched" or str(resolved.get("owner_scope") or "").strip().lower() != "ledger")
-                            else []
-                        ),
-                        fallback_consumers=list(resolved.get("consumers") or []) if status == "matched" else None,
+                        allowed_consumers=resolved["consumers"],
                         source_allowed_scopes=ledger.allowed_scopes,
                     )
                     if created:

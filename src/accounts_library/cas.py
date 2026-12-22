@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -76,7 +77,9 @@ class ContentAddressedStore:
         target = self.path_for(digest)
         shard_dir = target.parent
         self._assert_no_symlink_under_root(shard_dir)
-        shard_dir.mkdir(parents=True, exist_ok=True)
+        if not shard_dir.is_dir():
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            self._fsync_dir(self._objects_dir)
 
         try:
             st = os.lstat(target)
@@ -152,11 +155,11 @@ class ContentAddressedStore:
             for entry in shard.iterdir():
                 if entry.is_symlink():
                     raise SymlinkRejectedError(f"Symlink rejected in CAS: {entry}")
-                if entry.is_file() and _SHA256_RE.match(entry.name):
+                if entry.is_file() and _SHA256_RE.match(entry.name) and entry.name[:2] == shard.name:
                     digests.append(entry.name)
         return sorted(digests)
 
-    def delete_bytes(self, sha256: str, *, fsync_dir: bool = True) -> int:
+    def delete_bytes(self, sha256: str) -> int:
         """Delete an unreferenced CAS object by digest, returning freed bytes (0 if absent)."""
         if self._readonly:
             raise PermissionError("Cannot delete from a read-only ContentAddressedStore.")
@@ -169,8 +172,7 @@ class ContentAddressedStore:
             raise SymlinkRejectedError(f"CAS target is not a regular file: {target}")
         size = st.st_size
         target.unlink(missing_ok=True)
-        if fsync_dir:
-            self._fsync_dir(target.parent)
+        self._fsync_dir(target.parent)
         return size
 
     def total_bytes(self) -> int:
@@ -192,13 +194,15 @@ class ContentAddressedStore:
 
     @staticmethod
     def _fsync_dir(directory: Path) -> None:
+        """Make a rename or unlink in ``directory`` durable. A failing disk must fail the write."""
         try:
             dir_fd = os.open(directory, os.O_RDONLY)
-        except OSError:
-            return
+        except PermissionError:
+            return  # Windows cannot open a directory
         try:
             os.fsync(dir_fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):  # file systems without directory fsync
+                raise
         finally:
             os.close(dir_fd)

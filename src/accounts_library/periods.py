@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 
@@ -47,6 +48,88 @@ def iter_calendar_months(start: date, end: date) -> list[tuple[str, date, date]]
         else:
             cur_m += 1
     return out
+
+
+def document_months(period_start: date | None, period_end: date | None, *, until: date) -> list[str]:
+    """Months (``YYYY-MM``) a document counts for, up to ``until``.
+
+    A statement of one billing cycle that straddles two months counts for the month it closes in;
+    a longer export counts for every month it touches.
+    """
+    if period_end is None:
+        return []
+    if period_start is None or period_start > period_end:
+        return [f"{period_end:%Y-%m}"] if period_end <= until else []
+    one_cycle = (
+        (period_end - period_start).days <= 35
+        and (period_start.year, period_start.month) != (period_end.year, period_end.month)
+        and period_start.day > 1
+    )
+    if one_cycle:
+        return [f"{period_end:%Y-%m}"] if period_end <= until else []
+    return [ym for ym, _ms, _me in iter_calendar_months(period_start, min(period_end, until))]
+
+
+def document_closings(period_start: date | None, period_end: date | None, *, until: date) -> list[date]:
+    """The last day a document accounts for in each month of ``document_months``."""
+    if period_end is None:
+        return []
+    last = min(period_end, until)
+    return [
+        min(month_end(int(ym[:4]), int(ym[5:7])), last)
+        for ym in document_months(period_start, period_end, until=until)
+    ]
+
+
+# An account "normally issues" once it has this many earlier periods, most of them with a document.
+REGULAR_MIN_PERIODS = 3
+REGULAR_WINDOW = 8
+REGULAR_SHARE = 0.75
+# How much earlier than usual a period's last document may close and still be that period's statement.
+CLOSING_DAY_SLACK = 5
+
+
+def _days_before_period_ends(closings: Iterable[str], period_end: date, cadence: str) -> list[int | None]:
+    """For ``period_end`` and then the periods before it: days from the last closing to the period's end.
+
+    ``closings`` are ISO dates (or months). ``None`` marks a period without a document. Stops at the
+    first document and after ``REGULAR_WINDOW`` earlier periods.
+    """
+    held = sorted({str(c) for c in closings if c})
+    out: list[int | None] = []
+    if not held or cadence not in PERIODIC_CADENCES:
+        return out
+    pe = period_end
+    while len(out) <= REGULAR_WINDOW and (not out or f"{pe:%Y-%m}" >= held[0][:7]):
+        first, last = f"{period_start_for_end(pe, cadence):%Y-%m}", f"{pe:%Y-%m}"
+        inside = [c for c in held if first <= c[:7] <= last]
+        closed = parse_iso_date(inside[-1]) or pe if inside else None
+        out.append((pe - closed).days if closed is not None else None)
+        pe = prev_period_end(pe, cadence)
+    return out
+
+
+def issues_regularly(closings: Iterable[str], period_end: date, cadence: str) -> bool:
+    """True when the periods before ``period_end`` show that this account normally gets a document.
+
+    Looks at up to ``REGULAR_WINDOW`` periods, starting no earlier than the first document, so a new
+    account qualifies after ``REGULAR_MIN_PERIODS``. A quiet account does not, and neither does one
+    that has issued nothing for several periods.
+    """
+    earlier = _days_before_period_ends(closings, period_end, cadence)[1:]
+    held = sum(1 for days in earlier if days is not None)
+    return len(earlier) >= REGULAR_MIN_PERIODS and held >= REGULAR_SHARE * len(earlier)
+
+
+def closed_as_usual(closings: Iterable[str], period_end: date, cadence: str) -> bool:
+    """True when the period has a document that closes about when this account's documents normally do.
+
+    A card that closes on the 15th has its November statement on 15 November; an export up to
+    15 November does not complete the month for an account whose statements run to month end.
+    """
+    current, *earlier = _days_before_period_ends(closings, period_end, cadence) or [None]
+    usual = sorted(days for days in earlier if days is not None)
+    return current is not None and bool(usual) and current <= usual[len(usual) // 2] + CLOSING_DAY_SLACK
 
 
 def last_completed_period_end(as_of: date, cadence: str) -> date | None:

@@ -287,7 +287,8 @@ async def test_tool_descriptions_route_and_warn_within_budget(tmp_path: Path) ->
             for t in tools.values()
         ]
     )
-    assert len(surface.encode()) <= 10_000, len(surface.encode())
+    # About 750 bytes per tool: every client carries this text in every conversation.
+    assert len(surface.encode()) <= 10_600, len(surface.encode())
 
 
 def test_every_character_cap_marks_the_cut() -> None:

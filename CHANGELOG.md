@@ -2,6 +2,110 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.83.2] - 2026-12-22
+
+### Fixed
+
+- Cancelling a laptop or phone fetch that had already finished no longer records it as cancelled; it keeps its real result.
+- When the connection drops while a laptop or phone fetch is starting, the start is confirmed or repeated without running the fetch twice. This needs an up-to-date runner bridge; with an older one the start is reported as failed, as before.
+- A stored document with an unusual file name, such as `report (1).pdf`, no longer makes a laptop or phone fetch fail to start.
+- Cancelling waits up to 30 seconds for the fetch to stop, instead of reporting a failure after 5.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.83.1` (no schema change).
+
+## [4.83.1] - 2026-12-22
+
+### Fixed
+
+- The test that checks every handler states its access check now also runs in the public source, which leaves out some handlers. The program itself is unchanged.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.83.0` (tests only).
+
+## [4.83.0] - 2026-12-22
+
+### Changed
+
+- An account that normally gets a statement stays due when the portal was checked and the statement was not there yet. The overview says "Not posted yet" with the date of the check, and the month grid keeps the month marked after later statements arrive. A clean check still settles accounts that are often quiet, new or closed.
+- A successful automated feed no longer makes an account current while its usual statement is missing.
+
+### Added
+
+- `due_reason` (`not_posted`) and `due_checked_on` on coverage rows and requirements, in the web API and `library_coverage`. `/internal/coverage` is unchanged.
+
+### Fixed
+
+- A statement that closes about when the account's statements normally do settles its month, so a card closing on the 15th no longer needs a portal check to be up to date.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.82.1` (no schema change).
+
+## [4.82.1] - 2026-12-22
+
+### Fixed
+
+- The web app no longer treats a cancelled or cut-off answer as an empty one, which could briefly show a list or account as having nothing in it.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.82.0` (no schema change).
+
+## [4.82.0] - 2026-12-22
+
+### Changed
+
+- Text limits rise from 500,000 to 5 million characters and from 5,000 to 100,000 rows per table, so long statements and exports are searchable to the end.
+- The build now fails when a web or MCP handler calls the store without stating its access check.
+
+### Added
+
+- Bank and broker files get a **Decoded** tab: per account and currency whether opening balance + entries = closing balance, and the entries themselves. Document lists flag only files that do not add up or could not be decoded.
+- Agents get the same through `library_get_extraction`; `library_list_documents` reports `decode_status`. Account numbers and holder names are left out.
+- Export a workspace as one ZIP with every original you can see, sorted by account, plus `manifest.json` (Workspaces & Sharing → Export).
+- **Empty Trash** for an account, in two clicks. Documents a closed bookkeeping month still needs are kept and counted.
+- `accounts-library reindex --truncated` reads documents again that an older size limit cut short.
+
+### Upgrade
+
+- Action required: Optional: run `accounts-library reindex --truncated` once. A reverse proxy with a route allowlist needs `GET /api/documents/{id}/extraction`, `GET /api/ledgers/{id}/export` and `POST /api/trash/empty`.
+- Rollback: Compatible with `4.81.0` (no schema change).
+
+## [4.81.0] - 2026-12-22
+
+### Changed
+
+- Household Accounts sharing (`household-workspaces`) is now worked out when it is read, from the workspace's opt-in, its excluded accounts and what is currently shared. Nothing is copied onto accounts or documents, and the 30 SQLite triggers and 8 views of 4.80.0 are gone. They made every request about ten times slower.
+- `household-workspaces` can no longer pin documents (`POST /internal/pins` returns `403`), because its owner may withdraw access at any time.
+
+### Added
+
+- `accounts-library verify` checks a library or a restored backup without writing to it: database integrity, every needed file present, and with `--check-hashes` every file intact.
+- `accounts-library gc` counts stored files nothing uses any more; `gc --apply` removes them.
+- Search in the web app offers the remaining matches instead of stopping at 20 without saying so.
+
+### Fixed
+
+- A purge or clean-up that failed at the last moment (full disk, crash) could keep a document but lose its file. Files are now removed only after the change is committed.
+- A failed website, laptop or phone download shows its reason again instead of "Source sync failed.".
+- Links to the household bookkeeping app stay visible when the household workspace has more than one consumer.
+- Columns past the 200th, and scanned pages inside a text PDF read by the built-in reader, now mark the document as not fully indexed.
+- Permanently deleting a document also deletes its English translation, and a document purged while it is being decoded no longer leaves statement data behind.
+- The container image limits memory kept by idle threads (`MALLOC_ARENA_MAX=2`).
+- The 4.80.0 notes named a setting (`AL_CONSUMER_TOKENS_JSON`) and paths (`/internal/v1/owners/...`) that do not exist. Use a `household-workspaces:<token>` pair in `AL_INTERNAL_CONSUMER_TOKEN` and `/internal/ledgers/for-owner`, `/internal/accounts`, `/internal/bindings` and `/internal/v1/extractions`.
+
+### Upgrade
+
+- Action required: Only if a workspace was connected to Household Accounts on 4.80.0: its owner connects it again. No other setting changes.
+- Rollback: Compatible with `4.79.2` and `4.80.0`; both open the upgraded library and share nothing with `household-workspaces`.
+
 ## [4.80.0] - 2026-12-21
 
 ### Added

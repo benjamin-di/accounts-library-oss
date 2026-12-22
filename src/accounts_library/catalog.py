@@ -303,19 +303,7 @@ class LedgerSpec(BaseModel):
     @field_validator("consumers")
     @classmethod
     def _validate_consumers(cls, v: list[str]) -> list[str]:
-        out: list[str] = []
-        seen: set[str] = set()
-        for c in v:
-            if isinstance(c, str) and "\x00" in c:
-                raise ValueError("Consumer name must not contain NUL characters.")
-            cleaned = (c or "").strip()
-            if not cleaned:
-                continue
-            lc = cleaned.lower()
-            if lc not in seen:
-                seen.add(lc)
-                out.append(cleaned)
-        return out
+        return list(dict.fromkeys(c.strip() for c in v if c and c.strip()))
 
     @field_validator("status")
     @classmethod
@@ -355,7 +343,6 @@ class AccountSpec(BaseModel):
     provider: str = ""
     fetch_options: dict[str, str] = Field(default_factory=dict)
     consumers: list[str] = Field(default_factory=list)
-    excluded_consumers: list[str] = Field(default_factory=list)
     routing_rules: list[RoutingRule] = Field(default_factory=list)
 
     @field_validator("account_id")
@@ -469,27 +456,7 @@ class AccountSpec(BaseModel):
     @field_validator("consumers")
     @classmethod
     def _validate_consumers(cls, v: list[str]) -> list[str]:
-        out: list[str] = []
-        seen: set[str] = set()
-        for c in v:
-            if isinstance(c, str) and "\x00" in c:
-                raise ValueError("Consumer name must not contain NUL characters.")
-            cleaned = (c or "").strip()
-            if not cleaned:
-                continue
-            lc = cleaned.lower()
-            if lc not in seen:
-                seen.add(lc)
-                out.append(cleaned)
-        return out
-
-    @field_validator("excluded_consumers")
-    @classmethod
-    def _validate_excluded_consumers(cls, v: list[str]) -> list[str]:
-        for c in v:
-            if isinstance(c, str) and "\x00" in c:
-                raise ValueError("Consumer name must not contain NUL characters.")
-        return list(dict.fromkeys(c.strip().lower() for c in v if c and c.strip()))
+        return list(dict.fromkeys(c.strip() for c in v if c and c.strip()))
 
     @field_validator("fetch_options")
     @classmethod
@@ -550,16 +517,10 @@ class AccountsCatalog:
         version: int,
         ledgers: dict[str, LedgerSpec],
         accounts: dict[str, AccountSpec],
-        explicit_account_consumers: bool = False,
-        ledger_excluded_consumers: dict[tuple[str, str], tuple[str, ...]] | None = None,
     ) -> None:
         self.version = version
         self.ledgers = ledgers
         self.accounts = accounts
-        self.explicit_account_consumers = explicit_account_consumers
-        self.ledger_excluded_consumers: dict[tuple[str, str], tuple[str, ...]] = dict(
-            ledger_excluded_consumers or {}
-        )
 
     def get_ledger(self, ledger_id: str) -> LedgerSpec | None:
         return self.ledgers.get(ledger_id.strip().lower())
@@ -568,37 +529,10 @@ class AccountsCatalog:
         return self.accounts.get(account_id.strip())
 
     def effective_consumers(self, account: AccountSpec) -> tuple[str, ...]:
-        excluded = {str(c).strip().lower() for c in account.excluded_consumers if str(c).strip()}
         ledger = self.ledgers[account.ledger_id]
-        ledger_map = {
-            str(c).strip().lower(): str(c).strip()
-            for c in ledger.consumers
-            if isinstance(c, str) and str(c).strip()
-        }
-        if self.explicit_account_consumers:
-            raw = tuple(account.consumers)
-        else:
-            if "consumers" in account.model_fields_set:
-                if account.consumers:
-                    raw = tuple(account.consumers)
-                else:
-                    # Preserve legacy `consumers: []` inheritance for non-workspace consumers in
-                    # hand-written declarative catalogs, while keeping `household-workspaces` opt-in.
-                    raw = tuple(c for c in ledger.consumers if str(c).strip().lower() != "household-workspaces")
-            else:
-                raw = tuple(ledger.consumers)
-        out: list[str] = []
-        seen_lc: set[str] = set()
-        for c in raw:
-            cleaned = str(c).strip()
-            if not cleaned:
-                continue
-            lc = cleaned.lower()
-            if lc in excluded or lc in seen_lc:
-                continue
-            seen_lc.add(lc)
-            out.append(ledger_map.get(lc, cleaned))
-        return tuple(out)
+        if account.consumers:
+            return tuple(account.consumers)
+        return tuple(ledger.consumers)
 
     def match_file(
         self,
@@ -755,12 +689,7 @@ def quarantine_account_id(
     return f"{prefix}:{clean_slug}"
 
 
-def load_catalog_data(
-    raw: Any,
-    *,
-    explicit_account_consumers: bool = False,
-    ledger_excluded_consumers: dict[tuple[str, str], tuple[str, ...]] | None = None,
-) -> AccountsCatalog:
+def load_catalog_data(raw: Any) -> AccountsCatalog:
     """Validate and construct an `AccountsCatalog` from parsed YAML/JSON data."""
     if not isinstance(raw, dict):
         raise CatalogValidationError("Catalog root must be a YAML/JSON mapping.")
@@ -821,30 +750,12 @@ def load_catalog_data(
                 f"Account {acct.account_id!r} owner_scope={acct.owner_scope!r} is not in "
                 f"ledger {ledger.ledger_id!r} allowed_scopes={ledger.allowed_scopes!r}."
             )
-        ledger_consumer_map = {
-            c.strip().lower(): c.strip()
-            for c in ledger.consumers
-            if c and c.strip()
-        }
-        disallowed_consumers = [c for c in acct.consumers if c.strip().lower() not in ledger_consumer_map]
+        disallowed_consumers = [c for c in acct.consumers if c not in ledger.consumers]
         if disallowed_consumers:
             raise CatalogValidationError(
                 f"Account {acct.account_id!r} declares consumers {disallowed_consumers!r} "
                 f"not allowed by ledger {ledger.ledger_id!r} ({ledger.consumers!r})."
             )
-        if acct.consumers:
-            canonical_consumers: list[str] = []
-            seen_acct_lc: set[str] = set()
-            for c in acct.consumers:
-                lc = c.strip().lower()
-                if lc not in seen_acct_lc:
-                    seen_acct_lc.add(lc)
-                    canonical_consumers.append(ledger_consumer_map[lc])
-            if canonical_consumers != acct.consumers:
-                orig_fields = set(acct.model_fields_set)
-                acct = acct.model_copy(update={"consumers": canonical_consumers})
-                acct.model_fields_set.clear()
-                acct.model_fields_set.update(orig_fields)
         for rule in acct.routing_rules:
             if rule.owner_scope is not None and rule.owner_scope not in ledger.allowed_scopes:
                 raise CatalogValidationError(
@@ -853,154 +764,16 @@ def load_catalog_data(
                 )
         accounts[acct.account_id] = acct
 
-    return AccountsCatalog(
-        version=version,
-        ledgers=ledgers,
-        accounts=accounts,
-        explicit_account_consumers=explicit_account_consumers,
-        ledger_excluded_consumers=ledger_excluded_consumers,
-    )
-
-
-_SIDECAR_HEADER_RE = re.compile(
-    r"^#\s*CONSUMER-EXCLUSIONS-SIDECAR:\s*(\S+)\s+sha256=([0-9a-f]{64})\s*$"
-)
-
-
-def _extract_sidecar_ref(text: str) -> tuple[str, str] | None:
-    """Return ``(filename, sha256)`` from leading YAML comment headers, or None if absent."""
-    ref: tuple[str, str] | None = None
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if not stripped.startswith("#"):
-            break
-        if stripped.startswith("# CONSUMER-EXCLUSIONS-SIDECAR:"):
-            if ref is not None:
-                raise CatalogValidationError("Duplicate CONSUMER-EXCLUSIONS-SIDECAR header in catalog.")
-            m = _SIDECAR_HEADER_RE.match(stripped)
-            if m is None:
-                raise CatalogValidationError(
-                    "Malformed CONSUMER-EXCLUSIONS-SIDECAR header in catalog."
-                )
-            fname, sha = m.group(1), m.group(2)
-            if (
-                "/" in fname
-                or "\\" in fname
-                or fname in (".", "..")
-                or Path(fname).name != fname
-            ):
-                raise CatalogValidationError(
-                    f"Invalid consumer exclusions sidecar filename in catalog header: {fname!r}"
-                )
-            ref = (fname, sha)
-    return ref
+    return AccountsCatalog(version=version, ledgers=ledgers, accounts=accounts)
 
 
 def load_catalog(path: Path | str) -> AccountsCatalog:
     """Load and validate a declarative YAML or JSON accounts-index catalog from disk."""
-    import hashlib as _hashlib
-    import json as _json
-
     p = Path(path)
     if not p.is_file():
         raise CatalogValidationError(f"Catalog file not found: {p}")
-    text = p.read_text(encoding="utf-8")
-    is_db_export = text.startswith("# AUTO-GENERATED FROM library.db\n")
-    sidecar_ref = _extract_sidecar_ref(text)
     try:
-        raw = yaml.safe_load(text)
+        raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise CatalogValidationError(f"Failed to parse catalog YAML/JSON {p}: {exc}") from exc
-    if sidecar_ref is not None:
-        fname, expected_sha = sidecar_ref
-        exclusions_path = p.with_name(fname)
-        if not exclusions_path.is_file():
-            raise CatalogValidationError(
-                f"Referenced consumer exclusions sidecar not found: {exclusions_path}"
-            )
-        try:
-            ex_bytes = exclusions_path.read_bytes()
-        except OSError as exc:
-            raise CatalogValidationError(
-                f"Failed to read consumer exclusions sidecar {exclusions_path}: {exc}"
-            ) from exc
-        actual_sha = _hashlib.sha256(ex_bytes).hexdigest()
-        if actual_sha != expected_sha:
-            raise CatalogValidationError(
-                f"Consumer exclusions sidecar integrity mismatch for {exclusions_path}: "
-                f"expected sha256={expected_sha}, got {actual_sha}"
-            )
-        try:
-            ex_doc = _json.loads(ex_bytes.decode("utf-8"))
-        except Exception as exc:
-            raise CatalogValidationError(
-                f"Failed to parse consumer exclusions sidecar {exclusions_path}: {exc}"
-            ) from exc
-        ex_map = ex_doc.get("excluded_consumers") if isinstance(ex_doc, dict) else None
-        if not isinstance(ex_map, dict):
-            raise CatalogValidationError(
-                f"Consumer exclusions sidecar {exclusions_path} must contain an 'excluded_consumers' mapping."
-            )
-        for raw_aid, cons_list in ex_map.items():
-            if not isinstance(cons_list, list):
-                raise CatalogValidationError(
-                    f"Consumer exclusions sidecar {exclusions_path} has malformed account entry {raw_aid!r}."
-                )
-            for c in cons_list:
-                if isinstance(c, str) and "\x00" in c:
-                    raise CatalogValidationError(
-                        f"Consumer exclusions sidecar {exclusions_path} contains NUL character in consumer name."
-                    )
-        ledger_excluded: dict[tuple[str, str], tuple[str, ...]] = {}
-        raw_ledger_ex = ex_doc.get("ledger_excluded_consumers") if isinstance(ex_doc, dict) else None
-        if raw_ledger_ex is not None:
-            if not isinstance(raw_ledger_ex, dict):
-                raise CatalogValidationError(
-                    f"Consumer exclusions sidecar {exclusions_path} field 'ledger_excluded_consumers' must be a mapping."
-                )
-            for raw_lid, acct_map in raw_ledger_ex.items():
-                clean_lid = str(raw_lid or "").strip().lower()
-                if not clean_lid or not isinstance(acct_map, dict):
-                    raise CatalogValidationError(
-                        f"Consumer exclusions sidecar {exclusions_path} has malformed ledger entry {raw_lid!r}."
-                    )
-                for raw_aid, cons_list in acct_map.items():
-                    clean_aid = str(raw_aid or "").strip()
-                    if not clean_aid or not isinstance(cons_list, list):
-                        raise CatalogValidationError(
-                            f"Consumer exclusions sidecar {exclusions_path} has malformed account entry {raw_aid!r}."
-                        )
-                    for c in cons_list:
-                        if isinstance(c, str) and "\x00" in c:
-                            raise CatalogValidationError(
-                                f"Consumer exclusions sidecar {exclusions_path} contains NUL character in consumer name."
-                            )
-                    cleaned_cons = tuple(
-                        sorted(
-                            {
-                                str(c).strip().lower()
-                                for c in cons_list
-                                if isinstance(c, str) and str(c).strip()
-                            }
-                        )
-                    )
-                    if cleaned_cons:
-                        ledger_excluded[(clean_lid, clean_aid)] = cleaned_cons
-        if isinstance(raw, dict) and isinstance(raw.get("accounts"), list):
-            for entry in raw["accounts"]:
-                if not isinstance(entry, dict) or "excluded_consumers" in entry:
-                    continue
-                aid = str(entry.get("account_id") or "").strip()
-                elid = str(entry.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
-                if aid and aid in ex_map:
-                    entry["excluded_consumers"] = ex_map[aid]
-                elif aid and (elid, aid) in ledger_excluded:
-                    entry["excluded_consumers"] = list(ledger_excluded[(elid, aid)])
-        return load_catalog_data(
-            raw,
-            explicit_account_consumers=is_db_export,
-            ledger_excluded_consumers=ledger_excluded,
-        )
-    return load_catalog_data(raw, explicit_account_consumers=is_db_export)
+    return load_catalog_data(raw)

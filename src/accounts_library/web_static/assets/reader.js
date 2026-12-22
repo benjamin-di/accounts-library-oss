@@ -36,6 +36,7 @@ import {
   PHONE_LAYOUT_QUERY,
   scrollHost,
 } from "./core.js";
+import { hasDecodedView, loadDecodedView } from "./decoded.js";
 
 function _csvEscapeCell(v) {
   const s = String(v ?? "");
@@ -883,7 +884,8 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
     else if (hasStructuredPreview) defaultMode = "preview";
   }
 
-  const canToggle = (isPdf || isImage || hasStructuredPreview) && (sections.length > 0 || hasClean);
+  const hasDecoded = !isArchivePage && hasDecodedView(doc.decode_status);
+  const canToggle = (isPdf || isImage || hasStructuredPreview) && (sections.length > 0 || hasClean || hasDecoded);
   const previewTabLabel = isPdf ? "Original PDF" : isImage ? "Original Image" : isSpreadsheet ? "Spreadsheet" : "JSON Preview";
   const textTabLabel = reading ? "Transcription" : isImage ? "OCR Text" : "Extracted Text";
   const previewModeKey = isPdf ? "pdf" : isImage ? "image" : "preview";
@@ -933,6 +935,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         ${canToggle ? `<div class="reader-mode-toggle" role="group" aria-label="Document view mode">
           ${hasClean ? `<button type="button" class="${defaultMode === "clean" ? "active" : ""}" data-reader-mode="clean">Clean copy</button>` : ""}
           <button type="button" class="${defaultMode === previewModeKey ? "active" : ""}" data-reader-mode="${previewModeKey}">${previewTabLabel}</button>
+          ${hasDecoded ? `<button type="button" data-reader-mode="decoded">Decoded</button>` : ""}
           <button type="button" class="${defaultMode === "text" ? "active" : ""}" data-reader-mode="text">${textTabLabel}</button>
         </div>` : ""}
         ${canEditLedger() ? `<button type="button" class="btn btn-xs" id="move-doc-btn">Move / Reclassify</button>` : ""}
@@ -954,10 +957,33 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         ${isImage ? `<div id="reader-image-view" class="${defaultMode === "image" ? "" : "hidden"}">${imageStageHtml}</div>` : ""}
         ${isPdf ? `<div id="reader-pdf-view" class="${defaultMode === "pdf" ? "" : "hidden"}"><iframe class="pdf-frame" ${defaultMode === "pdf" ? `src="${esc(rawUrl)}"` : `data-src="${esc(rawUrl)}"`} title="${esc(doc.filename)}"></iframe></div>` : ""}
         ${hasStructuredPreview ? `<div id="reader-preview-view" class="${defaultMode === "preview" ? "" : "hidden"}"><div class="loading">Loading preview…</div></div>` : ""}
+        ${hasDecoded ? `<div id="reader-decoded-view" class="hidden"><div class="loading">Loading figures…</div></div>` : ""}
         <div id="reader-text-view" class="${defaultMode === "text" ? "" : "hidden"}">${reading && sections.length ? `<div class="acct-meta">${esc(reading.extraction || "Model transcription; verify against the preserved original.")}</div>` : ""}${bodyHtml}</div>
         <div id="diff-drawer" class="diff-drawer hidden"></div>
       </article>
     </div>`;
+
+  let decodedLoaded = false;
+  async function ensureDecodedLoaded() {
+    const host = document.getElementById("reader-decoded-view");
+    if (!host || decodedLoaded) return;
+    decodedLoaded = true;
+    try {
+      await loadDecodedView(host, docId, { seq });
+    } catch (err) {
+      if (seq !== state.renderSeq) return;
+      decodedLoaded = false;
+      if (
+        isExplicitLedgerDenialError(err) &&
+        state.ledgerId === targetLedgerId &&
+        typeof hooks.handleWorkspaceAccessDenied === "function"
+      ) {
+        await hooks.handleWorkspaceAccessDenied(targetLedgerId, err);
+        return;
+      }
+      host.innerHTML = `<div class="loading">Could not load the figures (${esc(err.message)}). Select Decoded again to retry.</div>`;
+    }
+  }
 
   let previewLoaded = false;
   async function ensureStructuredPreviewLoaded() {
@@ -1080,6 +1106,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         imgView?.classList.toggle("hidden", mode !== "image");
         cleanView?.classList.toggle("hidden", mode !== "clean");
         previewView?.classList.toggle("hidden", mode !== "preview");
+        document.getElementById("reader-decoded-view")?.classList.toggle("hidden", mode !== "decoded");
 
         const showOutline = hasOutlineSections && mode === "text";
         outlineEl?.classList.toggle("hidden", !showOutline);
@@ -1090,6 +1117,8 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
           if (frame && !frame.getAttribute("src")) frame.setAttribute("src", frame.dataset.src || "");
         } else if (mode === "preview") {
           ensureStructuredPreviewLoaded();
+        } else if (mode === "decoded") {
+          ensureDecodedLoaded();
         }
       });
     });
