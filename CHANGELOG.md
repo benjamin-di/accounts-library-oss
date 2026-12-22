@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.84.2] - 2026-12-23
+
+### Fixed
+
+- A sign-in that was not finished when the server restarts ends at once instead of holding a sign-in window. A fetch that is already running continues and is picked up after the restart, also while the bank asks for a second confirmation.
+- Trying again while all sign-in windows are taken no longer uses up the link.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.84.1`.
+
 ## [4.84.1] - 2026-12-23
 
 ### Fixed
