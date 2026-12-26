@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.0] - 2026-12-27
+
+### Changed
+
+- **Breaking:** `POST /api/trash/empty` requires the `snapshot_id` returned by the account-scoped `GET /api/trash`. Older requests with only an account and ledger are refused.
+- Empty Trash confirms the full account count across pages and keeps protected documents. If the confirmed contents change, the server refuses the request and asks for a fresh confirmation.
+
+### Upgrade
+
+- Action required: Upgrade the server and web interface together. Reload cached clients. Update integrations to read the account trash snapshot and include its confirmation when requesting permanent deletion.
+- Rollback: Compatible with 4.86.0 storage. Disable bulk deletion before reverting the server and clients together to 4.86.0. That release can delete documents outside the displayed count. Recover permanently deleted files only from a verified backup.
+
 ## [4.86.0] - 2026-12-27
 
 ### Changed

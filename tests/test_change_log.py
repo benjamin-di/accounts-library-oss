@@ -297,7 +297,8 @@ def test_no_sequence_of_changes_names_anything_the_reader_cannot_see(env: Log, s
         op = rnd.choices(list(ops), list(ops.values()))[0]
         aid, home = rnd.choice(accounts)
         target = next(iter(rows(f"SELECT * FROM accounts WHERE account_id = '{aid}'")), None)
-        doc = existing[rnd.choice(sorted(existing))] if existing else None
+        # Upload titles include the unique step number. Sorting random UUIDs changes the trace even with a fixed seed.
+        doc = rnd.choice(sorted(existing.values(), key=lambda row: row["title"])) if existing else None
         who = rnd.choice(ledgers[doc["ledger_id"] if doc else home])
         try:
             if op == "account":

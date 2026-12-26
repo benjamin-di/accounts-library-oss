@@ -2119,11 +2119,18 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
   const data = await api(`/api/trash?${ledgerParam()}&account_id=${encodeURIComponent(acctId)}`);
   if (seq !== state.renderSeq) return;
   const docs = data.documents || [];
+  const totalCount = Number(data.total_count ?? data.counts?.[acctId] ?? docs.length);
+  const snapshotId = typeof data.snapshot_id === "string" ? data.snapshot_id : "";
   const retention = Number(data.retention_days || 30);
-  setAccountTrashCount(Number(data.counts?.[acctId] ?? docs.length));
+  setAccountTrashCount(totalCount);
+  const pageNote = totalCount > docs.length
+    ? ` Showing the newest ${docs.length} of ${totalCount} trashed documents.`
+    : "";
   container.innerHTML = `
-    <p class="acct-meta trash-note">Documents in Trash are hidden everywhere (search, coverage, MCP and downstream consumers) and are deleted forever ${esc(retention)} days after they were trashed. A later sync will not bring back the same file while it is here.</p>
-    ${docs.length > 1 && canEditLedger() ? `<div class="toolbar-row u-mb-10"><button type="button" class="btn btn-xs btn-danger" id="trash-empty-btn">Empty Trash</button></div>` : ""}
+    <p class="acct-meta trash-note">Documents in Trash are hidden everywhere (search, coverage, MCP and downstream consumers) and are deleted forever ${esc(retention)} days after they were trashed. A later sync will not bring back the same file while it is here.${esc(pageNote)}</p>
+    ${totalCount > 1 && canEditLedger() && snapshotId
+      ? `<div class="toolbar-row u-mb-10"><button type="button" class="btn btn-xs btn-danger" id="trash-empty-btn">Empty Trash</button><span id="trash-empty-hint" class="acct-meta hidden"></span></div>`
+      : ""}
     <div class="table-scroll"><table class="coverage-table trash-table">
       <thead><tr><th>Document</th><th>Type</th><th>Period</th><th>Trashed</th><th>Deleted in</th><th></th></tr></thead>
       <tbody>
@@ -2166,9 +2173,14 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
   });
   container.querySelector("#trash-empty-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
+    const hint = container.querySelector("#trash-empty-hint");
     if (btn.dataset.confirming !== "1") {
       btn.dataset.confirming = "1";
-      btn.textContent = `Confirm: delete all ${docs.length} forever`;
+      btn.textContent = `Delete up to ${totalCount} documents forever`;
+      if (hint) {
+        hint.textContent = "Documents needed by a closed bookkeeping month or another file will stay in Trash, as will those with unclear deletion history.";
+        hint.classList.remove("hidden");
+      }
       return;
     }
     btn.disabled = true;
@@ -2176,12 +2188,28 @@ export async function renderAccountTrashSubpane(container, acctId, seq = state.r
       const res = await api("/api/trash/empty", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ledger_id: state.ledgerId, account_id: acctId }),
+        body: JSON.stringify({ ledger_id: state.ledgerId, account_id: acctId, snapshot_id: snapshotId }),
       });
       const kept = Object.keys(res.kept || {}).length;
-      showToast(`Deleted ${res.deleted} forever.${kept ? ` ${kept} kept because a closed bookkeeping month or another file needs ${kept === 1 ? "it" : "them"}.` : ""}`);
+      showToast(`Deleted ${res.deleted} forever.${kept ? ` ${kept} kept in Trash.` : ""}`);
     } catch (err) {
+      if (err.status === 409 || err.status === 428) {
+        await rerender();
+        showToast(
+          err.status === 409
+            ? "Trash changed before deletion. Refreshed — please confirm again."
+            : "Confirmation required. Refreshed — please confirm again.",
+          "warn",
+        );
+        return;
+      }
       btn.disabled = false;
+      btn.dataset.confirming = "0";
+      btn.textContent = "Empty Trash";
+      if (hint) {
+        hint.textContent = "";
+        hint.classList.add("hidden");
+      }
       showToast(`Empty Trash failed: ${err.message}`, "err");
       return;
     }

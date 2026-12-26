@@ -112,6 +112,7 @@ from accounts_library.store import (
     RuleConflictError,
     SynciTokenRevokedError,
     TrashRestoreConflictError,
+    TrashSnapshotMismatchError,
     is_month_key,
     sanitize_fetch_options,
     sanitize_period_repair_history,
@@ -3368,10 +3369,20 @@ def build_web_routes(
             return _json({"error": "forbidden_account"}, 403)
         return None
 
-    async def _trashed_for_write(person: str, doc_id: str, ledger_id: str) -> Response | None:
-        found = await anyio.to_thread.run_sync(
-            lambda: store.get_trashed_document(person, doc_id, ledger_id=ledger_id)
-        )
+    async def _trashed_for_write(
+        person: str, doc_id: str, ledger_id: str, groups: tuple[str, ...] | None
+    ) -> Response | None:
+        try:
+            found = await anyio.to_thread.run_sync(
+                lambda: store.get_trashed_document(
+                    person, doc_id, ledger_id=ledger_id, viewer_groups=groups,
+                    require_ledger_groups=require_ledger_groups,
+                )
+            )
+        except ValueError:
+            return _json({"error": "not_found"}, 404)
+        except PermissionError:
+            return _json({"error": "forbidden_ledger"}, 403)
         if found is None:
             active = await anyio.to_thread.run_sync(
                 lambda: store.get_document(person, doc_id, ledger_id=ledger_id)
@@ -3384,7 +3395,7 @@ def build_web_routes(
     async def _purge_trashed(
         person: str, doc_id: str, ledger_id: str, *, groups: tuple[str, ...] | None = None
     ) -> Response:
-        if ferr := await _trashed_for_write(person, doc_id, ledger_id):
+        if ferr := await _trashed_for_write(person, doc_id, ledger_id, groups):
             return ferr
         try:
             res = await anyio.to_thread.run_sync(
@@ -3415,7 +3426,7 @@ def build_web_routes(
         return _json({"status": "purged", "document_id": doc_id, "freed_bytes": res.get("freed_bytes", 0)})
 
     async def _api_trash_empty(request: Request) -> Response:
-        """Delete forever everything in one account's Trash that this person may delete; report the rest."""
+        """Delete forever the confirmed Trash snapshot for one account; report any kept items."""
         person, groups, err = _require_actor(request)
         if err is not None:
             return err
@@ -3432,50 +3443,44 @@ def build_web_routes(
             return lerr
         if aerr := await _require_writable_account(account_id.strip(), ledger_id, person):  # type: ignore[arg-type]
             return aerr
+        snapshot_id = body.get("snapshot_id")
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            return _json(
+                {
+                    "error": "confirmation_required",
+                    "detail": "Refresh Trash and confirm the current items before emptying.",
+                },
+                428,
+            )
 
         def _empty() -> dict[str, Any]:
-            deleted = freed = 0
-            kept: dict[str, str] = {}
-            while True:
-                rows = store.list_trashed_documents(
-                    person,  # type: ignore[arg-type]
-                    ledger_id=ledger_id,
-                    account_id=account_id.strip(),
-                    viewer_groups=groups,
-                    require_ledger_groups=require_ledger_groups,
-                    enforce_ledger_access=True,
-                )
-                todo = [doc.document_id for doc, _ in rows if doc.document_id not in kept]
-                if not todo:
-                    return {"deleted": deleted, "freed_bytes": freed, "kept": kept}
-                for doc_id in todo:
-                    try:
-                        res = store.purge_trashed_document(
-                            person,  # type: ignore[arg-type]
-                            doc_id,
-                            ledger_id=ledger_id,
-                            authorize_actor_ledger=True,
-                            actor_groups=groups,
-                            require_ledger_groups=require_ledger_groups,
-                        )
-                    except PinnedDocumentError:
-                        kept[doc_id] = "pinned_by_consumer"
-                    except PermissionError as exc:
-                        if str(exc).startswith("forbidden_ledger:"):
-                            raise
-                        kept[doc_id] = "cannot_purge"
-                    except FileNotFoundError:
-                        kept[doc_id] = "not_found"
-                    else:
-                        deleted += 1
-                        freed += int(res["freed_bytes"])
+            return store.empty_account_trash(
+                person,  # type: ignore[arg-type]
+                account_id.strip(),
+                snapshot_id=snapshot_id.strip(),
+                ledger_id=ledger_id,
+                actor_groups=groups,
+                require_ledger_groups=require_ledger_groups,
+            )
 
         try:
             return _json(await anyio.to_thread.run_sync(_empty))
-        except (KeyError, ValueError):
+        except TrashSnapshotMismatchError as exc:
+            return _json(
+                {
+                    "error": "trash_snapshot_changed",
+                    "detail": "Trash changed since you loaded it. Refresh and confirm again.",
+                    "snapshot_id": exc.current_snapshot_id,
+                    "total_count": exc.current_count,
+                },
+                409,
+            )
+        except KeyError:
             return _json({"error": "not_found"}, 404)
-        except PermissionError:
-            return _json({"error": "forbidden_ledger"}, 403)
+        except PermissionError as exc:
+            if str(exc).startswith("forbidden_ledger:"):
+                return _json({"error": "forbidden_ledger"}, 403)
+            raise
 
     async def _api_ledger_export(request: Request) -> Response:
         """Every original this person can see in the workspace, as one streamed ZIP."""
@@ -3537,7 +3542,7 @@ def build_web_routes(
         ledger_id = (request.query_params.get("ledger_id") or DEFAULT_LEDGER_ID).strip().lower()
         if lerr := _authorize_local_ledger(person, ledger_id, groups, min_role="editor"):  # type: ignore[arg-type]
             return lerr
-        if ferr := await _trashed_for_write(person, doc_id, ledger_id):  # type: ignore[arg-type]
+        if ferr := await _trashed_for_write(person, doc_id, ledger_id, groups):  # type: ignore[arg-type]
             return ferr
         try:
             restored = await anyio.to_thread.run_sync(
@@ -3585,7 +3590,9 @@ def build_web_routes(
             return lerr
         account_id = (request.query_params.get("account_id") or "").strip() or None
 
-        def _load_trash() -> tuple[list[tuple[DocumentRecord, dict[str, Any]]], set[str], dict[str, int]]:
+        def _load_trash() -> tuple[
+            list[tuple[DocumentRecord, dict[str, Any]]], set[str], dict[str, int], dict[str, Any] | None
+        ]:
             with store.read_snapshot():
                 rows = store.list_trashed_documents(
                     person,  # type: ignore[arg-type]
@@ -3600,20 +3607,38 @@ def build_web_routes(
                     [doc.parent_document_id for doc, _ in rows if doc.parent_document_id],
                     ledger_id=ledger_id,  # type: ignore[arg-type]
                 )
-                counts = store.count_trashed_documents(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-                return rows, visible_parents, counts
+                counts = store.count_trashed_documents(
+                    person, ledger_id=ledger_id, viewer_groups=groups,  # type: ignore[arg-type]
+                    require_ledger_groups=require_ledger_groups,
+                )
+                snapshot = (
+                    store.trash_account_snapshot(
+                        person,  # type: ignore[arg-type]
+                        account_id,
+                        ledger_id=ledger_id,
+                        viewer_groups=groups,
+                        require_ledger_groups=require_ledger_groups,
+                        enforce_ledger_access=True,
+                    )
+                    if account_id is not None
+                    else None
+                )
+                return rows, visible_parents, counts, snapshot
 
         try:
-            rows, visible_parents, counts = await anyio.to_thread.run_sync(_load_trash)
+            rows, visible_parents, counts, snapshot = await anyio.to_thread.run_sync(_load_trash)
         except (KeyError, ValueError):
             return _json({"error": "not_found"}, 404)
         except PermissionError:
             return _json({"error": "forbidden_ledger"}, 403)
+        total_count = int(snapshot["total_count"]) if snapshot is not None else sum(counts.values())
         return _json(
             {
                 "ledger_id": ledger_id,
                 "retention_days": TRASH_RETENTION_DAYS,
                 "counts": counts,
+                "total_count": total_count,
+                "snapshot_id": snapshot["snapshot_id"] if snapshot is not None else None,
                 "documents": [
                     {**_doc_json(doc, parent_visible=bool(doc.parent_document_id and doc.parent_document_id in visible_parents)), **meta}
                     for doc, meta in rows

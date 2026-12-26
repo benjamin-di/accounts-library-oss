@@ -155,6 +155,15 @@ class TrashRestoreConflictError(ValueError):
         self.document_id = document_id
 
 
+class TrashSnapshotMismatchError(ValueError):
+    """Raised when an account's Trash membership changed after the caller's confirmation snapshot."""
+
+    def __init__(self, *, current_snapshot_id: str, current_count: int) -> None:
+        super().__init__("Trash changed since it was loaded; refresh and confirm again.")
+        self.current_snapshot_id = current_snapshot_id
+        self.current_count = current_count
+
+
 class LedgerNotEmptyError(ValueError):
     """Raised when attempting to delete a workspace/ledger that still contains accounts or documents."""
 
@@ -4503,11 +4512,12 @@ class LibraryStore:
                     SELECT d.* {_LIVE_TRASH_FROM_SQL}
                       AND b.ledger_id = ? AND b.source_sha256 = ?
                       AND ((b.account_id = ? AND b.owner_scope = ?) OR ? LIKE 'unmapped:%')
-                      AND (b.owner_scope = 'ledger' OR (b.owner_scope = 'private' AND b.uploaded_by = ?))
+                      AND {self._binding_scope_sql('b')}
+                      AND (? OR {self._trash_account_scope_sql()})
                     ORDER BY (b.account_id = ?) DESC, t.trashed_at DESC
                     LIMIT 1
                     """,
-                    (lid, sha256, account_id, scope, account_id.lower(), uploader, account_id),
+                    (lid, sha256, account_id, scope, account_id.lower(), uploader, is_system, uploader, account_id),
                 ).fetchone()
                 if trashed is not None:
                     if channel.strip().lower() == "upload" and not is_system and parent_document_id is None:
@@ -6560,7 +6570,8 @@ class LibraryStore:
                     who,
                 ),
             )
-            change_log.record_document(conn, action="trashed", actor=who, now=now, document=row)
+            if not change_log.record_document(conn, action="trashed", actor=who, now=now, document=row):
+                raise PermissionError("Cannot identify this trash occurrence.")
         return {"trashed": True, "document_id": document_id, **self._trash_meta(now, who)}
 
     @staticmethod
@@ -6576,6 +6587,36 @@ class LibraryStore:
             ).fetchone()[0]
         )
 
+    @classmethod
+    def _trash_account_scope_sql(cls) -> str:
+        """The binding's current account must still exist in this ledger and admit the viewer."""
+        return (
+            "EXISTS (SELECT 1 FROM accounts a "
+            "WHERE a.ledger_id = b.ledger_id AND a.account_id = b.account_id "
+            f"AND {cls._acct_scope_sql('a')})"
+        )
+
+    @classmethod
+    def _visible_trash_from_sql(cls) -> str:
+        # Bind (ledger, viewer, viewer). Retention uses the unfiltered live set, even for orphan rows.
+        return (
+            f"{_LIVE_TRASH_FROM_SQL} AND b.ledger_id = ? AND {cls._binding_scope_sql('b')} "
+            f"AND {cls._trash_account_scope_sql()}"
+        )
+
+    def _require_trash_account_conn(
+        self, conn: sqlite3.Connection, who: str, lid: str, account_id: str
+    ) -> sqlite3.Row:
+        # An empty visible account needs a confirmation too. A hidden account must never get one.
+        row = conn.execute(
+            f"""SELECT a.account_id, a.owner_scope, a.owner_person, a.created_by FROM accounts a
+                WHERE a.ledger_id = ? AND a.account_id = ? AND {self._acct_scope_sql('a')}""",
+            (lid, account_id, who),
+        ).fetchone()
+        if row is None:
+            raise KeyError(account_id)
+        return row
+
     def _live_trash_row_conn(
         self, conn: sqlite3.Connection, who: str, document_id: str, lid: str
     ) -> sqlite3.Row | None:
@@ -6584,11 +6625,11 @@ class LibraryStore:
             SELECT d.*, t.binding_id AS trash_binding_id, t.trashed_at, t.trashed_by,
                    b.account_id AS trash_account_id, b.owner_scope AS trash_owner_scope,
                    b.uploaded_by AS trash_uploaded_by
-            {_LIVE_TRASH_FROM_SQL}
-              AND t.document_id = ? AND b.ledger_id = ? AND {self._binding_scope_sql('b')}
+            {self._visible_trash_from_sql()}
+              AND t.document_id = ?
             LIMIT 1
             """,
-            (document_id, lid, who),
+            (lid, who, who, document_id),
         ).fetchone()
 
     def get_trashed_document(
@@ -6597,11 +6638,16 @@ class LibraryStore:
         document_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
     ) -> tuple[DocumentRecord, dict[str, Any]] | None:
         """Return a caller-visible trashed document and its Trash metadata (account_id is the trashed binding's)."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            self._assert_ledger_access_conn(
+                conn, lid, who, viewer_groups, require_ledger_groups=require_ledger_groups,
+            )
             row = self._live_trash_row_conn(conn, who, document_id, lid)
         if row is None:
             return None
@@ -6618,15 +6664,15 @@ class LibraryStore:
         limit: int = 200,
         viewer_groups: Iterable[str] | None = None,
         require_ledger_groups: bool = False,
-        enforce_ledger_access: bool = False,
+        enforce_ledger_access: bool = True,
     ) -> list[tuple[DocumentRecord, dict[str, Any]]]:
         """List the caller-visible documents currently in Trash, most recently trashed first."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        clauses = ["b.ledger_id = ?", self._binding_scope_sql("b")]
-        params: list[Any] = [lid, who]
-        if account_id:
-            clauses.append("b.account_id = ?")
+        account_filter = ""
+        params: list[Any] = [lid, who, who]
+        if account_id is not None:
+            account_filter = "AND b.account_id = ?"
             params.append(account_id)
         params.append(max(1, min(int(limit), 1000)))
         now = datetime.now(tz=UTC)
@@ -6640,11 +6686,12 @@ class LibraryStore:
                     require_ledger_groups=require_ledger_groups,
                     min_role="viewer",
                 )
+            if account_id is not None:
+                self._require_trash_account_conn(conn, who, lid, account_id)
             rows = conn.execute(
                 f"""
                 SELECT d.*, t.trashed_at, t.trashed_by
-                {_LIVE_TRASH_FROM_SQL}
-                  AND {' AND '.join(clauses)}
+                {self._visible_trash_from_sql()} {account_filter}
                 ORDER BY t.trashed_at DESC, d.document_id
                 LIMIT ?
                 """,
@@ -6655,21 +6702,182 @@ class LibraryStore:
             for r in rows
         ]
 
-    def count_trashed_documents(self, person: str, *, ledger_id: str = DEFAULT_LEDGER_ID) -> dict[str, int]:
+    def count_trashed_documents(
+        self,
+        person: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+    ) -> dict[str, int]:
         """Return caller-visible Trash counts per account."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
-        with self._read_conn() as conn:
+        with self.read_snapshot() as conn:
+            self._assert_ledger_access_conn(
+                conn, lid, who, viewer_groups, require_ledger_groups=require_ledger_groups,
+            )
             rows = conn.execute(
                 f"""
                 SELECT b.account_id AS account_id, COUNT(*) AS n
-                {_LIVE_TRASH_FROM_SQL}
-                  AND b.ledger_id = ? AND {self._binding_scope_sql('b')}
+                {self._visible_trash_from_sql()}
                 GROUP BY b.account_id
                 """,
-                (lid, who),
+                (lid, who, who),
             ).fetchall()
         return {str(r["account_id"]): int(r["n"]) for r in rows}
+
+    def _account_trash_snapshot_conn(
+        self,
+        conn: sqlite3.Connection,
+        who: str,
+        lid: str,
+        account: sqlite3.Row,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Compute the full sorted caller-visible live Trash membership and opaque snapshot ID for one account."""
+        rows = conn.execute(
+            f"""
+            SELECT d.document_id,
+                   t.binding_id,
+                   t.source_sha256,
+                   b.owner_scope,
+                   b.uploaded_by,
+                   t.trashed_at,
+                   t.trashed_by,
+                   b.updated_at AS binding_updated_at,
+                   (
+                       SELECT MAX(c.id) FROM change_log c
+                       WHERE c.document_id = t.document_id
+                         AND c.ledger_id = b.ledger_id
+                         AND c.action = 'trashed'
+                   ) AS trash_event_id,
+                   (
+                       SELECT MAX(c.id) FROM change_log c
+                       WHERE c.document_id = t.document_id
+                         AND c.ledger_id = b.ledger_id
+                         AND c.action = 'restored'
+                   ) AS restore_event_id
+            {self._visible_trash_from_sql()} AND b.account_id = ?
+            ORDER BY d.document_id ASC
+            """,
+            (lid, who, who, account["account_id"]),
+        ).fetchall()
+        entries: list[dict[str, Any]] = []
+        digest_items: list[list[Any]] = []
+        for r in rows:
+            trash_ev = int(r["trash_event_id"]) if r["trash_event_id"] is not None else None
+            restore_ev = int(r["restore_event_id"]) if r["restore_event_id"] is not None else None
+            ambiguous = restore_ev is not None and (trash_ev is None or restore_ev > trash_ev)
+            doc_id = str(r["document_id"])
+            entries.append({"document_id": doc_id, "ambiguous": ambiguous})
+            digest_items.append(
+                [
+                    doc_id,
+                    str(r["binding_id"]),
+                    str(r["source_sha256"]),
+                    str(r["owner_scope"]),
+                    str(r["uploaded_by"]),
+                    str(r["trashed_at"]),
+                    str(r["trashed_by"]),
+                    str(r["binding_updated_at"]),
+                    trash_ev,
+                    restore_ev,
+                ]
+            )
+        payload = json.dumps(
+            {
+                "v": 1, "actor": who, "ledger_id": lid, "account_id": account["account_id"],
+                "account_scope": account["owner_scope"], "items": digest_items,
+            },
+            separators=(",", ":"),
+            sort_keys=False,
+        )
+        snapshot_id = f"trash-v1:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
+        return entries, snapshot_id
+
+    def trash_account_snapshot(
+        self,
+        person: str,
+        account_id: str,
+        *,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        viewer_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = False,
+        enforce_ledger_access: bool = True,
+    ) -> dict[str, Any]:
+        """Return full visible count and opaque confirmation snapshot for one account's Trash."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        acct_id = account_id.strip()
+        with self.read_snapshot() as conn:
+            if enforce_ledger_access or viewer_groups is not None or require_ledger_groups:
+                self._assert_ledger_access_conn(
+                    conn,
+                    lid,
+                    who,
+                    viewer_groups,
+                    require_ledger_groups=require_ledger_groups,
+                    min_role="viewer",
+                )
+            account = self._require_trash_account_conn(conn, who, lid, acct_id)
+            entries, snapshot_id = self._account_trash_snapshot_conn(conn, who, lid, account)
+        return {"total_count": len(entries), "snapshot_id": snapshot_id}
+
+    def empty_account_trash(
+        self,
+        person: str,
+        account_id: str,
+        *,
+        snapshot_id: str,
+        ledger_id: str = DEFAULT_LEDGER_ID,
+        actor_groups: Iterable[str] | None = None,
+        require_ledger_groups: bool = True,
+    ) -> dict[str, Any]:
+        """Permanently delete exactly the confirmed account Trash set in one immediate write transaction."""
+        who = _normalize_person(person)
+        lid = ledger_id.strip().lower()
+        acct_id = account_id.strip()
+        deleted = 0
+        kept: dict[str, str] = {}
+        released_shas: set[str] = set()
+        with self._tx() as conn:
+            self._require_ledger_editor_conn(
+                conn, who, lid, actor_groups=actor_groups, require_groups=require_ledger_groups,
+            )
+            account = self._require_trash_account_conn(conn, who, lid, acct_id)
+            self._require_account_writable_conn(account, who)
+            entries, current_snapshot_id = self._account_trash_snapshot_conn(conn, who, lid, account)
+            if not isinstance(snapshot_id, str) or snapshot_id != current_snapshot_id:
+                raise TrashSnapshotMismatchError(
+                    current_snapshot_id=current_snapshot_id,
+                    current_count=len(entries),
+                )
+
+            for entry in entries:
+                doc_id = entry["document_id"]
+                if entry["ambiguous"]:
+                    kept[doc_id] = "ambiguous_trash_state"
+                    continue
+                if self._active_children_conn(conn, doc_id) > 0:
+                    kept[doc_id] = "cannot_purge"
+                    continue
+                # A pin guard can reject a deletion after rows have changed.
+                # Only this expected refusal is local to one document.
+                conn.execute("SAVEPOINT purge_item")
+                try:
+                    result = self._purge_document_conn(conn, doc_id, actor=who)
+                except PinnedDocumentError:
+                    conn.execute("ROLLBACK TO purge_item")
+                    kept[doc_id] = "pinned_by_consumer"
+                else:
+                    if not result["purged"]:
+                        raise RuntimeError("Confirmed document disappeared inside the write transaction")
+                    deleted += 1
+                    released_shas.update(result["released"])
+                conn.execute("RELEASE purge_item")
+
+        _files, freed = self._unlink_unreferenced(released_shas)
+        return {"deleted": deleted, "freed_bytes": freed, "kept": kept}
 
     def restore_document(
         self,

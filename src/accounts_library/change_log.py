@@ -47,18 +47,19 @@ def record(
     subject: str = "",
     detail: str = "",
     visible_to: str = "",
-) -> None:
+) -> int:
     """Add an entry in the transaction that makes the change. ``visible_to`` "" means the whole workspace.
 
     ``subject`` is a person, or the name of a document that is gone; a document that exists is named when read.
     """
-    conn.execute(
+    cur = conn.execute(
         """
         INSERT INTO change_log(ledger_id, at, actor, action, account_id, document_id, subject, detail, visible_to)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (ledger_id, now, actor, action, account_id, document_id, subject, detail, visible_to),
     )
+    return int(cur.lastrowid or 0)
 
 
 def _audience(conn: sqlite3.Connection, document: Any) -> str | None:
@@ -82,15 +83,16 @@ def _audience(conn: sqlite3.Connection, document: Any) -> str | None:
     return None if len(readers) > 1 else next(iter(readers), "")
 
 
-def record_document(conn: sqlite3.Connection, *, action: str, actor: str, now: str, document: Any) -> None:
+def record_document(conn: sqlite3.Connection, *, action: str, actor: str, now: str, document: Any) -> int | None:
     """An entry about one document, for whoever can see it at this moment."""
     audience = _audience(conn, document)
     if audience is not None:
-        record(
+        return record(
             conn, ledger_id=document["ledger_id"], actor=actor, action=action, now=now, account_id=document["account_id"],
             document_id=document["document_id"],
             subject=str(document["title"] or document["filename"]) if action == "deleted" else "", visible_to=audience,
         )
+    return None
 
 
 def merged(conn: sqlite3.Connection, document_id: str, into: str) -> None:

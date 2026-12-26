@@ -138,8 +138,13 @@ def test_export_keeps_one_file_in_memory_at_a_time() -> None:
     assert len(chunks) == 6 and max(map(len, chunks)) < 1_010_000
 
 
-def _empty(env: Env, user: dict[str, str], account: str):
-    return env.client.post("/api/trash/empty", headers=user, json={"ledger_id": "financial", "account_id": account})
+def _empty(env: Env, user: dict[str, str], account: str, *, confirm: bool = True):
+    payload: dict[str, object] = {"ledger_id": "financial", "account_id": account}
+    if confirm and user and account:
+        listing = env.client.get(f"/api/trash?ledger_id=financial&account_id={account}", headers=user)
+        if listing.status_code == 200 and listing.json().get("snapshot_id"):
+            payload["snapshot_id"] = listing.json()["snapshot_id"]
+    return env.client.post("/api/trash/empty", headers=user, json=payload)
 
 
 def test_empty_trash_clears_one_account_and_nothing_else(env: Env) -> None:
@@ -177,3 +182,50 @@ def test_empty_trash_is_refused_for_others(env: Env) -> None:
     assert _empty(env, {}, "hers").status_code == 401
     assert _empty(env, ALICE, "").status_code == 400
     assert env.store.cas.has(doc.source_sha256)
+
+
+@pytest.mark.parametrize("account", ["hers", "missing"])
+def test_hidden_and_missing_trash_accounts_are_indistinguishable(env: Env, account: str) -> None:
+    res = env.client.get(f"/api/trash?account_id={account}", headers=BOB)
+    assert res.status_code == 404 and res.json() == {"error": "not_found"}
+    with pytest.raises(KeyError):
+        env.store.list_trashed_documents("bob", account_id=account)
+    with pytest.raises(KeyError):
+        env.store.trash_account_snapshot("bob", account)
+
+
+@pytest.mark.parametrize("scope", ["private", "restricted"])
+def test_trash_follows_current_account_even_with_a_shared_binding(env: Env, scope: str) -> None:
+    doc = env.add("shared", "hidden")
+    env.store.trash_document("alice", doc.document_id)
+    before = env.client.get("/api/trash?account_id=shared", headers=BOB).json()
+    assert before["total_count"] == 1
+    env.store.upsert_account(
+        account_id="shared", institution="Bank", display_name="Shared", owner_scope=scope,
+        owner_person="alice" if scope == "private" else "", created_by="alice", channel="upload",
+    )
+    scoped = env.client.get("/api/trash?account_id=shared", headers=BOB)
+    assert scoped.status_code == 404 and scoped.json() == {"error": "not_found"}
+    all_trash = env.client.get("/api/trash", headers=BOB).json()
+    assert all_trash["counts"] == {} and all_trash["total_count"] == 0 and all_trash["documents"] == []
+    assert env.store.get_trashed_document("bob", doc.document_id) is None
+    assert env.store.list_trashed_documents("bob") == []
+    assert env.store.count_trashed_documents("bob") == {}
+    with pytest.raises(KeyError):
+        env.store.list_trashed_documents("bob", account_id="shared")
+    with pytest.raises(KeyError):
+        env.store.trash_account_snapshot("bob", "shared")
+    for media in ("raw", "preview", "clean"):
+        assert env.client.get(f"/api/documents/{doc.document_id}/{media}", headers=BOB).status_code == 404
+    for operation in (env.store.restore_document, env.store.purge_trashed_document):
+        with pytest.raises(FileNotFoundError):
+            operation("bob", doc.document_id)
+    denied = env.client.post(
+        "/api/trash/empty", headers=BOB, json={"account_id": "shared", "snapshot_id": before["snapshot_id"]},
+    )
+    assert denied.status_code == 404
+    assert env.store.cas.has(doc.source_sha256)
+    if scope == "private":
+        assert env.store.trash_account_snapshot("alice", "shared")["total_count"] == 1
+    else:
+        assert env.store.count_trashed_documents("alice") == {}

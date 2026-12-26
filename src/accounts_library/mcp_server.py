@@ -1194,18 +1194,27 @@ def build_mcp_server(
             "subaccount_ids": sub_ids,
         }
 
+    def _visible_trash_entry(
+        person: str, doc_id: str, lid: str, groups: tuple[str, ...] | None
+    ) -> tuple[DocumentRecord, dict[str, Any]] | None:
+        try:
+            return store.get_trashed_document(
+                person, doc_id, ledger_id=lid, viewer_groups=groups, require_ledger_groups=require_ledger_groups,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise ToolError(_LEDGER_UNAVAILABLE) from exc
+
     @mcp.tool(title="Trash document", annotations=write_idempotent)
     def library_trash_document(document_id: str, ledger_id: str | None = None) -> dict[str, Any]:
         """Move a document to Trash (reversible via library_restore_document). A triage document the caller
         uploaded privately is soft-discarded instead (same rule as the web app) and is not restorable here."""
-        person, lid = _caller(ledger_id, min_role="editor")
-        _, caller_groups = _caller_identity()
+        person, lid, caller_groups = _caller_with_groups(ledger_id, min_role="editor")
         doc_id = (document_id or "").strip()
         if not doc_id:
             raise ToolError("Document not found.")
         doc = store.get_document(person, doc_id, ledger_id=lid)
         if doc is None:
-            trashed = store.get_trashed_document(person, doc_id, ledger_id=lid)
+            trashed = _visible_trash_entry(person, doc_id, lid, caller_groups)
             if trashed is not None:
                 acct = store.get_account_row(str(trashed[1]["account_id"]), ledger_id=lid)
                 if acct is not None and can_view_account(acct, person) and can_write_account(acct, person):
@@ -1254,12 +1263,11 @@ def build_mcp_server(
     @mcp.tool(title="Restore document", annotations=write_idempotent)
     def library_restore_document(document_id: str, ledger_id: str | None = None) -> dict[str, Any]:
         """Restore a document from Trash."""
-        person, lid = _caller(ledger_id, min_role="editor")
-        _, caller_groups = _caller_identity()
+        person, lid, caller_groups = _caller_with_groups(ledger_id, min_role="editor")
         doc_id = (document_id or "").strip()
         if not doc_id:
             raise ToolError("Document not found.")
-        found = store.get_trashed_document(person, doc_id, ledger_id=lid)
+        found = _visible_trash_entry(person, doc_id, lid, caller_groups)
         if found is None:
             active = store.get_document(person, doc_id, ledger_id=lid)
             if active is not None:

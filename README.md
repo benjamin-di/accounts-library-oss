@@ -242,6 +242,26 @@ Deploy the library before enabling new producer fields. Revert producers first
 if a rollback is necessary. Existing synchronization rows are preserved. A
 change to historical evidence requires a separate review of the affected runs.
 
+## Empty Trash
+
+Starting with 5.0.0, read `GET /api/trash?ledger_id=<ledger>&account_id=<account>`
+before calling `POST /api/trash/empty`. Show the full visible `total_count` in
+the confirmation, even when the first page contains only 200 items. Send the
+returned `snapshot_id` with the ledger and account only after confirmation.
+
+The server checks access and the confirmed set again in the write transaction.
+A missing confirmation returns HTTP 428. A changed set, including an item
+restored and trashed again, or a different actor or account returns HTTP 409.
+Both responses leave the documents intact. Refresh and ask for confirmation again.
+
+The response reports the number deleted and lists protected items in `kept`.
+Pins, active archive children and uncertain trash history prevent deletion.
+The server releases unreferenced files only after commit.
+
+Upgrade the web interface and server together and reload cached clients.
+Check that a backup can be restored before rollout. Disable bulk deletion before
+reverting to the previous client and server. Reverting cannot recover deleted files.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
