@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.85.1] - 2026-12-26
+
+### Fixed
+
+- Opening or updating a document in a large account is faster. The library now checks sub-account placement only for the document it returns.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.85.0`.
+
+## [4.85.0] - 2026-12-23
+
+### Changed
+
+- A brokerage account that no longer holds anything isn't marked "Not posted yet" any more. When its newest document is an official statement without holdings and a later check found nothing new, it shows "Empty, no statement expected". Any newer document, even a trade advice, brings the usual reminder back. A decoder states this with the note `no holdings`.
+
+### Added
+
+- `empty_since` on coverage rows: the statement date since which a brokerage account has held nothing.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `4.84.2`.
+
 ## [4.84.2] - 2026-12-23
 
 ### Fixed

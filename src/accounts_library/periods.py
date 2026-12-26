@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import calendar
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date, timedelta
 
 
@@ -130,6 +130,19 @@ def closed_as_usual(closings: Iterable[str], period_end: date, cadence: str) -> 
     current, *earlier = _days_before_period_ends(closings, period_end, cadence) or [None]
     usual = sorted(days for days in earlier if days is not None)
     return current is not None and bool(usual) and current <= usual[len(usual) // 2] + CLOSING_DAY_SLACK
+
+
+def empty_since(spans: Iterable[Sequence[str | None]], period_end: date) -> str | None:
+    """The statement date since which the account was empty for the whole of ``period_end``'s period, or None.
+
+    ``spans`` are ``(statement date, date of the next document or None)`` for statements that closed
+    without any holdings.
+    """
+    end = period_end.isoformat()
+    return max(
+        (str(start) for start, until in spans if start and str(start)[:7] < end[:7] and (until is None or str(until) > end)),
+        default=None,
+    )
 
 
 def last_completed_period_end(as_of: date, cadence: str) -> date | None:

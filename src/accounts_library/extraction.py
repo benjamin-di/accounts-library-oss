@@ -82,6 +82,10 @@ _PROJECTION_KEYS: frozenset[str] = frozenset(
 _OPTIONAL_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"projections"})
 _FEED_KEYS: frozenset[str] = frozenset({"since", "newest", "delivered", "window"})
 
+# A note by a decoder that read the whole list of holdings and found it empty. Zero balances alone do not
+# say so: other statements put cash in the balances and the shares in the notes.
+NO_HOLDINGS_NOTE = "no holdings"
+
 
 class ExtractionValidationError(ValueError):
     """Raised when an extraction payload violates the `extraction/1` contract."""

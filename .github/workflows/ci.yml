@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       matrix:
@@ -21,7 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
-      - name: Install poppler-utils (pdftotext)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
-      - run: uv python install '${{ matrix.python }}'
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - name: Install poppler-utils and Python in parallel
+        run: |
+          set -euo pipefail
+          (sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils) &
+          apt_pid=$!
+          uv python install '${{ matrix.python }}'
+          wait "$apt_pid"
       - run: make check

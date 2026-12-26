@@ -1896,7 +1896,7 @@ export function renderSubaccountMonthGridHtml(
       else desc = "This month, still open";
       shown = hasActivity ? "·" : "";
     } else if (rawState === "verified_empty") {
-      desc = p.not_posted ? "Portal checked · statement not posted" : "Portal checked · nothing issued";
+      desc = `Portal checked · ${checkedMonthText(p)}`;
     } else if (rawState === "waiting_for_confirmation") {
       desc = "Waiting for confirmation";
     } else if (rawState === "beyond_lookback") {
@@ -1951,6 +1951,11 @@ export function renderSubaccountMonthGridHtml(
     </div>
     <div class="month-rows">${rowsHtml}</div>
   </section>`;
+}
+
+function checkedMonthText(p) {
+  if (p.not_posted) return "statement not posted";
+  return p.account_empty ? "account empty, no statement expected" : "nothing issued";
 }
 
 function formatMissingMonthsNote(tl) {
@@ -2041,7 +2046,7 @@ export function renderMonthGridHtml(overview) {
       if (synci > 0) mtdParts.push(`${synci} Synci`);
       const mtdText = mtdParts.length ? ` (${mtdParts.join(" + ")})` : "";
       desc = `This month, still open${mtdText}${otherText}`;
-    } else if (rawState === "verified_empty") desc = `Portal checked · ${p.not_posted ? "statement not posted" : "nothing issued"}${otherText}`;
+    } else if (rawState === "verified_empty") desc = `Portal checked · ${checkedMonthText(p)}${otherText}`;
     else if (rawState === "waiting_for_confirmation") desc = `Waiting for confirmation${otherText}`;
     else if (rawState === "beyond_lookback") desc = `Beyond portal lookback${otherText}`;
     else if (rawState === "pending") desc = onDemand ? `No statement or export${otherText}` : `Not due yet${otherText}`;

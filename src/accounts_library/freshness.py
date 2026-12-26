@@ -7,11 +7,13 @@ final-period obligations, accepts mid-month billing cycles
 on ``last_clean_check_to >= due_on(P)`` to avoid early-month blind spots, and reports
 automated feed health separately. A clean check settles a period only for an account that is
 often quiet: one that normally gets a document stays ``due`` (``due_reason="not_posted"``) until
-the document, or the next one, arrives. After several missed periods it counts as quiet.
+the document, or the next one, arrives. After several missed periods it counts as quiet. A brokerage
+account whose last statement closed without holdings is quiet at once (``empty_since``).
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -26,6 +28,7 @@ from accounts_library.periods import (
     PERIODIC_CADENCES,
     closed_as_usual,
     due_on,
+    empty_since,
     issues_regularly,
     last_completed_period_end,
     next_period_end,
@@ -325,9 +328,15 @@ def compute_account_freshness(
     checked_since_due = (
         last_clean_clamped is not None and expected_due_date is not None and last_clean_clamped >= expected_due_date
     )
+    emptied_on = (
+        empty_since(account.get("empty_spans") or (), expected_period)
+        if expected_period is not None and not is_closed
+        else None
+    )
     expects_document = (
         not is_closed
         and expected_period is not None
+        and emptied_on is None
         and issues_regularly(account.get("document_closings") or (), expected_period, cadence)
     )
 
@@ -448,6 +457,7 @@ def compute_account_freshness(
         "coverage_status": coverage_status,
         "due_reason": due_reason,
         "due_checked_on": last_clean_clamped.isoformat() if due_reason and last_clean_clamped else None,
+        "empty_since": emptied_on if coverage_status == "current" else None,
         "evidence_through": evidence_through.isoformat() if evidence_through else None,
         "next_due_on": next_due_date.isoformat() if next_due_date else None,
         "next_due_period_end": next_due_period.isoformat() if next_due_period else None,
@@ -587,6 +597,7 @@ def _compute_requirement_rows(account: dict[str, Any], row: dict[str, Any], toda
     explained = driver if driver is not None and worst_status == "due" else {}
     row["due_reason"] = explained.get("due_reason")
     row["due_checked_on"] = explained.get("due_checked_on")
+    row["empty_since"] = None  # requirements are judged one by one
     row["next_due_on"] = driver["next_due_on"] if driver else None
     row["next_due_period_end"] = driver["next_due_period_end"] if driver else None
     row["expected_close_period_end"] = (
@@ -703,6 +714,15 @@ def build_ledger_coverage(
     except Exception:
         required_arts_by_acct = {}
 
+    spans_by_acct: dict[str, list[tuple[str, str | None]]] = {}
+    if expect_usual_documents:
+        try:
+            from accounts_library.decode_service import empty_spans
+
+            spans_by_acct = empty_spans(store, accts, ledger_id=ledger_id, viewer=person)
+        except Exception:  # without the decoded balances the account keeps its ordinary late warning
+            logging.getLogger(__name__).exception("empty accounts unavailable")
+
     marks_by_acct: dict[str, list[dict[str, Any]]] = {}
     for mk in coverage_marks:
         aid = str(mk.get("account_id") or "").strip()
@@ -721,6 +741,8 @@ def build_ledger_coverage(
         status = str(row.get("status") or "active").strip().lower()
         channel = str(row.get("channel") or "").strip().lower()
         provider = str(row.get("provider") or "").strip().lower()
+        if acct_id in spans_by_acct:
+            row["empty_spans"] = spans_by_acct[acct_id]
 
         if not acct_id.startswith("unmapped:"):
             acct_marks = marks_by_acct.get(acct_id, ())

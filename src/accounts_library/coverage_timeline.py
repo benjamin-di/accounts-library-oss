@@ -24,6 +24,7 @@ from accounts_library.periods import (
     PERIODIC_CADENCES,
     document_months,
     due_on,
+    empty_since,
     issues_regularly,
     iter_calendar_months,
     latest_due_period_end,
@@ -636,6 +637,7 @@ class PeriodCell:
     families: tuple[str, ...] = ()
     missing_artifacts: tuple[str, ...] = ()
     not_posted: bool = False  # checked without a document, although the account normally gets one
+    account_empty: bool = False  # checked without a document, after a statement without holdings
     proven: bool = False  # on file, and its decoded statements reconcile and join the previous period
 
     def to_dict(self) -> dict[str, Any]:
@@ -652,6 +654,8 @@ class PeriodCell:
             out["missing_artifacts"] = list(self.missing_artifacts)
         if self.not_posted:
             out["not_posted"] = True
+        if self.account_empty:
+            out["account_empty"] = True
         if self.proven:
             out["proven"] = True
         return out
@@ -1240,9 +1244,19 @@ def compute_period_coverage(
     ended = str(account.get("status") or "").strip().lower() == "closed" or (
         closed_on is not None and closed_on <= ref_today
     )
+    spans = account.get("empty_spans") or ()
+    cells = [
+        replace(c, account_empty=True)
+        if not ended
+        and c.state == PeriodState.VERIFIED_EMPTY
+        and empty_since(spans, month_end(int(c.period[:4]), int(c.period[5:7])))
+        else c
+        for c in cells
+    ]
     cells = [
         replace(c, not_posted=True)
         if not ended
+        and not c.account_empty
         and c.state == PeriodState.VERIFIED_EMPTY
         and c.period not in marked
         and issues_regularly(doc_counts, month_end(int(c.period[:4]), int(c.period[5:7])), cadence)

@@ -176,10 +176,11 @@ def test_public_overlay_pyproject_matches_root() -> None:
     )
     overlay_dockerfile = ROOT / "publish/overlay/Dockerfile"
     if overlay_dockerfile.is_file():
+        dockerfile_text = overlay_dockerfile.read_text(encoding="utf-8").replace("\\\n", " ")
         sync_lines = [
             line.strip()
-            for line in overlay_dockerfile.read_text(encoding="utf-8").splitlines()
-            if line.strip().startswith("RUN uv sync ")
+            for line in dockerfile_text.splitlines()
+            if line.strip().startswith("RUN ") and "uv sync " in line
         ]
         assert sync_lines, "publish/overlay/Dockerfile has no RUN uv sync steps"
         for line in sync_lines:

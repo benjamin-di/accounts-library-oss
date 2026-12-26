@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   released:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       done: ${{ steps.check.outputs.done }}
@@ -25,7 +25,7 @@ jobs:
   ci:
     needs: released
     if: needs.released.outputs.done != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 17
     permissions:
       actions: read
@@ -49,24 +49,62 @@ jobs:
           echo "CI did not complete for $GITHUB_SHA" >&2
           exit 1
   image:
-    needs: ci
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    needs: released
+    if: needs.released.outputs.done != 'true'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/accounts-library-oss
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
       - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build once, smoke both architectures and promote the immutable version
+      - name: Look for an existing candidate for this commit
+        id: source
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "date=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+          candidate="$IMAGE:sha-${GITHUB_SHA:0:12}"
+          if digest=$(docker buildx imagetools inspect "$candidate" --format '{{json .Manifest}}' 2>lookup.err); then
+            jq -er '"digest=" + (.digest | select(test("^sha256:[a-f0-9]{64}$")))' <<< "$digest" >> "$GITHUB_OUTPUT"
+          else
+            grep -Eqi 'manifest unknown|not found' lookup.err || { cat lookup.err >&2; exit 1; }
+          fi
+          rm -f lookup.err
+      - name: Build native candidate by digest
+        if: steps.source.outputs.digest == ''
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=accounts-library-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=accounts-library-${{ matrix.arch }}
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            VERSION=${{ steps.source.outputs.version }}
+            BUILD_DATE=${{ steps.source.outputs.date }}
+            SOURCE_URL=https://github.com/${{ github.repository }}
+      - name: Smoke the native child manifest
+        env:
+          SOURCE_DIGEST: ${{ steps.source.outputs.digest || steps.build.outputs.digest }}
+          REUSED: ${{ steps.source.outputs.digest != '' }}
         run: |
           set -euo pipefail
           smoke() {
@@ -86,7 +124,6 @@ jobs:
               -e AL_MCP_BEARER_TOKEN=synthetic-smoke-mcp-token-0123456789abcdef \
               "$image" >/dev/null || return 1
             local ready=false
-            # arm64 runs under QEMU on hosted runners; allow a slow first start.
             for _ in $(seq 180); do
               if docker exec "$name" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()" >/dev/null 2>&1; then
                 ready=true; break
@@ -133,39 +170,88 @@ jobs:
             return "$status"
           }
           version="${GITHUB_REF_NAME#v}"
+          [[ "$SOURCE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          platform_digest=$(docker buildx imagetools inspect "$IMAGE@$SOURCE_DIGEST" --raw |
+            jq -er --arg arch "$ARCH" --arg source "$SOURCE_DIGEST" '
+              if has("manifests") then
+                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+                | if length == 1 then .[0] else error("expected exactly one platform manifest") end
+              else $source end')
+          platform_image="$IMAGE@$platform_digest"
+          docker pull --platform "linux/$ARCH" "$platform_image"
+          [ "$(docker image inspect -f '{{.Architecture}}' "$platform_image")" = "$ARCH" ]
+          [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$platform_image")" = "$GITHUB_SHA" ]
+          [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$platform_image")" = "$version" ]
+          smoke "$platform_image" "$ARCH" "$GITHUB_SHA" "$version"
+          mkdir -p digests
+          printf '%s\n' "$SOURCE_DIGEST" > "digests/$ARCH"
+          printf '%s\n' "$platform_digest" > "digests/$ARCH.child"
+          printf '%s\n' "$REUSED" > "digests/$ARCH.reused"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          overwrite: ${{ github.run_attempt > 1 }}
+          if-no-files-found: error
+  promote:
+    needs: [ci, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/accounts-library-oss
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Assemble multi-arch index and promote immutable version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          candidate="$IMAGE:sha-$(git rev-parse --short=12 HEAD)"
-          failure=$(mktemp)
-          trap 'rm -f "$failure"' EXIT
-          if docker buildx imagetools inspect "$candidate" >/dev/null 2>"$failure"; then
-            echo "Reusing the candidate already built for this public commit."
-          else
-            grep -Eqi 'manifest unknown|not found' "$failure" || { cat "$failure" >&2; exit 1; }
-            docker buildx build --platform linux/amd64,linux/arm64 --push -t "$candidate" \
-              --build-arg VCS_REF="$GITHUB_SHA" \
-              --build-arg VERSION="$version" \
-              --build-arg BUILD_DATE="$(git show -s --format=%cI HEAD)" \
-              --build-arg SOURCE_URL="https://github.com/$GITHUB_REPOSITORY" .
-          fi
+          candidate="$IMAGE:sha-${GITHUB_SHA:0:12}"
+          amd64_digest=$(cat digests/amd64)
+          arm64_digest=$(cat digests/arm64)
           manifest_digest() {
             docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er '.digest'
           }
-          digest=$(manifest_digest "$candidate")
-          manifest=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw)
-          for architecture in amd64 arm64; do
-            platform_digest=$(jq -er --arg architecture "$architecture" '
-              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $architecture) | .digest]
-              | if length == 1 then .[0] else error("expected exactly one platform manifest") end
-            ' <<< "$manifest")
-            platform_image="$IMAGE@$platform_digest"
-            docker pull --platform "linux/$architecture" "$platform_image"
-            [ "$(docker image inspect -f '{{.Architecture}}' "$platform_image")" = "$architecture" ]
-            [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$platform_image")" = "$GITHUB_SHA" ]
-            [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$platform_image")" = "$version" ]
-            smoke "$platform_image" "$architecture" "$GITHUB_SHA" "$version"
-          done
+          # A partial retry may combine two different candidate lookups.
+          # Reject mixed results before writing the commit tag.
+          reused=$(cat digests/amd64.reused)
+          arm_reused=$(cat digests/arm64.reused)
+          [[ "$reused" = "$arm_reused" && "$reused" =~ ^(true|false)$ ]] || {
+            echo "Inconsistent candidate selection. Re-run both image jobs." >&2
+            exit 1
+          }
+          if [ "$reused" = true ]; then
+            [ "$amd64_digest" = "$arm64_digest" ]
+            digest=$amd64_digest
+          else
+            [ "$amd64_digest" != "$arm64_digest" ]
+            docker buildx imagetools create --tag "$candidate" "$IMAGE@$amd64_digest" "$IMAGE@$arm64_digest"
+            digest=$(docker buildx imagetools inspect "$candidate" --format '{{json .Manifest}}' | jq -er '.digest')
+          fi
+          # Attestation manifests may coexist with exactly one tested child per architecture.
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw |
+            jq -e --arg amd "$(cat digests/amd64.child)" --arg arm "$(cat digests/arm64.child)" '
+              def children($arch): [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest];
+              children("amd64") == [$amd] and children("arm64") == [$arm] and
+              ([.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+                | .digest] | sort) == ([$amd, $arm] | sort)' >/dev/null
           # Promote the tested digest; an existing version tag must already point at it.
           release="$IMAGE:$version"
+          failure=$(mktemp)
+          trap 'rm -f "$failure"' EXIT
           if current=$(manifest_digest "$release" 2>"$failure"); then
             [ "$current" = "$digest" ] || { echo "immutable ref conflict: $release" >&2; exit 1; }
           else
@@ -176,8 +262,8 @@ jobs:
           docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$digest"
           echo "published $release@$digest"
   github-release:
-    needs: image
-    runs-on: ubuntu-latest
+    needs: promote
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write

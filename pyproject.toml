@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "accounts-library"
-version = "4.84.2"
+version = "4.85.1"
 description = "Primary-source accounts document library, SHA-256 CAS, SQLite FTS5 search, strict-CSP WebUI, and scoped MCP"
 readme = "README.md"
 license = "MIT"
@@ -52,6 +52,7 @@ accounts-library = "accounts_library.cli:main"
 dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=0.25",
+    "pytest-xdist>=3.6",
     "ruff>=0.12,<1",
     "signin-window[oidc]>=1.1,<2",
 ]

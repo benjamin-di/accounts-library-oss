@@ -3258,7 +3258,10 @@ def build_web_routes(
                     if updated_doc.account_id.lower().startswith("unmapped:"):
                         return {"subaccount_ids": [], "scope": "none", "via": None}, parent_ok
                     _, placements = store.account_document_placement(
-                        person, updated_doc.account_id, ledger_id=updated_doc.ledger_id  # type: ignore[arg-type]
+                        person,  # type: ignore[arg-type]
+                        updated_doc.account_id,
+                        ledger_id=updated_doc.ledger_id,
+                        document_id=updated_doc.document_id,
                     )
                     return placements.get(updated_doc.document_id) or {"subaccount_ids": [], "scope": "none", "via": None}, parent_ok
             except (KeyError, PermissionError):
@@ -3967,6 +3970,13 @@ def build_web_routes(
                         except Exception:  # extractions are additive evidence: coverage stands without them
                             logging.getLogger(__name__).exception("proven periods unavailable for %s", account_id)
                             proven = {}
+                        try:
+                            from accounts_library.decode_service import empty_spans
+
+                            spans = empty_spans(store, [acct_row], ledger_id=ledger_id, viewer=person)
+                            acct_row = {**acct_row, "empty_spans": spans.get(account_id, [])}
+                        except Exception:
+                            logging.getLogger(__name__).exception("empty months unavailable for %s", account_id)
                         tl_dict = compute_account_coverage_grid(
                             proven_periods=proven,
                             account=acct_row,
@@ -4207,7 +4217,12 @@ def build_web_routes(
                 prev_doc = store.get_previous_document(person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
                 placement = {"subaccount_ids": [], "scope": "none", "via": None}
                 if doc.account_id and not doc.account_id.lower().startswith("unmapped:"):
-                    _, placements = store.account_document_placement(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]
+                    _, placements = store.account_document_placement(
+                        person,  # type: ignore[arg-type]
+                        doc.account_id,
+                        ledger_id=doc.ledger_id,
+                        document_id=doc.document_id,
+                    )
                     placement = placements.get(doc.document_id) or placement
                 acct_name = (
                     store.account_display_name(person, doc.account_id, ledger_id=doc.ledger_id)  # type: ignore[arg-type]

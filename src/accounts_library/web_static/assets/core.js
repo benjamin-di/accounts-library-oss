@@ -865,6 +865,9 @@ export function primaryAccountStatus(cov, docCount, coverageStatus = state.cover
   if (fh === "error" || fh === "stale" || fh === "quiet") {
     return { cls: fh === "error" ? "err" : "warn", label: `Feed ${fh}` };
   }
+  if (cov.empty_since) {
+    return { cls: "ok", label: "Empty, no statement expected" };
+  }
   return { cls: "ok", label: "Up to date" };
 }
 

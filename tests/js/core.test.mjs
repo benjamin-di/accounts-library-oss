@@ -274,6 +274,9 @@ test("primaryAccountStatus keeps server due status at zero docs and labels close
   const lateStatement = { ...zeroDocDue, due_reason: "not_posted", document_count: 10 };
   assert.deepEqual(primaryAccountStatus(lateStatement, 10), { cls: "warn", label: "Not posted yet 2026-10" });
 
+  const emptied = { ...zeroDocDue, coverage_status: "current", empty_since: "2026-09-21", document_count: 10 };
+  assert.deepEqual(primaryAccountStatus(emptied, 10), { cls: "ok", label: "Empty, no statement expected" });
+
   const closedDue = {
     account_id: "acct-closed-due",
     status: "closed",

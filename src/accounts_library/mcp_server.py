@@ -922,7 +922,9 @@ def build_mcp_server(
     def _effective_subaccount_ids(person: str, doc: DocumentRecord) -> list[str]:
         if doc.account_id.lower().startswith("unmapped:"):
             return []
-        _, placements = store.account_document_placement(person, doc.account_id, ledger_id=doc.ledger_id)
+        _, placements = store.account_document_placement(
+            person, doc.account_id, ledger_id=doc.ledger_id, document_id=doc.document_id
+        )
         entry = placements.get(doc.document_id)
         if not isinstance(entry, dict):
             return []

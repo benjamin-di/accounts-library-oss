@@ -758,6 +758,7 @@ test("a month whose statement was not posted reads as a gap, a quiet month does 
   assert.ok(late.includes("1 mo checked, statement not posted"));
   assert.ok(!late.includes("Every due month has a statement or export"));
   assert.match(button(cell({})), /is-checked.*nothing issued/);
+  assert.match(button(cell({ account_empty: true })), /is-checked.*account empty, no statement expected/);
 });
 
 test("the overview says when a late statement was last looked for", () => {

@@ -8,7 +8,7 @@ check-lint:
 	uv run ruff check src tests
 
 check-tests:
-	uv run pytest -q $(TEST_ARGS)
+	uv run pytest -n auto --dist worksteal -q $(TEST_ARGS)
 
 check-js:
 	node --test tests/js/*.test.mjs

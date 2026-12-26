@@ -10600,10 +10600,16 @@ class LibraryStore:
         account_id: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        document_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Resolve every visible document on one account via the unified narrowing resolver."""
+        """Resolve placement for visible documents on one account, optionally limited to one ID."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
+        params = [who, lid, account_id, who]
+        document_filter = ""
+        if document_id is not None:
+            document_filter = "AND b.document_id = ?"
+            params.append(document_id)
         with self._read_snapshot() as conn:
             subs = self._load_account_subaccounts(conn, lid, [account_id]).get(account_id, [])
             rows = conn.execute(
@@ -10621,8 +10627,9 @@ class LibraryStore:
                                            AND {self._binding_scope_sql('pb')}
                                      )
                 WHERE b.ledger_id = ? AND b.account_id = ? AND {self._binding_scope_sql('b')}
+                {document_filter}
                 """,
-                (who, lid, account_id, who),
+                params,
             ).fetchall()
             explicit_by_doc: dict[str, list[str]] = {}
             if subs and rows:

@@ -9,7 +9,7 @@ import logging
 import re
 import sqlite3
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -26,6 +26,7 @@ from accounts_library.decoders import (
     resolve_catalog_id,
 )
 from accounts_library.extraction import (
+    NO_HOLDINGS_NOTE,
     canonical_json,
     continuity,
     make_failed_extraction,
@@ -1823,6 +1824,84 @@ def account_promoted_extractions(store: LibraryStore, account_id: str, *, ledger
         if month and not (str(period.get("start") or "")[:7] <= month <= str(period.get("end") or "")[:7]):
             continue
         out.append(payload)
+    return out
+
+
+# Statements of these accounts state holdings: once they are gone, nothing is left to report.
+_HOLDINGS_CLASSES = frozenset({"brokerage"})
+
+
+def _closed_empty(payload: Mapping[str, Any], day: str) -> bool:
+    """True when an official statement ending on ``day`` says that nothing is held and every value is zero."""
+    if (
+        payload.get("status") != "decoded"
+        or payload.get("source_kind") != "official"
+        or NO_HOLDINGS_NOTE not in (payload.get("notes") or ())
+        or str((payload.get("period") or {}).get("end") or "") != day
+    ):
+        return False
+    stated = [b for b in payload.get("balances") or () if b.get("kind") != "opening" and str(b.get("date")) == day]
+    named = {(str(b["account_ref"]), str(b["currency"])) for b in stated}
+    held = {(str(a["ref"]), str(a["currency"])) for a in payload.get("accounts") or ()}
+    return bool(stated) and named >= held and all(Decimal(str(b["amount"])) == 0 for b in stated)
+
+
+def empty_spans(
+    store: LibraryStore,
+    accounts: Iterable[Mapping[str, Any]],
+    *,
+    ledger_id: str = DEFAULT_LEDGER_ID,
+    viewer: str,
+) -> dict[str, list[tuple[str, str | None]]]:
+    """Per brokerage account, its spells without holdings: ``(statement date, next document or None)``.
+
+    A spell starts at an official statement without holdings and ends at the next document of any kind,
+    since a trade advice already shows activity. Every file name of that day needs a reading that says
+    so and none that says otherwise; a further copy of a file may be unread. Only spells that skip a
+    calendar month are returned.
+    """
+    wanted = [str(a["account_id"]) for a in accounts
+              if str(a.get("account_class") or "").strip().lower() in _HOLDINGS_CLASSES]
+    promoted = get_promoted_versions(store) if wanted else {}
+    if not promoted:
+        return {}
+    versions = {name: int(row["decoder_version"]) for name, row in promoted.items()}
+    out: dict[str, list[tuple[str, str | None]]] = {}
+    with store._read_conn() as conn:
+        for account_id in wanted:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT substr(COALESCE(NULLIF(d.period_end, ''), d.period_start), 1, 10) AS day,
+                       d.filename, d.source_sha256
+                FROM document_bindings b JOIN documents d ON d.document_id = b.document_id
+                WHERE b.is_active = 1 AND b.ledger_id = ? AND b.account_id = ? AND {store._binding_scope_sql('b')}
+                  AND COALESCE(b.accounting_role, '') != 'skip'
+                  AND COALESCE(NULLIF(d.period_end, ''), d.period_start, '') != ''
+                ORDER BY day
+                """,
+                (ledger_id.strip().lower(), account_id, viewer.strip().lower()),
+            ).fetchall()
+            files: dict[str, dict[str, set[str]]] = {}
+            for r in rows:
+                files.setdefault(str(r["day"]), {}).setdefault(str(r["filename"]), set()).add(str(r["source_sha256"]))
+            days = sorted(files)
+            for day, following in zip(days, [*days[1:], None], strict=True):
+                if following is not None and len(_months_between(day, following)) <= 2:
+                    continue
+                readings = {
+                    name: [
+                        _closed_empty(load_extraction_payload(store, str(e["payload_sha256"])), day)
+                        for sha in shas
+                        for e in conn.execute(
+                            "SELECT decoder, decoder_version, payload_sha256 FROM extractions WHERE source_sha256 = ?",
+                            (sha,),
+                        )
+                        if versions.get(str(e["decoder"])) == int(e["decoder_version"])
+                    ]
+                    for name, shas in files[day].items()
+                }
+                if all(found and all(found) for found in readings.values()):
+                    out.setdefault(account_id, []).append((day, following))
     return out
 
 
