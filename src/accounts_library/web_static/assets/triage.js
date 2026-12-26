@@ -1,6 +1,7 @@
 import {
   PROVIDER_LABELS,
   api,
+  archiveOriginProviderSlug,
   buildAccountSelectOptionsHtml,
   buildDocUrl,
   buildFamilyOptionsHtml,
@@ -14,10 +15,13 @@ import {
   fmtRole,
   fmtScope,
   fmtShortDate,
+  formatArchiveOriginProvider,
   getRealAccounts,
   getTriageCount,
   hooks,
   humanizeDocTitle,
+  isArchiveImportDoc,
+  isSafeDisplayProvenanceValue,
   parseProvenance,
   popModal,
   pushAccountUrl,
@@ -36,23 +40,31 @@ export function renderTriageCardsHtml(docs) {
   return docs.map((d) => {
     const prov = parseProvenance(d);
     const matchers = extractRuleMatchers(d, prov);
-    const hasMatchers = Object.keys(matchers).length > 0;
+    const hasMatchers = !isArchiveImportDoc(d) && Object.keys(matchers).length > 0;
     const cleanTitle = humanizeDocTitle(d);
     const docUrl = buildDocUrl(d.document_id, { ledgerId: d.ledger_id });
-    const provObj = {
-      provider: prov.provider || d.provider,
-      rel: prov.rel,
-      artifact: prov.artifact || prov.artifact_id,
-      kind: prov.kind,
-      doc_type: prov.doc_type,
-      owner: prov.owner,
-      quarantine_reason: prov.quarantine_reason,
-    };
+    const archiveImport = isArchiveImportDoc(d);
+    const originProvider = archiveImport ? formatArchiveOriginProvider(d) : "";
+    const provObj = archiveImport
+      ? {
+          kind: isSafeDisplayProvenanceValue(prov.kind) ? prov.kind : "",
+          doc_type: isSafeDisplayProvenanceValue(prov.doc_type) ? prov.doc_type : "",
+          quarantine_reason: isSafeDisplayProvenanceValue(prov.quarantine_reason) ? prov.quarantine_reason : "",
+        }
+      : {
+          provider: prov.provider || d.provider,
+          rel: prov.rel,
+          artifact: prov.artifact || prov.artifact_id,
+          kind: prov.kind,
+          doc_type: prov.doc_type,
+          owner: prov.owner,
+          quarantine_reason: prov.quarantine_reason,
+        };
     const provHtml = renderMatcherPillsHtml(provObj, { includeReason: true });
     const ruleSummaryHtml = hasMatchers
       ? `${renderMatcherPillsHtml(matchers)}<span class="acct-meta">Apply to all matching unmapped docs</span>`
       : `<span class="acct-meta">No provenance matchers available; will assign this document only.</span>`;
-    const roleVal = ["bind", "archive", "skip"].includes(d.accounting_role) ? d.accounting_role : "bind";
+    const roleVal = ["bind", "archive", "skip"].includes(d.accounting_role) ? d.accounting_role : (archiveImport ? "archive" : "bind");
 
     const currentUser = String(state.me?.person_id || state.me?.person || state.me?.user || "").trim().toLowerCase();
     const canDiscard = Boolean(
@@ -61,6 +73,9 @@ export function renderTriageCardsHtml(docs) {
       currentUser &&
       String(d.uploaded_by || "").trim().toLowerCase() === currentUser
     );
+    const footerQueueHtml = archiveImport
+      ? `<span class="acct-meta">Private review queue</span>`
+      : `<span class="acct-meta mono" title="${esc(d.account_id || "")}">${esc(shortAccountSlug(d.account_id || ""))}</span>`;
     return `<article class="triage-card" data-triage-doc="${esc(d.document_id)}">
       <div class="triage-card-head">
         <div>
@@ -68,12 +83,14 @@ export function renderTriageCardsHtml(docs) {
             <span>${esc(cleanTitle)}</span>
             <span class="badge info">${esc(fmtFamily(d.artifact_family))}</span>
             <span class="badge">${esc(fmtScope(d.owner_scope))}</span>
+            ${archiveImport ? `<span class="badge" data-archive-import-badge="1">Imported from archive</span>` : ""}
           </div>
           <div class="triage-card-meta">
             <span class="mono">${esc(d.filename || "")}</span>
+            ${originProvider ? `<span>Original provider: <b>${esc(originProvider)}</b></span>` : ""}
             <span>Period: <b class="mono">${esc(fmtPeriod(d))}</b></span>
             <span>Size: <b class="mono">${esc(fmtBytes(d.source_bytes))}</b></span>
-            <span>Captured: <b class="mono">${esc(fmtShortDate(d.captured_at))}</b></span>
+            <span>${archiveImport ? "Imported" : "Captured"}: <b class="mono">${esc(fmtShortDate(d.captured_at))}</b></span>
           </div>
         </div>
         <a class="btn btn-xs triage-preview-link" href="${esc(docUrl)}" data-preview-doc="${esc(d.document_id)}">Open Preview</a>
@@ -115,7 +132,7 @@ export function renderTriageCardsHtml(docs) {
         </div>
         <div class="form-error triage-card-error hidden"></div>
         <div class="triage-form-footer">
-          <span class="acct-meta mono" title="${esc(d.account_id || "")}">${esc(shortAccountSlug(d.account_id || ""))}</span>
+          ${footerQueueHtml}
           <div class="toolbar-row">
             ${canDiscard && canEditLedger() ? `<button type="button" class="btn btn-ghost btn-xs btn-danger-ghost triage-discard-btn" data-discard-doc="${esc(d.document_id)}">Discard</button>` : ""}
             ${canEditLedger() ? `<button type="submit" class="btn btn-primary btn-xs triage-submit-btn">Assign &amp; Save</button>` : `<span class="acct-meta">Read-only</span>`}
@@ -237,10 +254,15 @@ export function bindTriageCards(container, docsById) {
     acctSel.addEventListener("change", () => {
       if (acctSel.value === "__new__") {
         acctSel.value = lastValidAccount;
-        const provSlug = String(prov.provider || doc.provider || "").trim();
+        const provSlug = isArchiveImportDoc(doc)
+          ? archiveOriginProviderSlug(doc)
+          : String(prov.provider || doc.provider || "").trim();
+        const instLabel = isArchiveImportDoc(doc)
+          ? formatArchiveOriginProvider(doc)
+          : (PROVIDER_LABELS[provSlug] || "");
         openNewAccountModal({
           provider: provSlug,
-          institution: PROVIDER_LABELS[provSlug] || "",
+          institution: instLabel,
           onCreated: (createdAcct) => {
             const newId = createdAcct?.account_id || "";
             container.querySelectorAll(".triage-account-select").forEach((sel) => {
@@ -768,7 +790,7 @@ export function openMoveDocumentModal(doc) {
 
   const prov = parseProvenance(doc);
   const matchers = extractRuleMatchers(doc, prov);
-  const hasMatchers = Object.keys(matchers).length > 0;
+  const hasMatchers = !isArchiveImportDoc(doc) && Object.keys(matchers).length > 0;
   const isUnmapped = String(doc.account_id || "").startsWith("unmapped:");
   state.moveDocContext = { doc, prov, matchers, lastValidAccount: isUnmapped ? "" : (doc.account_id || "") };
 
@@ -779,7 +801,7 @@ export function openMoveDocumentModal(doc) {
     includeClosed: true,
   });
   famSel.innerHTML = buildFamilyOptionsHtml(doc.artifact_family || "other");
-  roleSel.value = ["bind", "archive", "skip"].includes(doc.accounting_role) ? doc.accounting_role : "bind";
+  roleSel.value = ["bind", "archive", "skip"].includes(doc.accounting_role) ? doc.accounting_role : (isArchiveImportDoc(doc) ? "archive" : "bind");
 
   if (ruleWrap && saveRuleCb && ruleSummary) {
     ruleWrap.classList.toggle("hidden", !hasMatchers);

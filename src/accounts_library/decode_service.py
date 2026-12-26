@@ -1587,6 +1587,7 @@ def list_extractions_internal(
             "d.owner_scope = 'ledger'",
             "d.ledger_id = b.ledger_id",
             "d.accounting_role IN ('bind', 'archive')",
+            "LOWER(d.channel) != 'archive_import'",
         ]
         params: list[Any] = [lid]
         acct_placeholders = ",".join("?" for _ in scoped_accounts)

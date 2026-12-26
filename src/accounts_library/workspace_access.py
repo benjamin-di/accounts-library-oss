@@ -261,6 +261,7 @@ def owner_ledgers(conn: sqlite3.Connection, *, issuer: str, subject: str) -> lis
             WHERE b.ledger_id = ? AND b.is_active = 1
               AND b.owner_scope = 'ledger' AND b.accounting_role IN ('bind', 'archive')
               AND d.owner_scope = 'ledger' AND d.accounting_role IN ('bind', 'archive')
+              AND d.owner_scope = 'ledger' AND LOWER(d.channel) != 'archive_import'
               AND a.owner_scope = 'ledger' AND lower(a.account_id) NOT LIKE 'unmapped:%'
               AND NOT EXISTS (
                   SELECT 1 FROM workspace_account_exclusions x

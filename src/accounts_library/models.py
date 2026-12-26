@@ -26,6 +26,7 @@ CONSUMER_READABLE_SCOPES = frozenset({"ledger"})
 Channel = str
 DEFAULT_CHANNELS = frozenset(
     {
+        "archive_import",
         "directory",
         "synci",
         "vnc",

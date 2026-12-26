@@ -265,3 +265,41 @@ reverting to the previous client and server. Reverting cannot recover deleted fi
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## PaperPull archives
+
+Use statement-fetch 2.40 or newer to read an existing PaperPull archive. Run the
+two applications in separate Python environments. The importer sends a verified
+PDF and an archive-v1 envelope to `POST /internal/ingest/archive/v1`. Configure
+the usual person-bound ingestion token on the server. Use HTTPS outside loopback.
+The server checks the actor, ledger access, size, digest, and PDF structure before
+acceptance. The upload limit is 32 MiB per PDF.
+
+Unmapped documents appear in the importing person's private review queue.
+Use the normal filing controls to place an item, or add an exact rule to an
+active account before uploading. Copy the opaque selector from
+`statement-fetch paperpull doctor --config sources.toml`. An example rule in
+the account's `routing_rules` list follows.
+
+```yaml
+- channel: archive_import
+  provider: paperpull:chase
+  person: alice
+  rel: "<source-digest>:single"
+  accounting_role: archive
+```
+
+For account-aware indexes use the exact account digest in place of `single`.
+A routing rule for a native provider never authorizes an archive. Granting a
+ledger destination makes new documents visible to that ledger. Review the
+destination before filing. A rule change does not move existing deliveries.
+
+The archive source filter and reader show imported originals and matching
+versions among visible documents. Import dates describe custody. Only the
+local importer sees scan times and missing or unsupported files. Imports leave
+portal freshness, reporting periods, consumer access and collection jobs
+unchanged. An identical authorized original can gain provenance without changing
+its title or classification. Restore from Trash to undo a removal. Emptying
+Trash deletes the original when no longer referenced and retains a scoped
+delivery record to suppress replay. A deliberate new manual upload is separate.
+Stop archive jobs before downgrading and preserve the database with its storage.

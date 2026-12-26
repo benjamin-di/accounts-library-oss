@@ -15,6 +15,7 @@ import {
   canEditLedger,
   dotClassForAccount,
   esc,
+  findVisibleArchiveVersions,
   fmtBytes,
   fromArchiveBadgeHtml,
   YEAR_GROUP_THRESHOLD,
@@ -32,12 +33,14 @@ import {
   fmtShortTime,
   fmtStatus,
   formatAccountCoverageMeta,
+  formatArchiveOriginProvider,
   formatAttentionBreakdown,
   getMetadataLists,
   getRealAccounts,
   getTriageCount,
   hooks,
   humanizeDocTitle,
+  isArchiveImportDoc,
   isAutoRow,
   isMembershipDenialError,
   isPortalRow,
@@ -765,6 +768,20 @@ export function renderAccountHeaderCardHtml(acctId) {
   ].filter(Boolean).join("\n");
   setPageTitle(acct.display_name || acct.account_id);
 
+  const isArchiveOnlyChannel = String(acct.channel || "").trim().toLowerCase() === "archive_import";
+  const overviewForAcct = state.accountOverview?.account_id === acctId ? state.accountOverview : null;
+  const archiveImportCount = overviewForAcct
+    ? (Array.isArray(overviewForAcct.facet_counts)
+        ? overviewForAcct.facet_counts
+            .filter((r) => r.channel === "archive_import")
+            .reduce((n, r) => n + Number(r.count || 0), 0)
+        : Number(overviewForAcct.source_counts?.archive_import || 0))
+    : 0;
+  const syncTimeLabel = isArchiveOnlyChannel ? "Last import" : "Last sync";
+  const archiveFreshnessMeta = !isArchiveOnlyChannel && archiveImportCount > 0
+    ? `<span class="desktop-only-meta" data-archive-freshness-note="1">Archive imports: <b>${esc(archiveImportCount)}</b> (separate from portal freshness)</span>`
+    : "";
+
   return `<section class="account-header-card">
     <div class="account-header-main">
       <div class="account-header-title">
@@ -779,7 +796,8 @@ export function renderAccountHeaderCardHtml(acctId) {
         ${lastCheckHtml || `<span>Covered to <b>${esc(coveredTo)}</b>${basis === "checked" ? ` <span class="cov-basis" title="The portal was checked through this date and had nothing newer than the last statement.">portal checked · nothing new</span>` : ""}${lastStatement ? ` · last statement <b>${esc(lastStatement)}</b>` : ""}</span>`}
         ${nextDueHtml}
         <span class="desktop-only-meta">Cadence: <b>${esc(cadenceLabel)}</b></span>
-        ${docCount > 0 ? (() => { const s = fmtRelativeTime(cov.last_synced_at); return `<span class="desktop-only-meta">Last sync: <b title="${esc(s.title)}">${esc(s.label)}</b></span>`; })() : `<span>Status: <b>No documents yet</b></span>`}
+        ${docCount > 0 ? (() => { const s = fmtRelativeTime(cov.last_synced_at); return `<span class="desktop-only-meta">${esc(syncTimeLabel)}: <b title="${esc(s.title)}">${esc(s.label)}</b></span>`; })() : `<span>Status: <b>No documents yet</b></span>`}
+        ${archiveFreshnessMeta}
         <span class="desktop-only-meta">Documents: <b>${esc(docCountLabel)}</b></span>
       </div>
       <div id="acct-fetch-status" class="fetch-status-note"></div>
@@ -1036,7 +1054,7 @@ export function facetCounts(overview, { family = "", channel = "", leg = "" } = 
   }
   const ch = channel === "statement-fetch" ? "vnc" : channel;
   const chMatch = (r) => !ch || r.channel === ch
-    || (ch === "feeds" && r.channel !== "upload")
+    || (ch === "feeds" && r.channel !== "upload" && r.channel !== "archive_import")
     || (ch === "portal" && r.channel !== "synci" && r.family !== "synci_capture");
   const rowPlacement = (r) => {
     if (typeof r.placement_scope === "string" && r.placement_scope) {
@@ -1089,22 +1107,42 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
   return docs.map((d) => {
     const cleanTitle = humanizeDocTitle(d);
     const docUrl = buildDocUrl(d.document_id, { ledgerId: d.ledger_id });
+    const archiveImport = isArchiveImportDoc(d);
+    const originProvider = archiveImport ? formatArchiveOriginProvider(d) : "";
     const rowAcct = acctById.get(d.account_id);
     const srcCtx = rowAcct && !d.secondary_channel ? { ...d, secondary_channel: rowAcct.secondary_channel } : d;
     const srcLabel = fmtChannel(d.channel, srcCtx);
-    // The account header already names its usual sources; flag only rows that came another way.
+    // The account header already names its usual sources; flag only rows that came another way,
+    // and always flag archive imports so historical records stay distinct from live portal sync.
     const usual = rowAcct
       ? new Set([rowAcct.channel, rowAcct.secondary_channel].filter(Boolean).map((c) => fmtChannel(c, rowAcct)))
       : new Set();
-    const srcBadge = usual.has(srcLabel)
-      ? ""
-      : ` <span class="badge src-badge" title="${esc(fmtChannelDetail(d.channel, srcCtx))}">${esc(srcLabel)}</span>`;
+    const srcBadge = archiveImport
+      ? ` <span class="badge src-badge" data-archive-import-badge="1" title="${esc(fmtChannelDetail(d.channel, srcCtx))}">${esc(srcLabel)}</span>`
+      : (usual.has(srcLabel)
+          ? ""
+          : ` <span class="badge src-badge" title="${esc(fmtChannelDetail(d.channel, srcCtx))}">${esc(srcLabel)}</span>`);
+    const visibleVersions = findVisibleArchiveVersions(d, docs);
+    const versionsBadge = visibleVersions.length > 1
+      ? ` <span class="badge" data-visible-versions="${esc(visibleVersions.length)}" title="Other versions of this archive document are visible. More may exist.">${esc(visibleVersions.length)} visible versions</span>`
+      : "";
+    const archiveMetaParts = archiveImport
+      ? [
+          originProvider ? `Original provider: ${originProvider}` : "",
+          d.captured_at ? `Imported ${fmtShortDate(d.captured_at)}` : "",
+          d.accounting_role && d.accounting_role !== "unmapped" ? `Role: ${fmtRole(d.accounting_role)}` : "",
+        ].filter(Boolean)
+      : [];
+    const archiveSubline = archiveMetaParts.length
+      ? `<div class="sub-muted" data-archive-import-meta="1">${esc(archiveMetaParts.join(" · "))}</div>`
+      : "";
     const fmt = docFormat(d, cleanTitle);
     const decodeChip = decodeStatusChip(d.decode_status);
     const details = [
       d.filename,
       d.source_bytes ? fmtBytes(d.source_bytes) : "",
-      d.captured_at ? `captured ${fmtShortDate(d.captured_at)}` : "",
+      d.captured_at ? `${archiveImport ? "imported" : "captured"} ${fmtShortDate(d.captured_at)}` : "",
+      originProvider ? `original provider: ${originProvider}` : "",
       `via ${fmtChannelDetail(d.channel, srcCtx) || srcLabel}`,
     ].filter(Boolean).join(" · ");
     const acctCol = showAccount
@@ -1126,7 +1164,7 @@ export function renderFilingsTableRows(docs, { showAccount = false, legs = [], s
       <td class="col-period" title="${esc(fmtPeriodExact(d))}">${esc(fmtPeriod(d))}</td>
       ${subacctCol}
       <td class="col-doc">
-        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}${decodeChip ? ` ${decodeChip}` : ""}${fromArchiveBadgeHtml(d)}
+        <a class="doc-title-link" href="${esc(docUrl)}" data-doc-link="${esc(d.document_id)}" title="${esc(details)}">${esc(cleanTitle)}</a>${fmt ? ` <span class="fmt-badge">${esc(fmt)}</span>` : ""}${srcBadge}${versionsBadge}${decodeChip ? ` ${decodeChip}` : ""}${fromArchiveBadgeHtml(d)}${archiveSubline}
       </td>
     </tr>`;
   }).join("");
@@ -1270,16 +1308,24 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
     const sourceBuckets = (counts) => {
       const all = Object.values(counts).reduce((n, v) => n + Number(v || 0), 0);
       const upload = Number(counts.upload || 0);
-      return { "": all, feeds: all - upload, upload };
+      const archiveImport = Number(counts.archive_import || 0);
+      return { "": all, feeds: all - upload - archiveImport, upload, archive_import: archiveImport };
     };
     const srcNow = sourceBuckets(facets.channel);
     const srcScope = sourceBuckets(scope.channel);
-    const showSource = (srcScope.feeds > 0 && srcScope.upload > 0) || Boolean(state.channelFilter);
+    const hasArchiveImports = srcScope.archive_import > 0 || state.channelFilter === "archive_import";
+    const showSource = (srcScope.feeds > 0 && srcScope.upload > 0) || hasArchiveImports || Boolean(state.channelFilter);
+    const sourceOptions = [
+      ["", "All"],
+      ["feeds", "Fetched"],
+      ["upload", "Uploaded"],
+      ...(hasArchiveImports ? [["archive_import", "Imported from archive"]] : []),
+    ];
     const sourceSelect = showSource
-      ? `<label class="filter-select" title="Fetched: from the provider website, app or file feed. Uploaded: added by hand.">
+      ? `<label class="filter-select" title="Fetched: from the provider website, app or file feed. Uploaded: added by hand. Imported from archive: historical archive imports.">
           <span>Source</span>
           <select id="source-filter" aria-label="Document source">
-            ${[["", "All"], ["feeds", "Fetched"], ["upload", "Uploaded"]].map(([k, label]) => `<option value="${k}" data-count="${srcNow[k]}"${state.channelFilter === k ? " selected" : ""}>${label} (${esc(srcNow[k])})</option>`).join("")}
+            ${sourceOptions.map(([k, label]) => `<option value="${k}" data-count="${srcNow[k]}"${state.channelFilter === k ? " selected" : ""}>${label} (${esc(srcNow[k])})</option>`).join("")}
           </select>
         </label>`
       : "";
@@ -1330,10 +1376,27 @@ export async function renderAccountDocumentsSubpane(container, overview, append 
             <tbody id="filings-tbody"${groupByYear ? ` data-group-year="1" data-last-year="${esc(firstPage.last)}"` : ""}>${firstPage.html}</tbody>
           </table></div>`
       : `<div class="loading">${esc(emptyDocsMessage({ anyFilter, period: state.periodFilter, showSynciDrawer }))}</div>`;
+    const visibleArchiveDocs = docs.filter((d) => isArchiveImportDoc(d));
+    const archiveBannerHtml = (srcScope.archive_import > 0 || visibleArchiveDocs.length > 0)
+      ? (() => {
+          const providers = [...new Set(visibleArchiveDocs.map((d) => formatArchiveOriginProvider(d)).filter(Boolean))];
+          const latestImport = visibleArchiveDocs
+            .map((d) => String(d.captured_at || ""))
+            .filter(Boolean)
+            .sort()
+            .pop();
+          const summaryBits = [
+            `${visibleArchiveDocs.length || srcScope.archive_import} historical archive ${((visibleArchiveDocs.length || srcScope.archive_import) === 1 ? "import" : "imports")} visible`,
+            providers.length ? `from ${providers.join(", ")}` : "",
+            latestImport ? `latest import ${fmtShortDate(latestImport)}` : "",
+          ].filter(Boolean).join(" · ");
+          return `<div class="proof-banner" data-archive-import-banner="1"><span><b>Imported from archive:</b> ${esc(summaryBits)}. Archive imports stay separate from live portal freshness; only visible authorized records are shown and this listing may not be complete.</span></div>`;
+        })()
+      : "";
     const moreHtml = state.docHasMore
       ? `<div class="load-more-row"><button type="button" class="btn btn-xs" id="load-more-btn">Load more documents</button></div>`
       : "";
-    container.innerHTML = `${monthGridHtml}${toolbarHtml}${periodBanner}${synciDrawerHtml}${tableHtml}${moreHtml}`;
+    container.innerHTML = `${monthGridHtml}${toolbarHtml}${periodBanner}${archiveBannerHtml}${synciDrawerHtml}${tableHtml}${moreHtml}`;
 
     const synciDrawer = container.querySelector("#synci-captures-drawer");
     if (synciDrawer) {

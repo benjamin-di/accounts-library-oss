@@ -1,12 +1,15 @@
 import {
   api,
   archiveContentsHtml,
+  archiveImportStripHtml,
   archiveStripHtml,
   buildDocUrl,
   canEditLedger,
   debounce,
+  archiveVersionKey,
   extractionErrorBannerHtml,
   esc,
+  findVisibleArchiveVersions,
   fmtBytes,
   fmtChannel,
   fmtChannelDetail,
@@ -16,11 +19,13 @@ import {
   fmtRole,
   fmtScope,
   fmtShortDate,
+  formatArchiveOriginProvider,
   formatPreviewCell,
   highlightTermHtml,
   highlightTermsInHtml,
   hooks,
   humanizeDocTitle,
+  isArchiveImportDoc,
   isExplicitLedgerDenialError,
   isUnmappedAccount,
   ledgerParam,
@@ -909,11 +914,33 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
   const outlineStartsOpen = !outlineIsCollapsible;
 
   // A direct link draws before /api/accounts arrives; the document carries its account's name for that case.
+  const archiveImport = isArchiveImportDoc(doc);
+  const originProvider = archiveImport ? formatArchiveOriginProvider(doc) : "";
   const acctDisplayName = state.accounts.find((a) => a.account_id === doc.account_id)?.display_name
-    || doc.account_display_name || doc.account_id;
+    || doc.account_display_name
+    || (archiveImport && isUnmappedAccount(doc) ? "Needs Triage" : doc.account_id);
   // The tab is the only place two open documents are told apart, and the title no longer carries a period.
   const tabPeriod = fmtPeriod(doc, "");
   setPageTitle(tabPeriod ? `${humanizeDocTitle(doc)} · ${tabPeriod}` : humanizeDocTitle(doc));
+
+  const archiveImportBadge = archiveImport
+    ? `<span class="badge" data-archive-import-badge="1" title="${esc(fmtChannelDetail(doc.channel, doc))}">Imported from archive</span>`
+    : "";
+  const fileMetaParts = archiveImport
+    ? [
+        `<span class="mono">${esc(doc.filename)}</span>`,
+        doc.source_bytes ? esc(fmtBytes(doc.source_bytes)) : "",
+        doc.captured_at ? `imported ${esc(fmtShortDate(doc.captured_at))}` : "",
+        originProvider ? `original provider: ${esc(originProvider)}` : "",
+        doc.accounting_role && doc.accounting_role !== "unmapped" ? `role: ${esc(fmtRole(doc.accounting_role))}` : "",
+        `<span title="${esc(fmtChannelDetail(doc.channel, doc))}">Imported from archive</span>`,
+      ]
+    : [
+        `<span class="mono">${esc(doc.filename)}</span>`,
+        doc.source_bytes ? esc(fmtBytes(doc.source_bytes)) : "",
+        doc.captured_at ? `captured ${esc(fmtShortDate(doc.captured_at))}` : "",
+        `<span title="${esc(fmtChannelDetail(doc.channel, doc))}">via ${esc(fmtChannel(doc.channel, doc))}</span>`,
+      ];
 
   pane.innerHTML = `
     <div class="reader-toolbar">
@@ -922,15 +949,11 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
         <b class="reader-title" title="${esc(humanizeDocTitle(doc))}">${esc(humanizeDocTitle(doc))}</b>
         <span class="badge info">${esc(fmtFamily(doc.artifact_family))}</span>
         <span class="badge">${esc(fmtScope(doc.owner_scope))}</span>
+        ${archiveImportBadge}
         ${ocrFailedBadge}
         <span class="acct-meta reader-meta-inline" title="${esc(acctDisplayName)}"><span class="reader-acct-name" data-acct-id="${esc(doc.account_id)}">${esc(acctDisplayName)}</span> · <span title="${esc(fmtPeriodExact(doc))}">${esc(fmtPeriod(doc, "Undated"))}</span></span>
       </div>
-      <div class="toolbar-row reader-file-meta acct-meta">${[
-        `<span class="mono">${esc(doc.filename)}</span>`,
-        doc.source_bytes ? esc(fmtBytes(doc.source_bytes)) : "",
-        doc.captured_at ? `captured ${esc(fmtShortDate(doc.captured_at))}` : "",
-        `<span title="${esc(fmtChannelDetail(doc.channel, doc))}">via ${esc(fmtChannel(doc.channel, doc))}</span>`,
-      ].filter(Boolean).join(" · ")}</div>
+      <div class="toolbar-row reader-file-meta acct-meta">${fileMetaParts.filter(Boolean).join(" · ")}</div>
       <div class="toolbar-row reader-toolbar-actions">
         ${canToggle ? `<div class="reader-mode-toggle" role="group" aria-label="Document view mode">
           ${hasClean ? `<button type="button" class="${defaultMode === "clean" ? "active" : ""}" data-reader-mode="clean">Clean copy</button>` : ""}
@@ -948,6 +971,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       </div>
     </div>
     ${archive ? archiveStripHtml(archive, doc.document_id, `/api/documents/${encodeURIComponent(archive.document_id)}/raw?${ledgerParam()}`) : ""}
+    <div id="reader-versions-host"></div>
     ${extractionErrorBannerHtml(doc)}
     ${proofBannerHtml}
     <div id="reader-layout" class="reader-layout${showOutlineNow ? "" : " no-outline"}">
@@ -1179,6 +1203,30 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       openDocument(a.dataset.archiveDoc, true);
     });
   });
+
+  if (!isUnmappedAccount(doc) && archiveVersionKey(doc)) {
+    api(
+      `/api/documents?${ledgerParam()}&account_id=${encodeURIComponent(doc.account_id)}&channel=archive_import&limit=100`
+    ).then((res) => {
+        if (seq !== state.renderSeq) return;
+        const versions = findVisibleArchiveVersions(doc, res?.documents || []);
+        if (versions.length < 2) return;
+        const host = document.getElementById("reader-versions-host");
+        if (!host) return;
+        host.innerHTML = archiveImportStripHtml(versions, doc.document_id);
+        host.querySelectorAll("[data-version-doc]").forEach((a) => {
+          a.addEventListener("click", (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button === 1) return;
+            ev.preventDefault();
+            if (a.dataset.versionDoc !== doc.document_id) {
+              openDocument(a.dataset.versionDoc, true);
+            }
+          });
+        });
+      }).catch(() => {
+        /* visible version strip is best-effort over already authorized records */
+      });
+  }
   if (prevId) {
     document.getElementById("diff-btn").addEventListener("click", async () => {
       const drawer = document.getElementById("diff-drawer");

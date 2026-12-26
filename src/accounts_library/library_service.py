@@ -456,12 +456,35 @@ def ingest_document_bytes(
         else ""
     )
 
-    if isinstance(channel, str) and channel.strip():
-        eff_channel = channel.strip()
+    raw_explicit_channel = channel.strip().lower() if isinstance(channel, str) and channel.strip() else ""
+    raw_default_channel = default_channel.strip().lower() if isinstance(default_channel, str) else ""
+    prov_channel_vals = {
+        v.strip().lower()
+        for v in (
+            prov.get("channel"),
+            prov.get("runner"),
+            prov_meta.get("channel"),
+            prov_meta.get("runner"),
+        )
+        if isinstance(v, str) and v.strip()
+    }
+    if (
+        raw_explicit_channel == "archive_import"
+        or raw_default_channel == "archive_import"
+        or "archive_import" in prov_channel_vals
+    ):
+        raise ServiceError(
+            "archive_route_required",
+            400,
+            detail="archive_import requires the dedicated archive ingest route.",
+        )
+
+    if raw_explicit_channel:
+        eff_channel = raw_explicit_channel
     elif allow_provenance_channel_override and prov_provider:
         eff_channel = "statement-fetch"
     else:
-        eff_channel = default_channel.strip()
+        eff_channel = raw_default_channel
 
     prov_ledger = prov.get("ledger_id") if isinstance(prov.get("ledger_id"), str) else None
     if allow_provenance_ledger_override:

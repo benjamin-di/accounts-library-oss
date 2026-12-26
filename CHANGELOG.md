@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.1.0] - 2026-12-27
+
+### Added
+
+- Accept verified PaperPull PDFs through a dedicated archive endpoint. Exact account rules control filing, with private review for unmapped sources.
+- Show archive provenance and related versions separately from portal freshness. Preserve delivery associations through replays, filing and Trash.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 5.0.0 storage. Stop archive uploads and pause workspace sharing and automatic filing before returning to 5.0.0. Older filing actions can grant consumers access to imported documents. Keep the database and original files together. The older server preserves the extra table but cannot accept uploads or distinguish the archive channel in freshness displays.
+
 ## [5.0.0] - 2026-12-27
 
 ### Changed

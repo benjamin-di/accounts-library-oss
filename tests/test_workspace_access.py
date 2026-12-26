@@ -534,3 +534,24 @@ def test_a_change_between_two_reads_cannot_combine_into_access(
     else:
         res = lib.internal("/internal/alias", path="vault/a.pdf")
     assert raced and res.status_code == 404
+
+
+def test_archive_only_document_never_inherits_account_grant(lib: Library) -> None:
+    import hashlib
+    lib.toggle(True)
+    initial = lib.discovered()[0]["total_document_count"]
+    data = b"%PDF-1.4\n% synthetic archive test\n%%EOF"
+    digest = hashlib.sha256(data).hexdigest()
+    assert lib.store.accept_archive(
+        data, actor="alice", ledger_id=lib.lid, account_id=lib.shared, owner_scope="ledger",
+        provider_slug="example", source_id="a"*64, record_id="b"*64, component_id="c"*64,
+        delivery_id="d"*64, sha256=digest, restricted=False,
+    ) == "created"
+    _seed_promoted_extraction(lib.store, digest)
+    assert not lib.readable(digest)
+    assert lib.discovered()[0]["total_document_count"] == initial
+    # The channel remains a separate guard even if an older filing tool sets the binding role.
+    lib.sql("UPDATE document_bindings SET accounting_role='archive' WHERE source_sha256=?", digest)
+    assert not lib.readable(digest)
+    assert lib.discovered()[0]["total_document_count"] == initial
+    assert lib.readable(lib.doc.source_sha256) == ALL_ROUTES

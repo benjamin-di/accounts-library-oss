@@ -18,11 +18,12 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import anyio
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Route
 
-from accounts_library import __version__
+from accounts_library import __version__, archive_ingest
 from accounts_library.cas import CorruptedObjectError, SymlinkRejectedError, validate_sha256
 from accounts_library.catalog import AccountsCatalog, RoutingRule
 from accounts_library.channels import (
@@ -376,6 +377,8 @@ def _doc_json(doc: DocumentRecord, *, parent_visible: bool = False) -> dict[str,
         except ValueError:
             prov_obj = None
         if isinstance(prov_obj, dict):
+            if doc.channel == "archive_import" and re.fullmatch("[a-f0-9]{64}", str(prov_obj.get("archive_version_key", ""))):
+                payload["archive_version_key"] = prov_obj["archive_version_key"]
             doc_lid = str(doc.ledger_id or "").strip().lower()
             doc_period_label = str(doc.period_label or "").strip()
             is_unmapped = str(doc.account_id or "").strip().lower().startswith("unmapped:")
@@ -2643,12 +2646,15 @@ def build_web_routes(
         if parsed_rule.owner_scope is not None and not scope_is_subset(parsed_rule.owner_scope, acct_scope):
             return _json({"error": "forbidden_scope"}, 403)
 
-        apply_to_unmapped = body.get("apply_to_unmapped") is True
+        is_archive_rule = (parsed_rule.channel or "").strip().lower() == "archive_import"
+        apply_to_unmapped = body.get("apply_to_unmapped") is True and not is_archive_rule
         dry_run = body.get("dry_run") is True
         confirm_share = body.get("confirm_share") is True
         eff_scope = parsed_rule.owner_scope or acct_scope
 
         def _scan_unmapped_in_tx() -> list[Any]:
+            if is_archive_rule:
+                return []
             matched: list[Any] = []
             offset = 0
             page_size = 500
@@ -2659,6 +2665,8 @@ def build_web_routes(
                 if not batch:
                     break
                 for udoc in batch:
+                    if str(getattr(udoc, "channel", "") or "").strip().lower() == "archive_import":
+                        continue
                     urouting = extract_document_routing_inputs(udoc)
                     if parsed_rule.matches(
                         rel_path=urouting["rel_path"],
@@ -4733,6 +4741,19 @@ def build_web_routes(
                 return _json({"error": "invalid_content_length"}, 400)
         form = await request.form(max_files=1, max_fields=20)
         try:
+            norm_default_channel = default_channel.strip().lower()
+            form_channels = [
+                v.strip().lower()
+                for key in ("channel", "runner")
+                for v in form.getlist(key)
+                if isinstance(v, str) and v.strip()
+            ]
+            if (
+                "archive" in form
+                or norm_default_channel == "archive_import"
+                or "archive_import" in form_channels
+            ):
+                return _json({"error": "archive_route_required"}, 400)
             upload = form.get("file")
             if upload is None or not hasattr(upload, "read"):
                 return _json({"error": "missing_file"}, 400)
@@ -4761,6 +4782,17 @@ def build_web_routes(
                     prov = parsed
                 except ValueError:
                     return _json({"error": "invalid_provenance"}, 400)
+            prov_meta = prov.get("meta") if isinstance(prov.get("meta"), dict) else {}
+            if any(
+                isinstance(v, str) and v.strip().lower() == "archive_import"
+                for v in (
+                    prov.get("channel"),
+                    prov.get("runner"),
+                    prov_meta.get("channel"),
+                    prov_meta.get("runner"),
+                )
+            ):
+                return _json({"error": "archive_route_required"}, 400)
             raw_run_id = form.get("run_id")
             run_id_str = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
             raw_prov_run_id = prov.get("run_id")
@@ -4776,11 +4808,11 @@ def build_web_routes(
                     if not prov.get("runner"):
                         prov = {**prov, "runner": inferred_runner}
                 else:
-                    resolved_channel = default_channel
+                    resolved_channel = norm_default_channel
             else:
                 raw_ch = form.get("channel")
                 if isinstance(raw_ch, str) and raw_ch.strip():
-                    resolved_channel = raw_ch.strip()
+                    resolved_channel = raw_ch.strip().lower()
 
             raw_scope = form.get("owner_scope")
             owner_scope_str = raw_scope if isinstance(raw_scope, str) else None
@@ -4916,6 +4948,37 @@ def build_web_routes(
             require_existing_writable_account=True,
             restricted_route_to_triage=True,
         )
+
+    async def _archive_ingest(request: Request) -> Response:
+        person = resolve_ingest_actor(request.headers.get("authorization"), ingest_tokens, allowed_persons=allowed_persons)
+        if person is None:
+            return _json({"error": "unauthorized"}, 401)
+        asserted = (request.headers.get(get_identity_actor_header()) or "").strip().lower()
+        if asserted and asserted != person:
+            return _json({"error": "actor_mismatch"}, 403)
+        try:
+            length = int(request.headers.get("content-length", "0"))
+            if not 0 < length <= MAX_MULTIPART_BODY_BYTES:
+                return _json({"error": "invalid_archive_size"}, 413)
+            async with request.form(max_files=1, max_fields=1, max_part_size=8192) as form:
+                raw = form.get("archive")
+                upload = form.get("file")
+                if not isinstance(raw, str) or not isinstance(upload, UploadFile):
+                    return _json({"error": "invalid_archive_form"}, 400)
+                item = archive_ingest.Envelope.model_validate_json(raw)
+                if item.actor != person:
+                    return _json({"error": "actor_mismatch"}, 403)
+                data = await upload.read(MAX_UPLOAD_BYTES + 1)
+            disposition = await anyio.to_thread.run_sync(archive_ingest.accept, store, _resolve_live_catalog, item, data)
+        except PermissionError:
+            return _json({"error": "forbidden_destination"}, 403)
+        except (ValueError, KeyError):
+            return _json({"error": "invalid_archive_delivery"}, 400)
+        if disposition == "conflict":
+            return _json({"error": "delivery_conflict"}, 409)
+        return _json({"schema_version": item.schema_version, "actor": person, "ledger_id": item.ledger_id,
+                      "delivery_id": item.delivery_id, "sha256": item.sha256, "disposition": disposition},
+                     201 if disposition == "created" else 200)
 
     async def _internal_ingest(request: Request) -> Response:
         bound_person = resolve_ingest_actor(
@@ -5171,6 +5234,8 @@ def build_web_routes(
         account_id = str(body.get("account_id") or "").strip() or None
         channel = str(body.get("channel") or "push").strip().lower() or "push"
         runner = str(body.get("runner") or "").strip().lower()
+        if channel == "archive_import" or runner == "archive_import":
+            return _json({"error": "archive_route_required"}, 400)
         inferred_runner = _resolve_bridge_runner(bound_person, run_id)
         if not runner and inferred_runner:
             runner = inferred_runner
@@ -5735,6 +5800,7 @@ def build_web_routes(
         Route("/internal/pins", _internal_pins_list, methods=["GET"]),
         Route("/internal/pins", _internal_pins_create, methods=["POST"]),
         Route("/internal/pins", _internal_pins_delete, methods=["DELETE"]),
+        Route("/internal/ingest/archive/v1", _archive_ingest, methods=["POST"]),
         Route("/internal/ingest", _internal_ingest, methods=["POST"]),
         Route("/internal/ingest/complete", _internal_ingest_complete, methods=["POST"]),
         Route("/assets/{ver}/{asset_path:path}", _serve_versioned_asset, methods=["GET"]),

@@ -12,6 +12,7 @@ export const CHANNEL_LABELS = {
   onedrive_inbox: "OneDrive inbox",
   "statement-fetch": "Website",
   "staged-build": "Staged import",
+  archive_import: "Imported from archive",
 };
 
 // How a document was fetched, for tooltips; the visible label stays the user-facing source above.
@@ -24,6 +25,7 @@ export const CHANNEL_DETAILS = {
   upload: "Uploaded by hand",
   synci: "Daily Synci bank-feed snapshot",
   portfolio_flex_export: "IBKR Flex query export",
+  archive_import: "Imported from a historical document archive (separate from live portal freshness)",
 };
 
 // Document-list source filter: two buckets the user cares about. Runner detail stays in tooltips.
@@ -32,10 +34,11 @@ export const SOURCE_FILTERS = [
   { key: "upload", label: "Uploaded" },
 ];
 
-/** Map any legacy ?channel= value onto the source filter buckets ("" | "feeds" | "upload"). */
+/** Map any legacy ?channel= value onto the source filter buckets ("" | "feeds" | "upload" | "archive_import"). */
 export function normalizeSourceFilter(channel) {
   const ch = String(channel || "").trim().toLowerCase();
   if (!ch || ch === "synci" || ch === "portal") return "";
+  if (ch === "archive_import") return "archive_import";
   return ch === "upload" ? "upload" : "feeds";
 }
 
@@ -43,7 +46,7 @@ export function normalizeSourceFilter(channel) {
 export const FAMILY_FILTER_ORDER = [
   "estatement", "credit_card_statement", "transactions_csv", "transactions", "csv",
   "trade_confirmation", "broker_report", "holdings", "nav", "quarterly", "distribution",
-  "capital_call", "tax", "audit", "advice", "legal", "mt_message", "edoc", "note", "screenshot", "other",
+  "capital_call", "tax", "audit", "advice", "legal", "mt_message", "edoc", "archive", "note", "screenshot", "other",
 ];
 
 export function orderFamilies(families) {
@@ -109,6 +112,7 @@ export const FAMILY_LABELS = {
   legal: "Legal & Forms",
   mt_message: "MT Message",
   edoc: "eDoc",
+  archive: "Archive",
   note: "Note",
   other: "Other",
 };
@@ -886,7 +890,7 @@ export function isAutoRow(row, manualChannels = state.me?.manual_channels) {
   if (Array.isArray(manualChannels) && manualChannels.length > 0) {
     return !manualChannels.some((m) => String(m || "").trim().toLowerCase() === ch);
   }
-  return !PORTAL_RUNNER_CHANNELS.has(ch) && ch !== "upload" && ch !== "push" && ch !== "manual";
+  return !PORTAL_RUNNER_CHANNELS.has(ch) && ch !== "upload" && ch !== "push" && ch !== "manual" && ch !== "archive_import";
 }
 
 export function isUnmappedAccount(a) {
@@ -905,6 +909,114 @@ export function getTriageCount() {
 
 export function fmtRole(role) {
   return ROLE_LABELS[role] || role || "Primary Statement";
+}
+
+/** True only when the document explicitly arrived via the archive_import channel (never inferred from filename). */
+export function isArchiveImportDoc(doc) {
+  return String(doc?.channel || "").trim().toLowerCase() === "archive_import";
+}
+
+/** Reject filesystem paths and opaque UUID/private identifiers before rendering provenance text. */
+export function isSafeDisplayProvenanceValue(val) {
+  const s = String(val ?? "").trim();
+  if (!s) return false;
+  if (/[\\/]/.test(s) || s.includes("..")) return false;
+  if (isOpaqueUuidId(s)) return false;
+  if (/^unmapped:/i.test(s)) return false;
+  return true;
+}
+
+/** Extract the normalized original provider slug from structured provider='paperpull:<slug>' metadata. */
+export function archiveOriginProviderSlug(doc) {
+  const prov = parseProvenance(doc);
+  const raw = String(doc?.provider || prov.provider || "").trim();
+  if (!raw) return "";
+  const lower = raw.toLowerCase();
+  const slug = lower.startsWith("paperpull:")
+    ? raw.slice("paperpull:".length).trim().toLowerCase()
+    : (isArchiveImportDoc(doc) ? lower : "");
+  if (!slug || slug === "upload" || slug === "archive_import") return "";
+  if (!isSafeDisplayProvenanceValue(slug)) return "";
+  return slug;
+}
+
+/** Human-readable original provider name for an archive import; empty if absent or unsafe. */
+export function formatArchiveOriginProvider(doc) {
+  const slug = archiveOriginProviderSlug(doc);
+  if (!slug) return "";
+  if (PROVIDER_LABELS[slug]) return PROVIDER_LABELS[slug];
+  const words = slugWords(slug.split(/[-_]+/).filter(Boolean));
+  return words.map((w) => (/^[A-Z0-9]+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(" ");
+}
+
+/** Only the archive service can establish a shared source component. */
+export function archiveVersionKey(doc) {
+  const key = doc?.archive_version_key;
+  return isArchiveImportDoc(doc) && /^[a-f0-9]{64}$/.test(key || "") ? key : "";
+}
+
+function subaccountPlacementCompatible(a, b) {
+  const aScope = String(a?.placement_scope || "");
+  const bScope = String(b?.placement_scope || "");
+  const aIds = Array.isArray(a?.subaccount_ids) ? a.subaccount_ids.filter(Boolean) : [];
+  const bIds = Array.isArray(b?.subaccount_ids) ? b.subaccount_ids.filter(Boolean) : [];
+  if (aScope === "subaccounts" && bScope === "subaccounts" && aIds.length && bIds.length) {
+    return aIds.some((id) => bIds.includes(id));
+  }
+  return true;
+}
+
+/**
+ * Return already-visible authorized versions sharing the same mapped account and archive component
+ * whenever at least one version is an archive import. Never infers identity by filename.
+ */
+export function findVisibleArchiveVersions(doc, visibleDocs) {
+  if (!doc || !doc.account_id || isUnmappedAccount(doc)) return [];
+  const key = archiveVersionKey(doc);
+  if (!key) return [];
+  const byId = new Map();
+  for (const candidate of [doc, ...(Array.isArray(visibleDocs) ? visibleDocs : [])]) {
+    if (!candidate || !candidate.document_id || !candidate.account_id || isUnmappedAccount(candidate)) continue;
+    if (candidate.account_id !== doc.account_id) continue;
+    if (archiveVersionKey(candidate) !== key) continue;
+    if (!subaccountPlacementCompatible(doc, candidate)) continue;
+    if (!byId.has(candidate.document_id)) byId.set(candidate.document_id, candidate);
+  }
+  const matches = [...byId.values()];
+  if (matches.length < 2 || !matches.some((d) => isArchiveImportDoc(d))) return [];
+  matches.sort((a, b) => {
+    const dt = String(b.captured_at || "").localeCompare(String(a.captured_at || ""));
+    if (dt !== 0) return dt;
+    const arch = Number(isArchiveImportDoc(a)) - Number(isArchiveImportDoc(b));
+    if (arch !== 0) return arch;
+    return String(a.document_id || "").localeCompare(String(b.document_id || ""));
+  });
+  return matches;
+}
+
+/** Reader strip listing already-visible authorized versions without claiming completeness or leaking paths/IDs. */
+export function archiveImportStripHtml(versions, currentDocId) {
+  if (!Array.isArray(versions) || versions.length < 2) return "";
+  const tabs = versions.map((v) => {
+    const isArch = isArchiveImportDoc(v);
+    const origin = isArch ? formatArchiveOriginProvider(v) : "";
+    const dateLabel = v.captured_at ? `${isArch ? "imported" : "captured"} ${fmtShortDate(v.captured_at)}` : "";
+    const roleLabel = v.accounting_role && v.accounting_role !== "unmapped" ? fmtRole(v.accounting_role) : "";
+    const parts = [
+      isArch ? "Imported from archive" : fmtChannel(v.channel, v),
+      origin,
+      dateLabel,
+      roleLabel,
+    ].filter(Boolean);
+    const label = parts.join(" · ");
+    const current = v.document_id === currentDocId;
+    return `<a class="archive-tab${current ? " is-current" : ""}" href="${esc(buildDocUrl(v.document_id, { ledgerId: v.ledger_id }))}" data-version-doc="${esc(v.document_id)}"${current ? ' aria-current="page"' : ""}>${esc(label)}</a>`;
+  }).join("");
+  return `<nav class="archive-strip" data-archive-versions-strip="1" aria-label="Available visible versions">
+    <span class="badge">Available versions</span>
+    <span class="acct-meta">${esc(versions.length)} visible · may not be complete</span>
+    <span class="archive-tabs">${tabs}</span>
+  </nav>`;
 }
 
 function isZipDoc(d) {

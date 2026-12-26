@@ -18,7 +18,7 @@ BRIDGE_CHANNELS: frozenset[str] = frozenset({"laptop", "android"})
 STATEMENT_RUNNER_CHANNELS: frozenset[str] = frozenset({"vnc"}) | BRIDGE_CHANNELS
 
 # Channels a person drives (portal runners, uploads, pushes). Everything else is an automated feed.
-MANUAL_CHANNELS: frozenset[str] = STATEMENT_RUNNER_CHANNELS | frozenset({"upload", "push", "manual", ""})
+MANUAL_CHANNELS: frozenset[str] = STATEMENT_RUNNER_CHANNELS | frozenset({"archive_import", "upload", "push", "manual", ""})
 
 # Documents a bridge job may have delivered: legacy ``push`` rows plus first-class runner channels.
 BRIDGE_DELIVERY_CHANNELS: frozenset[str] = frozenset({"push"}) | BRIDGE_CHANNELS
@@ -27,7 +27,7 @@ BRIDGE_DELIVERY_CHANNELS: frozenset[str] = frozenset({"push"}) | BRIDGE_CHANNELS
 RUNNER_DELIVERY_CHANNELS: frozenset[str] = BRIDGE_DELIVERY_CHANNELS | frozenset({"vnc", "statement-fetch"})
 
 # Values that never name an account's primary (feed) channel.
-NON_PRIMARY_CHANNELS: frozenset[str] = RUNNER_DELIVERY_CHANNELS | frozenset({"upload", "portal"})
+NON_PRIMARY_CHANNELS: frozenset[str] = RUNNER_DELIVERY_CHANNELS | frozenset({"archive_import", "upload", "portal"})
 
 
 def sql_in_list(values: Iterable[str]) -> str:

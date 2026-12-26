@@ -1823,6 +1823,168 @@ def _is_valid_iso_date10(val: str) -> bool:
     return True
 
 
+_ARCHIVE_CHANNEL = "archive_import"
+_ARCHIVE_ARTIFACT_FAMILY = "archive"
+_ARCHIVE_PROVIDER_PREFIX = "paperpull:"
+_ARCHIVE_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ARCHIVE_PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+_ARCHIVE_ACCEPTANCES_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS archive_acceptances (
+    ledger_id TEXT NOT NULL REFERENCES ledgers(ledger_id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    component_id TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    target_account_id TEXT NOT NULL DEFAULT '',
+    target_owner_scope TEXT NOT NULL CHECK(target_owner_scope IN ('ledger', 'private')),
+    document_id TEXT REFERENCES documents(document_id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (ledger_id, actor, delivery_id)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_acceptances_component
+    ON archive_acceptances(ledger_id, actor, source_id, record_id, component_id, source_sha256);
+CREATE INDEX IF NOT EXISTS idx_archive_acceptances_doc
+    ON archive_acceptances(document_id);
+"""
+
+
+def _validate_archive_hex64(value: Any, *, field: str) -> str:
+    if not isinstance(value, str) or not _ARCHIVE_HEX64_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}: expected 64-character lowercase hex.")
+    return value
+
+
+def _validate_archive_provider_slug(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Invalid provider_slug: expected string.")
+    cleaned = value.strip().lower()
+    if not _ARCHIVE_PROVIDER_SLUG_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid provider_slug: {value!r}")
+    return cleaned
+
+
+def _validate_archive_owner_scope(value: Any, *, account_id: str | None) -> OwnerScope:
+    if not isinstance(value, str):
+        raise ValueError("Invalid owner_scope: expected string.")
+    cleaned = value.strip().lower()
+    if cleaned == "restricted":
+        raise PermissionError("Human actor cannot write owner_scope='restricted'.")
+    if cleaned not in ("ledger", "private"):
+        raise ValueError(f"Invalid owner_scope: {value!r}")
+    if account_id is None and cleaned != "private":
+        raise PermissionError("Unmapped archive review requires owner_scope='private'.")
+    return cleaned  # type: ignore[return-value]
+
+
+def _archive_triage_account_id(ledger_id: str, source_id: str, actor: str) -> str:
+    return f"unmapped:archive:{ledger_id}:{source_id}:{actor}"
+
+
+def _archive_safe_filename(component_id: str, sha256: str) -> str:
+    return f"archive_{component_id[:16]}_{sha256[:12]}.pdf"
+
+
+def _reattach_archive_acceptances_conn(
+    conn: sqlite3.Connection,
+    *,
+    old_document_id: str,
+    new_document_id: str,
+) -> int:
+    if not old_document_id or not new_document_id or old_document_id == new_document_id:
+        return 0
+    return conn.execute(
+        "UPDATE archive_acceptances SET document_id = ? WHERE document_id = ?",
+        (new_document_id, old_document_id),
+    ).rowcount
+
+
+def _archive_doc_suppression_state_conn(conn: sqlite3.Connection, document_id: str | None) -> str:
+    if not document_id:
+        return "suppressed"
+    active = conn.execute(
+        "SELECT 1 FROM document_bindings WHERE document_id = ? AND is_active = 1 LIMIT 1",
+        (document_id,),
+    ).fetchone()
+    if active is not None:
+        return "live"
+    superseded = conn.execute(
+        """
+        SELECT 1 FROM document_bindings
+        WHERE document_id = ? AND is_active = 0 AND superseded_by IS NOT NULL
+        LIMIT 1
+        """,
+        (document_id,),
+    ).fetchone()
+    if superseded is not None:
+        in_trash = conn.execute(
+            "SELECT 1 FROM document_trash WHERE document_id = ? LIMIT 1",
+            (document_id,),
+        ).fetchone()
+        if in_trash is None:
+            return "live"
+    return "suppressed"
+
+
+def _validate_accept_archive_inputs(
+    data: bytes,
+    *,
+    ledger_id: str,
+    account_id: str | None,
+    owner_scope: str,
+    provider_slug: str,
+    source_id: str,
+    record_id: str,
+    component_id: str,
+    delivery_id: str,
+    sha256: str,
+    restricted: bool,
+) -> tuple[str, str | None, OwnerScope, str, str, str, str, str, str]:
+    if not isinstance(data, bytes) or not data:
+        raise ValueError("Archive payload data must be non-empty bytes.")
+    if not isinstance(ledger_id, str) or not ledger_id.strip():
+        raise ValueError("ledger_id must be a non-empty string.")
+    lid = ledger_id.strip().lower()
+
+    clean_account_id: str | None
+    if account_id is None:
+        clean_account_id = None
+    else:
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("account_id must be a non-empty string or None.")
+        clean_account_id = account_id.strip()
+        if clean_account_id.lower().startswith("unmapped:"):
+            raise ValueError("Unmapped archive review must pass account_id=None.")
+
+    scope = _validate_archive_owner_scope(owner_scope, account_id=clean_account_id)
+    clean_slug = _validate_archive_provider_slug(provider_slug)
+    clean_source_id = _validate_archive_hex64(source_id, field="source_id")
+    clean_record_id = _validate_archive_hex64(record_id, field="record_id")
+    clean_component_id = _validate_archive_hex64(component_id, field="component_id")
+    clean_delivery_id = _validate_archive_hex64(delivery_id, field="delivery_id")
+    clean_sha256 = _validate_archive_hex64(sha256, field="sha256")
+    if not isinstance(restricted, bool):
+        raise ValueError("restricted must be a bool.")
+
+    actual_sha256 = hashlib.sha256(data).hexdigest()
+    if actual_sha256 != clean_sha256:
+        raise ValueError("Archive sha256 does not match data digest.")
+
+    return (
+        lid,
+        clean_account_id,
+        scope,
+        clean_slug,
+        clean_source_id,
+        clean_record_id,
+        clean_component_id,
+        clean_delivery_id,
+        clean_sha256,
+    )
+
+
 class LibraryStore:
     """Thread-safe SQLite WAL + CAS store (v2) with binding-based per-person and per-ledger isolation."""
 
@@ -2043,6 +2205,7 @@ class LibraryStore:
             conn.executescript(_ADDITIVE_SCHEMA_SQL)
             conn.executescript(workspace_access.SCHEMA_SQL)
             conn.executescript(change_log.SCHEMA_SQL)
+            conn.executescript(_ARCHIVE_ACCEPTANCES_SCHEMA_SQL)
             self._ensure_subaccount_coverage_columns(conn)
             self._ensure_document_reading_column(conn)
             self._ensure_multiuser_columns(conn)
@@ -3113,6 +3276,9 @@ class LibraryStore:
         from accounts_library.catalog import rules_conflict
 
         parsed_rule = rule if isinstance(rule, _RoutingRule) else _RoutingRule(**rule)
+        if (parsed_rule.channel == "archive_import" and authorize_actor_ledger
+                and parsed_rule.person != created_by.strip().lower()):
+            raise PermissionError("Archive rules must be created by the importing actor.")
         acct_id = account_id.strip()
         if acct_id.lower().startswith("unmapped:"):
             raise ValueError(f"Cannot attach routing rules to quarantine account: {acct_id!r}")
@@ -3307,6 +3473,8 @@ class LibraryStore:
         source_root: str = "",
         details: dict[str, Any] | None = None,
     ) -> str:
+        if (channel or "").strip().lower() == _ARCHIVE_CHANNEL:
+            raise ValueError("Use the dedicated archive acceptance route.")
         run_id = f"run_{uuid.uuid4().hex[:16]}"
         now = utc_now_iso()
         with self._tx() as conn:
@@ -3338,6 +3506,8 @@ class LibraryStore:
         by a different actor, ledger, or provider. Clamps ``channel`` to MANUAL_CHANNELS and records
         ``status='push'`` so manual push runs never pollute automated feed health or /api/feeds.
         """
+        if (channel or "").strip().lower() == _ARCHIVE_CHANNEL:
+            raise ValueError("Use the dedicated archive acceptance route.")
         clean_rid = (run_id or "").strip()
         clean_actor = (actor or "").strip().lower()
         clean_lid = (ledger_id or DEFAULT_LEDGER_ID).strip().lower()
@@ -3929,6 +4099,396 @@ class LibraryStore:
                     insert_only=insert_only,
                 )
 
+    def accept_archive(
+        self,
+        data: bytes,
+        *,
+        actor: str,
+        ledger_id: str,
+        account_id: str | None,
+        owner_scope: str,
+        provider_slug: str,
+        source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+        restricted: bool,
+        current_route: Callable[[], tuple[str | None, str]] | None = None,
+    ) -> str:
+        """Atomically accept an opaque archive delivery with actor+ledger isolation and suppression."""
+        who = _normalize_person(actor)
+        (
+            lid,
+            clean_account_id,
+            scope,
+            clean_slug,
+            clean_source_id,
+            clean_record_id,
+            clean_component_id,
+            clean_delivery_id,
+            clean_sha256,
+        ) = _validate_accept_archive_inputs(
+            data,
+            ledger_id=ledger_id,
+            account_id=account_id,
+            owner_scope=owner_scope,
+            provider_slug=provider_slug,
+            source_id=source_id,
+            record_id=record_id,
+            component_id=component_id,
+            delivery_id=delivery_id,
+            sha256=sha256,
+            restricted=restricted,
+        )
+        now = utc_now_iso()
+        with self._tx() as conn:
+            # BEGIN IMMEDIATE fences concurrent routing edits through commit.
+            if current_route and current_route() != (clean_account_id, scope):
+                return "conflict"
+            return self._accept_archive_conn(
+                conn,
+                data=data,
+                actor=who,
+                ledger_id=lid,
+                account_id=clean_account_id,
+                owner_scope=scope,
+                provider_slug=clean_slug,
+                source_id=clean_source_id,
+                record_id=clean_record_id,
+                component_id=clean_component_id,
+                delivery_id=clean_delivery_id,
+                sha256=clean_sha256,
+                restricted=restricted,
+                now=now,
+            )
+
+    def _accept_archive_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        data: bytes,
+        actor: str,
+        ledger_id: str,
+        account_id: str | None,
+        owner_scope: OwnerScope,
+        provider_slug: str,
+        source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+        restricted: bool,
+        now: str,
+    ) -> str:
+        """Execute atomic archive acceptance inside an active ``BEGIN IMMEDIATE`` transaction."""
+        ledger_info = self._require_ledger_editor_conn(
+            conn,
+            actor,
+            ledger_id,
+            require_groups=False,
+            min_role="editor",
+        )
+        allowed_scopes = set(ledger_info.get("allowed_scopes") or ())
+        if owner_scope not in allowed_scopes:
+            raise PermissionError(
+                f"Scope {owner_scope!r} is not allowed in ledger {ledger_id!r}."
+            )
+
+        if account_id is not None:
+            acct_row = conn.execute(
+                """
+                SELECT account_id, ledger_id, status, owner_scope, owner_person, created_by
+                FROM accounts
+                WHERE account_id = ? AND ledger_id = ?
+                """,
+                (account_id, ledger_id),
+            ).fetchone()
+            if acct_row is None:
+                raise PermissionError(
+                    f"Account {account_id!r} is not accessible in ledger {ledger_id!r}."
+                )
+            try:
+                self._require_account_writable_conn(acct_row, actor)
+            except KeyError as exc:
+                raise PermissionError(
+                    f"Account {account_id!r} is not accessible to {actor!r}."
+                ) from exc
+            if str(acct_row["status"] or "").strip().lower() != "active":
+                raise ValueError(f"Account {account_id!r} is not active.")
+            acct_scope = str(acct_row["owner_scope"] or "").strip().lower()
+            if not scope_is_subset(owner_scope, acct_scope):
+                raise PermissionError(
+                    f"Scope {owner_scope!r} widens account {account_id!r} scope {acct_scope!r}."
+                )
+            target_account_key = account_id
+            effective_account_id = account_id
+            effective_role = "archive"
+        else:
+            if owner_scope != "private":
+                raise PermissionError("Unmapped archive review requires owner_scope='private'.")
+            target_account_key = ""
+            effective_account_id = _archive_triage_account_id(ledger_id, source_id, actor)
+            effective_role = "unmapped"
+
+        # 1. Exact delivery_id replay check (scoped to actor + ledger).
+        existing_delivery = conn.execute(
+            """
+            SELECT source_id, record_id, component_id, source_sha256,
+                   target_account_id, target_owner_scope, document_id
+            FROM archive_acceptances
+            WHERE ledger_id = ? AND actor = ? AND delivery_id = ?
+            """,
+            (ledger_id, actor, delivery_id),
+        ).fetchone()
+        if existing_delivery is not None:
+            identity_matches = (
+                str(existing_delivery["source_id"]) == source_id
+                and str(existing_delivery["record_id"]) == record_id
+                and str(existing_delivery["component_id"]) == component_id
+                and str(existing_delivery["source_sha256"]) == sha256
+            )
+            destination_matches = (
+                str(existing_delivery["target_account_id"]) == target_account_key
+                and str(existing_delivery["target_owner_scope"]) == owner_scope
+            )
+            if not (identity_matches and destination_matches):
+                return "conflict"
+            state = _archive_doc_suppression_state_conn(conn, existing_delivery["document_id"])
+            return "suppressed" if state == "suppressed" else "already_accepted"
+
+        # 2. Same source component + content under a different delivery_id (journal loss,
+        #    changed machine, or changed mapping): never refile and preserve suppression.
+        component_rows = conn.execute(
+            """
+            SELECT target_account_id, target_owner_scope, document_id
+            FROM archive_acceptances
+            WHERE ledger_id = ? AND actor = ?
+              AND source_id = ? AND record_id = ? AND component_id = ? AND source_sha256 = ?
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (ledger_id, actor, source_id, record_id, component_id, sha256),
+        ).fetchall()
+        if component_rows:
+            live_rows = [
+                r for r in component_rows
+                if _archive_doc_suppression_state_conn(conn, r["document_id"]) == "live"
+            ]
+            if live_rows:
+                same_dest = next(
+                    (
+                        r for r in live_rows
+                        if str(r["target_account_id"]) == target_account_key
+                        and str(r["target_owner_scope"]) == owner_scope
+                    ),
+                    None,
+                )
+                if same_dest is None:
+                    return "conflict"
+                conn.execute(
+                    """
+                    INSERT INTO archive_acceptances (
+                        ledger_id, actor, delivery_id, source_id, record_id, component_id,
+                        source_sha256, target_account_id, target_owner_scope, document_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ledger_id,
+                        actor,
+                        delivery_id,
+                        source_id,
+                        record_id,
+                        component_id,
+                        sha256,
+                        target_account_key,
+                        owner_scope,
+                        same_dest["document_id"],
+                        now,
+                    ),
+                )
+                return "already_accepted"
+            return "suppressed"
+
+        # 3. Exact active duplicate in the exact destination slot: link only, zero mutation.
+        if owner_scope == "private":
+            active_dup = conn.execute(
+                """
+                SELECT d.document_id
+                FROM documents d
+                JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+                WHERE b.ledger_id = ? AND b.account_id = ? AND b.source_sha256 = ?
+                  AND b.owner_scope = 'private' AND b.uploaded_by = ?
+                LIMIT 1
+                """,
+                (ledger_id, effective_account_id, sha256, actor),
+            ).fetchone()
+        else:
+            active_dup = conn.execute(
+                """
+                SELECT d.document_id
+                FROM documents d
+                JOIN document_bindings b ON b.document_id = d.document_id AND b.is_active = 1
+                WHERE b.ledger_id = ? AND b.account_id = ? AND b.source_sha256 = ?
+                  AND b.owner_scope = 'ledger'
+                LIMIT 1
+                """,
+                (ledger_id, effective_account_id, sha256),
+            ).fetchone()
+
+        if active_dup is not None:
+            conn.execute(
+                """
+                INSERT INTO archive_acceptances (
+                    ledger_id, actor, delivery_id, source_id, record_id, component_id,
+                    source_sha256, target_account_id, target_owner_scope, document_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ledger_id,
+                    actor,
+                    delivery_id,
+                    source_id,
+                    record_id,
+                    component_id,
+                    sha256,
+                    target_account_key,
+                    owner_scope,
+                    str(active_dup["document_id"]),
+                    now,
+                ),
+            )
+            return "linked"
+
+        # 4. Create new archive document + binding + CAS + acceptance atomically.
+        provider = f"{_ARCHIVE_PROVIDER_PREFIX}{provider_slug}"
+        if account_id is None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO accounts (
+                    account_id, ledger_id, institution, display_name, owner_scope, owner_person,
+                    created_by, channel, consumers_json, currency, provider, fetch_profile_json,
+                    last_synced_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'private', ?, ?, ?, '[]', '', ?, '{}', NULL, ?)
+                """,
+                (
+                    effective_account_id,
+                    ledger_id,
+                    provider,
+                    f"Archive triage ({provider_slug})",
+                    actor,
+                    actor,
+                    _ARCHIVE_CHANNEL,
+                    provider,
+                    now,
+                ),
+            )
+
+        filename = _archive_safe_filename(component_id, sha256)
+        doc_title = filename[:-4] if filename.endswith(".pdf") else filename
+        doc_id = _new_document_id()
+        binding_id = f"bnd_{uuid.uuid4().hex[:16]}"
+        prov_dict: dict[str, Any] = {
+            "channel": _ARCHIVE_CHANNEL,
+            "provider": provider,
+            "period_locked": True,
+            "family_locked": True,
+            "pdf_restricted": bool(restricted),
+            "archive_version_key": hashlib.sha256(
+                json.dumps([ledger_id, actor, source_id, record_id, component_id]).encode()
+            ).hexdigest(),
+        }
+        if account_id is None:
+            prov_dict["quarantine_reason"] = "unmapped"
+        prov_json = json.dumps(prov_dict, sort_keys=True)
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO cas_blobs (sha256, byte_size, mime, first_seen_at)
+            VALUES (?, ?, 'application/pdf', ?)
+            """,
+            (sha256, len(data), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO documents (
+                document_id, ledger_id, account_id, owner_scope, uploaded_by, provider, channel,
+                artifact_family, filename, title, period_start, period_end, period_label,
+                source_sha256, source_mime, source_bytes, captured_at, accounting_role,
+                parse_status, legacy_vault_path, provenance_json, parent_document_id,
+                parent_sha256, ingest_run_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, 'application/pdf', ?, ?, ?, 'stored', NULL, ?, NULL, NULL, NULL)
+            """,
+            (
+                doc_id,
+                ledger_id,
+                effective_account_id,
+                owner_scope,
+                actor,
+                provider,
+                _ARCHIVE_CHANNEL,
+                _ARCHIVE_ARTIFACT_FAMILY,
+                filename,
+                doc_title,
+                sha256,
+                len(data),
+                now,
+                effective_role,
+                prov_json,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO document_bindings (
+                binding_id, document_id, ledger_id, account_id, source_sha256,
+                owner_scope, uploaded_by, accounting_role, allowed_consumers_json,
+                ingest_run_id, is_active, superseded_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, 1, NULL, ?, ?)
+            """,
+            (
+                binding_id,
+                doc_id,
+                ledger_id,
+                effective_account_id,
+                sha256,
+                owner_scope,
+                actor,
+                # The document is an archive. The consumer binding must be
+                # ineligible even on older readers that grant by account alone.
+                "skip" if account_id else "unmapped",
+                now,
+                now,
+            ),
+        )
+        self._write_metadata_fts_conn(conn, doc_id, effective_account_id, doc_title, filename)
+        conn.execute(
+            """
+            INSERT INTO archive_acceptances (
+                ledger_id, actor, delivery_id, source_id, record_id, component_id,
+                source_sha256, target_account_id, target_owner_scope, document_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ledger_id,
+                actor,
+                delivery_id,
+                source_id,
+                record_id,
+                component_id,
+                sha256,
+                target_account_key,
+                owner_scope,
+                doc_id,
+                now,
+            ),
+        )
+
+        if not self.cas.has(sha256):
+            stored_sha = self.cas.put_bytes(data)
+            if stored_sha != sha256:
+                raise ValueError("CAS digest mismatch while storing archive bytes.")
+
+        return "private_review" if account_id is None else "created"
+
     def ingest_bytes(
         self,
         data: bytes,
@@ -3971,6 +4531,8 @@ class LibraryStore:
 
         ``subaccount_ids`` files the document under those sub-accounts in the same transaction.
         """
+        if (channel or "").strip().lower() == _ARCHIVE_CHANNEL:
+            raise ValueError("Use the dedicated archive acceptance route.")
         uploader, is_system = _normalize_ingest_actor(uploaded_by)
         scope = _normalize_scope(owner_scope)
         lid = ledger_id.strip().lower()
@@ -4473,7 +5035,18 @@ class LibraryStore:
                     (lid, account_id, sha256, scope),
                 ).fetchone()
             direct_active_match = existing is not None
-            if existing is None and scope != "private":
+            replaced_archive_doc_id: str | None = None
+            if (
+                direct_active_match
+                and existing is not None
+                and str(existing["channel"] or "").strip().lower() == _ARCHIVE_CHANNEL
+                and channel.strip().lower() != _ARCHIVE_CHANNEL
+                and not account_id.lower().startswith("unmapped:")
+            ):
+                replaced_archive_doc_id = str(existing["document_id"])
+                existing = None
+                direct_active_match = False
+            if existing is None and replaced_archive_doc_id is None and scope != "private":
                 # Prevent resurrecting a canonical document that was previously moved out of `account_id`
                 # via `reclassify_document_with_merge()` (which leaves an inactive binding on the old account).
                 existing = conn.execute(
@@ -4487,7 +5060,7 @@ class LibraryStore:
                     """,
                     (lid, sha256, scope, lid, account_id, sha256),
                 ).fetchone()
-            if existing is None and account_id.lower().startswith("unmapped:"):
+            if existing is None and replaced_archive_doc_id is None and account_id.lower().startswith("unmapped:"):
                 # Prevent re-quarantining bytes that were already reclassified out of this unmapped:* slot
                 # into a real account visible to the uploader (never matching restricted targets).
                 existing = conn.execute(
@@ -4504,7 +5077,7 @@ class LibraryStore:
                     """,
                     (lid, sha256, uploader, lid, account_id, sha256, uploader),
                 ).fetchone()
-            if existing is None and scope != "restricted":
+            if existing is None and replaced_archive_doc_id is None and scope != "restricted":
                 # Trash guard: identical bytes a person moved to Trash must not be resurrected as a new
                 # document by an automated fetch/push. A direct WebUI upload asks to restore instead.
                 trashed = conn.execute(
@@ -4708,7 +5281,8 @@ class LibraryStore:
 
             # Quarantine promotion: when landing onto a real account, promote an existing unmapped:*
             # document with the same (ledger_id, source_sha256) uploaded by the same actor in place.
-            if not account_id.lower().startswith("unmapped:"):
+            # Never implicitly promote archive_import private-review records into a ledger account.
+            if replaced_archive_doc_id is None and not account_id.lower().startswith("unmapped:"):
                 quarantined = conn.execute(
                     """
                     SELECT d.*, b.binding_id AS cur_binding_id FROM documents d
@@ -4717,6 +5291,7 @@ class LibraryStore:
                       AND b.account_id LIKE 'unmapped:%'
                       AND b.uploaded_by = ?
                       AND (b.owner_scope != 'restricted' OR ? = 'restricted')
+                      AND LOWER(d.channel) != 'archive_import'
                     LIMIT 1
                     """,
                     (lid, sha256, uploader, scope),
@@ -5349,6 +5924,13 @@ class LibraryStore:
                     now=now,
                     superseded_doc_ids_out=superseded_doc_ids_out,
                 )
+            if replaced_archive_doc_id is not None:
+                _reattach_archive_acceptances_conn(
+                    conn,
+                    old_document_id=replaced_archive_doc_id,
+                    new_document_id=doc_id,
+                )
+                self._delete_document_rows_conn(conn, replaced_archive_doc_id)
             binding_id = f"bnd_{uuid.uuid4().hex[:16]}"
             conn.execute(
                 """
@@ -5650,7 +6232,11 @@ class LibraryStore:
                 str(doc_row["accounting_role"] or "").strip().lower() == "unmapped"
                 and not new_account.startswith("unmapped:")
             ):
-                new_role = "bind"
+                new_role = (
+                    "archive"
+                    if str(doc_row["channel"] or "").strip().lower() == _ARCHIVE_CHANNEL
+                    else "bind"
+                )
             else:
                 new_role = str(doc_row["accounting_role"]).strip().lower()
             new_family = (
@@ -5779,7 +6365,11 @@ class LibraryStore:
             else:
                 new_uploaded_by = doc_row["uploaded_by"]
 
-            if new_scope not in CONSUMER_READABLE_SCOPES:
+            archive_import = str(doc_row["channel"] or "").strip().lower() == _ARCHIVE_CHANNEL
+            binding_role = "skip" if archive_import else new_role
+            if archive_import and allowed_consumers and any(allowed_consumers):
+                raise PermissionError("Archive imports cannot be released to consumers.")
+            if archive_import or new_scope not in CONSUMER_READABLE_SCOPES:
                 eff_consumers: list[str] = []
             elif allowed_consumers is not None:
                 eff_consumers = [c.strip() for c in allowed_consumers if c and c.strip()]
@@ -5944,6 +6534,11 @@ class LibraryStore:
                     conn.execute(
                         "UPDATE documents SET parent_document_id = ? WHERE parent_document_id = ?",
                         (canonical_id, document_id),
+                    )
+                    _reattach_archive_acceptances_conn(
+                        conn,
+                        old_document_id=document_id,
+                        new_document_id=canonical_id,
                     )
                     conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (document_id,))
                     conn.execute("DELETE FROM document_subaccounts WHERE document_id = ?", (document_id,))
@@ -6161,7 +6756,7 @@ class LibraryStore:
                             superseded_by = NULL, updated_at = ?
                         WHERE document_id = ?
                         """,
-                        (new_scope, new_role, now, document_id),
+                        (new_scope, binding_role, now, document_id),
                     )
                 new_binding_id = f"bnd_{uuid.uuid4().hex[:16]}"
                 conn.execute(
@@ -6180,7 +6775,7 @@ class LibraryStore:
                         doc_row["source_sha256"],
                         new_scope,
                         new_uploaded_by,
-                        new_role,
+                        binding_role,
                         json.dumps(eff_consumers),
                         new_ingest_run_id,
                         now,
@@ -6282,6 +6877,7 @@ class LibraryStore:
             WHERE d.ledger_id = ?
               AND d.account_id LIKE 'unmapped:%'
               AND d.owner_scope != 'restricted'
+              AND LOWER(d.channel) != 'archive_import'
               AND EXISTS (
                   SELECT 1 FROM document_bindings b
                   WHERE b.document_id = d.document_id AND b.is_active = 1
@@ -8015,6 +8611,11 @@ class LibraryStore:
                         "UPDATE OR IGNORE path_aliases SET document_id = ? WHERE document_id = ?",
                         (survivor_id, dup_id),
                     )
+                    _reattach_archive_acceptances_conn(
+                        conn,
+                        old_document_id=dup_id,
+                        new_document_id=survivor_id,
+                    )
                     conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (dup_id,))
                     conn.execute("DELETE FROM documents WHERE document_id = ?", (dup_id,))
                     change_log.merged(conn, dup_id, into=survivor_id)
@@ -8040,6 +8641,8 @@ class LibraryStore:
             for r in all_rows:
                 cur_fam = str(r["artifact_family"] or "other")
                 if cur_fam in ("mt_message", "edoc"):
+                    continue
+                if str(r["channel"] or "").strip().lower() == _ARCHIVE_CHANNEL:
                     continue
                 try:
                     prov = json.loads(r["provenance_json"] or "{}")
@@ -8935,8 +9538,8 @@ class LibraryStore:
                 placement_whole_account += 1
             fkey = (fam, norm_ch, tag_val, p_scope, p_subs)
             facets[fkey] = facets.get(fkey, 0) + 1
-            if norm_ch == "upload":
-                channel_counts["upload"] += 1
+            if norm_ch in ("upload", "archive_import"):
+                channel_counts[norm_ch] = channel_counts.get(norm_ch, 0) + 1
             else:
                 channel_counts["feeds"] += 1
 
@@ -11354,7 +11957,7 @@ class LibraryStore:
                     " AND (LOWER(COALESCE(a.secondary_channel, '')) = 'android' OR LOWER(COALESCE(a.channel, '')) = 'android'))"
                 )
                 if ch_norm == "feeds":
-                    clauses.append("LOWER(d.channel) != 'upload'")
+                    clauses.append("LOWER(d.channel) NOT IN ('upload', 'archive_import')")
                 elif ch_norm == "portal":
                     clauses.append("LOWER(d.channel) != 'synci' AND LOWER(d.artifact_family) != 'synci_capture'")
                 elif ch_norm == "android":
@@ -12449,6 +13052,7 @@ class LibraryStore:
                   AND d.owner_scope = 'ledger'
                   AND d.ledger_id = b.ledger_id
                   AND d.accounting_role IN ('bind', 'archive')
+                  AND LOWER(d.channel) != 'archive_import'
                   AND (
                       b.is_active = 1
                       OR NOT EXISTS (
@@ -12538,6 +13142,7 @@ class LibraryStore:
             "d.owner_scope = 'ledger'",
             "d.ledger_id = b.ledger_id",
             "d.accounting_role IN ('bind', 'archive')",
+            "LOWER(d.channel) != 'archive_import'",
         ]
         clauses = list(base_clauses)
         params: list[Any] = [lid]
@@ -12884,6 +13489,7 @@ class LibraryStore:
               AND d.owner_scope = 'ledger'
               AND d.ledger_id = b.ledger_id
               AND d.accounting_role IN ('bind', 'archive')
+              AND LOWER(d.channel) != 'archive_import'
               AND (
                   b.is_active = 1
                   OR NOT EXISTS (
@@ -16017,7 +16623,7 @@ class LibraryStore:
             "b.ledger_id = ?",
             "b.account_id = ?",
             "b.is_active = 1",
-            "LOWER(d.channel) != 'upload'",
+            "LOWER(d.channel) NOT IN ('upload', 'archive_import')",
             "b.source_sha256 != ?",
         ]
         params: list[Any] = [ledger_id, account_id, new_source_sha256]
@@ -16125,7 +16731,7 @@ class LibraryStore:
             "b.ledger_id = ?",
             "b.account_id = ?",
             "b.is_active = 1",
-            "LOWER(d.channel) != 'upload'",
+            "LOWER(d.channel) NOT IN ('upload', 'archive_import')",
             "d.period_end IS NOT NULL",
             "d.period_end != ''",
             "b.source_sha256 != ?",
