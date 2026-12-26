@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.85.2] - 2026-12-26
+
+### Fixed
+
+- Load account timelines faster in large libraries while preserving visibility rules. (d36176e4d2)
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 4.85.1.
+
 ## [4.85.1] - 2026-12-26
 
 ### Fixed

@@ -8465,6 +8465,17 @@ class LibraryStore:
             ).fetchone()
         return str(row[0]) if row is not None and row[0] else None
 
+    def get_visible_account_row(
+        self, person: str, account_id: str, *, ledger_id: str = DEFAULT_LEDGER_ID
+    ) -> dict[str, Any] | None:
+        """Read one account within the caller's authorized ledger, without document summaries."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"SELECT * FROM accounts a WHERE a.account_id = ? AND a.ledger_id = ? AND {self._acct_scope_sql('a')}",
+                (account_id, ledger_id.strip().lower(), _normalize_person(person)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def get_account_data_overview(
         self,
         person: str,
@@ -8499,10 +8510,7 @@ class LibraryStore:
                     require_ledger_groups=require_ledger_groups,
                     min_role="viewer",
                 )
-            acct = conn.execute(
-                f"SELECT * FROM accounts a WHERE a.account_id = ? AND a.ledger_id = ? AND {self._acct_scope_sql('a')}",
-                (account_id, lid, who),
-            ).fetchone()
+            acct = self.get_visible_account_row(who, account_id, ledger_id=lid)
             if acct is None:
                 return None
 
@@ -16806,9 +16814,11 @@ class LibraryStore:
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
         account_ids: Iterable[str] | None = None,
+        portal_provider: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return privacy-safe verified_intervals sync-state summaries for accounts visible to ``person``.
 
+        - ``portal_provider`` limits the result to ledger siblings of that provider, never private accounts.
         - ``owner_scope == 'ledger'`` accounts aggregate coalesced ``verified_intervals`` across
           actors strictly on exact non-empty ``account_id`` match (never reading ``account_id = ''``
           and never exposing ``actor`` or arbitrary ``details_json`` fields).
@@ -16818,15 +16828,26 @@ class LibraryStore:
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
         want_ids = {str(a).strip() for a in (account_ids or ()) if str(a).strip()} if account_ids is not None else None
+        account_filter = ""
+        params = [lid, who]
+        if want_ids is not None and len(want_ids) == 1:
+            account_filter = "AND a.account_id = ?"
+            params.extend(want_ids)
         with self._read_conn() as conn:
             visible = conn.execute(
                 f"""
                 SELECT account_id, provider, owner_scope
                 FROM accounts a
-                WHERE a.ledger_id = ? AND {self._acct_scope_sql('a')}
+                WHERE a.ledger_id = ? AND {self._acct_scope_sql('a')} {account_filter}
                 """,
-                (lid, who),
+                params,
             ).fetchall()
+            if portal_provider is not None:
+                provider = portal_provider.strip().lower()
+                visible = [
+                    r for r in visible
+                    if r["owner_scope"] == "ledger" and str(r["provider"] or "").strip().lower() == provider
+                ]
             if not visible:
                 return {}
 
@@ -16948,19 +16969,21 @@ class LibraryStore:
         person: str,
         *,
         ledger_id: str = DEFAULT_LEDGER_ID,
+        account_id: str | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """Return explicit ``artifact`` values declared in ``routing_rules`` per visible account."""
         who = _normalize_person(person)
         lid = ledger_id.strip().lower()
+        account_filter = "AND r.account_id = ?" if account_id is not None else ""
         with self._read_conn() as conn:
             rows = conn.execute(
                 f"""
                 SELECT r.account_id, r.rule_json
                 FROM routing_rules r
                 JOIN accounts a ON a.account_id = r.account_id AND a.ledger_id = r.ledger_id
-                WHERE r.ledger_id = ? AND {self._acct_scope_sql('a')}
+                WHERE r.ledger_id = ? AND {self._acct_scope_sql('a')} {account_filter}
                 """,
-                (lid, who),
+                (lid, who, account_id) if account_id is not None else (lid, who),
             ).fetchall()
         out: dict[str, list[str]] = {}
         for r in rows:

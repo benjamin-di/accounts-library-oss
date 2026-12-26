@@ -3926,8 +3926,7 @@ def build_web_routes(
                 try:
                     from accounts_library.coverage_timeline import compute_account_coverage_grid
 
-                    accts = store.list_accounts(person, ledger_id=ledger_id)  # type: ignore[arg-type]
-                    acct_row = next((a for a in accts if a.get("account_id") == account_id), None)
+                    acct_row = store.get_visible_account_row(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
                     if acct_row is not None:
                         prov = str(acct_row.get("provider") or "").strip().lower()
                         stored_catalog = store.get_provider_catalog()
@@ -3936,19 +3935,11 @@ def build_web_routes(
                         acct_scope = str(acct_row.get("owner_scope") or "").strip().lower()
                         if prov:
                             if acct_scope == "ledger":
-                                target_ids = (
-                                    [
-                                        str(a["account_id"])
-                                        for a in accts
-                                        if str(a.get("provider") or "").strip().lower() == prov
-                                        and str(a.get("owner_scope") or "").strip().lower() == "ledger"
-                                        and not str(a.get("account_id") or "").startswith("unmapped:")
-                                    ]
-                                    if portal_wide
-                                    else [account_id]
-                                )
                                 vi_by_acct = store.list_ledger_verified_intervals(
-                                    person, ledger_id=ledger_id, account_ids=target_ids  # type: ignore[arg-type]
+                                    person,  # type: ignore[arg-type]
+                                    ledger_id=ledger_id,
+                                    account_ids=None if portal_wide else [account_id],
+                                    portal_provider=prov if portal_wide else None,
                                 )
                                 sync_states = [row for rows in vi_by_acct.values() for row in rows]
                             else:
@@ -3961,7 +3952,9 @@ def build_web_routes(
                         docs = store.list_account_period_documents(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
                         subs = store.list_account_subaccounts(ledger_id=ledger_id, account_ids=[account_id]).get(account_id, [])
                         inactive_p, trashed_p = store.list_inactive_document_periods(person, account_id, ledger_id=ledger_id)  # type: ignore[arg-type]
-                        routing_arts = store.list_account_routing_artifacts(person, ledger_id=ledger_id).get(account_id, ())  # type: ignore[arg-type]
+                        routing_arts = store.list_account_routing_artifacts(
+                            person, ledger_id=ledger_id, account_id=account_id  # type: ignore[arg-type]
+                        ).get(account_id, ())
                         req_arts = resolve_account_routing_artifacts(prov, routing_arts, capabilities=caps) if prov else None
                         try:
                             from accounts_library.decode_service import proven_periods

@@ -27,7 +27,6 @@ COVERED = {
     ("web_api", "_compute", "get_document"): (1, _LEDGER_FIRST),
     ("web_api", "_api_document_patch", "get_document"): (1, _WRITE_RECHECKS),
     ("web_api", "_api_document_delete", "get_document"): (1, _LEDGER_FIRST),
-    ("web_api", "_load_account_data", "list_accounts"): (1, _LEDGER_FIRST),
     ("web_api", "_trashed_for_write", "get_document"): (1, _LEDGER_FIRST),
     ("web_bridge", "account_display_name", "list_accounts"): (1, _READER),
     ("web_bridge", "_load_account_fetch_options", "list_accounts"): (1, _LEDGER_FIRST),
