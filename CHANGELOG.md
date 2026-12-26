@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.86.0] - 2026-12-27
+
+### Changed
+- Keep uncertain collection windows open for targeted retries. Preserve verified periods, account boundaries and manual evidence during repairs.
+- Avoid restarting a full backfill for an undated on-demand notice.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 4.85.2. No schema change. Earlier planners ignore pending intervals and may need a bounded retry.
+
 ## [4.85.2] - 2026-12-26
 
 ### Fixed

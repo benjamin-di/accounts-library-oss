@@ -16420,6 +16420,13 @@ class LibraryStore:
 
         return _coalesce_date_intervals(raw_intervals)
 
+    @staticmethod
+    def _coalesce_unresolved_intervals(raw_intervals: Iterable[Any]) -> list[list[str]]:
+        """Parse, sort, and coalesce overlapping/adjacent 2-element ISO date intervals."""
+        from accounts_library.coverage_timeline import _coalesce_unresolved_intervals
+
+        return _coalesce_unresolved_intervals(raw_intervals)
+
     def list_provider_sync_state(
         self,
         ledger_id: str = DEFAULT_LEDGER_ID,
@@ -16569,18 +16576,22 @@ class LibraryStore:
                     raise PermissionError(f"forbidden_ledger: {exc}") from exc
             existing = conn.execute(
                 """
-                SELECT account_id, covered_from, covered_to, exhausted, details_json
+                SELECT account_id, covered_from, covered_to, exhausted, last_status, details_json
                 FROM provider_sync_state
                 WHERE ledger_id = ? AND actor = ? AND provider = ? AND artifact_id = ? AND account_id = ?
                 """,
                 (lid, who, clean_provider, clean_artifact, clean_account_id),
             ).fetchone()
 
+            from accounts_library.coverage_timeline import subtract_date_interval
+
             cf_candidates: list[str] = [new_cf] if new_cf else []
             ct_candidates: list[str] = [new_ct] if new_ct else []
             clean_check_candidates: list[str] = []
             verified_interval_candidates: list[Any] = []
+            unresolved_candidates: list[list[str]] = []
             had_verified_intervals = False
+            legacy_verified_interval: list[str] | None = None
             eff_ex = new_ex
             merged_details: dict[str, Any] = {}
             for src_row in (existing,):
@@ -16588,6 +16599,7 @@ class LibraryStore:
                     continue
                 src_cf = str(src_row["covered_from"] or "").strip()
                 src_ct = str(src_row["covered_to"] or "").strip()
+                src_status = str(src_row["last_status"] or "").strip().lower()
                 if src_cf:
                     cf_candidates.append(src_cf)
                 if src_ct:
@@ -16606,6 +16618,14 @@ class LibraryStore:
                     if "verified_intervals" in src_det and isinstance(src_det["verified_intervals"], list):
                         had_verified_intervals = True
                         verified_interval_candidates.extend(src_det["verified_intervals"])
+                    else:
+                        src_trunc = str(src_det.get("truncated_reason") or "").strip()
+                        if int(src_row["exhausted"] or 0) and src_status in ("ok", "empty", "") and not src_trunc and src_cf and src_ct:
+                            legacy_verified_interval = [src_cf, src_ct, src_ct]
+                    if isinstance(src_det.get("unresolved_intervals"), list):
+                        unresolved_candidates.extend(
+                            self._coalesce_unresolved_intervals(src_det["unresolved_intervals"])
+                        )
             merged_details.update(new_details)
             new_trunc = str(new_details.get("truncated_reason") or "").strip()
             is_clean_exhausted = new_status.lower() in ("ok", "empty", "") and bool(exhausted) and not new_trunc
@@ -16618,22 +16638,84 @@ class LibraryStore:
                     run_date = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().date()
                 except ValueError:
                     run_date = parse_iso_date(ts[:10])
+
+            run_verified_intervals: list[Any] = []
             raw_new_vi = new_details.get("verified_intervals")
             if isinstance(raw_new_vi, list) and raw_new_vi:
-                had_verified_intervals = True
                 for iv in raw_new_vi:
                     if isinstance(iv, (list, tuple)) and len(iv) == 2 and run_date is not None:
-                        verified_interval_candidates.append([iv[0], iv[1], run_date.isoformat()])
+                        run_verified_intervals.append([iv[0], iv[1], run_date.isoformat()])
                     else:
-                        verified_interval_candidates.append(iv)
-            if is_clean_exhausted:
-                merged_details.pop("truncated_reason", None)
-                if new_cf and new_ct:
+                        run_verified_intervals.append(iv)
+            if is_clean_exhausted and new_cf and new_ct:
+                if run_date is not None:
+                    run_verified_intervals.append([new_cf, new_ct, run_date.isoformat()])
+                else:
+                    run_verified_intervals.append([new_cf, new_ct])
+
+            new_unresolved = self._coalesce_unresolved_intervals(
+                new_details.get("unresolved_intervals")
+                if isinstance(new_details.get("unresolved_intervals"), list)
+                else ()
+            )
+            # Independent verified chunks reported by this run are trusted and excluded from its unresolved range.
+            for iv in run_verified_intervals:
+                if isinstance(iv, (list, tuple)) and len(iv) >= 2:
+                    unresolved_candidates = subtract_date_interval(unresolved_candidates, iv[0], iv[1])
+                    if new_unresolved:
+                        new_unresolved = subtract_date_interval(new_unresolved, iv[0], iv[1])
+
+            if new_unresolved:
+                if not had_verified_intervals and legacy_verified_interval is not None:
                     had_verified_intervals = True
-                    if run_date is not None:
-                        verified_interval_candidates.append([new_cf, new_ct, run_date.isoformat()])
+                    verified_interval_candidates.append(legacy_verified_interval)
+                if verified_interval_candidates:
+                    had_verified_intervals = True
+                    for us, ue in new_unresolved:
+                        verified_interval_candidates = subtract_date_interval(
+                            verified_interval_candidates, us, ue
+                        )
+                unresolved_candidates.extend(new_unresolved)
+                # Drop any prior clean-check date invalidated by the new unresolved interval(s).
+                kept_clean: list[str] = []
+                dropped_clean = False
+                for cd_iso in clean_check_candidates:
+                    cd = parse_iso_date(cd_iso)
+                    if cd is not None and any(
+                        (us_d := parse_iso_date(us)) is not None
+                        and (ue_d := parse_iso_date(ue)) is not None
+                        and us_d <= cd <= ue_d
+                        for us, ue in new_unresolved
+                    ):
+                        dropped_clean = True
                     else:
-                        verified_interval_candidates.append([new_cf, new_ct])
+                        kept_clean.append(cd_iso)
+                if dropped_clean and not kept_clean and verified_interval_candidates:
+                    rem_ends = [
+                        ed.isoformat()
+                        for iv in verified_interval_candidates
+                        if isinstance(iv, (list, tuple)) and len(iv) >= 2 and (ed := parse_iso_date(str(iv[1] or ""))) is not None
+                    ]
+                    if rem_ends:
+                        kept_clean.append(max(rem_ends))
+                clean_check_candidates = kept_clean
+
+            if run_verified_intervals:
+                had_verified_intervals = True
+                verified_interval_candidates.extend(run_verified_intervals)
+
+            coalesced_unresolved = self._coalesce_unresolved_intervals(unresolved_candidates)
+            if coalesced_unresolved:
+                merged_details["unresolved_intervals"] = coalesced_unresolved
+            else:
+                merged_details.pop("unresolved_intervals", None)
+
+            if is_clean_exhausted:
+                if coalesced_unresolved:
+                    merged_details["truncated_reason"] = "unresolved_row"
+                else:
+                    merged_details.pop("truncated_reason", None)
+
             if had_verified_intervals or verified_interval_candidates:
                 merged_details["verified_intervals"] = self._coalesce_verified_intervals(verified_interval_candidates)
             else:
@@ -16928,6 +17010,14 @@ class LibraryStore:
             if is_clean_legacy:
                 iv_list.append([cf, ct])
                 has_iv = True
+            row_unres = self._coalesce_unresolved_intervals(
+                det.get("unresolved_intervals") if isinstance(det.get("unresolved_intervals"), list) else ()
+            )
+            if row_unres and iv_list:
+                from accounts_library.coverage_timeline import subtract_date_interval
+
+                for us, ue in row_unres:
+                    iv_list = subtract_date_interval(iv_list, us, ue)
             bucket = per_acct.setdefault(aid, {})
             key = (prov, art)
             cur = bucket.get(key)

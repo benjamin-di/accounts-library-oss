@@ -15,6 +15,9 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 from accounts_library.coverage_timeline import (
+    NON_COVERAGE_CATALOG_CATEGORIES as NON_COVERAGE_CATALOG_CATEGORIES,
+)
+from accounts_library.coverage_timeline import (
     PRIVATE_FUND_BACKFILL_FLOOR as PRIVATE_FUND_BACKFILL_FLOOR,
 )
 from accounts_library.coverage_timeline import (
@@ -31,6 +34,9 @@ from accounts_library.coverage_timeline import (
 )
 from accounts_library.coverage_timeline import (
     _extract_doc_artifact_id as _extract_doc_artifact_id,
+)
+from accounts_library.coverage_timeline import (
+    _extract_unresolved_intervals_for_artifact as _extract_unresolved_intervals_for_artifact,
 )
 from accounts_library.coverage_timeline import (
     _extract_verified_months_for_artifact as _extract_verified_months_for_artifact,
@@ -52,6 +58,12 @@ from accounts_library.coverage_timeline import (
 )
 from accounts_library.coverage_timeline import (
     resolve_known_artifact_ids as resolve_known_artifact_ids,
+)
+from accounts_library.periods import (
+    PERIODIC_CADENCES as _PERIODIC_CADENCES,
+)
+from accounts_library.periods import (
+    due_on as _due_on,
 )
 from accounts_library.periods import (
     iter_calendar_months as _iter_calendar_months,
@@ -171,6 +183,128 @@ def _compute_backfill_floor(
     return floor, cap_floor
 
 
+def _coalesce_date_spans(spans: Iterable[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Sort and coalesce overlapping or adjacent ``(start, end)`` date spans."""
+    valid = sorted((s, e) for s, e in spans if s <= e)
+    if not valid:
+        return []
+    merged: list[tuple[date, date]] = [valid[0]]
+    for s, e in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + timedelta(days=1):
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _subtract_date_spans(
+    base: Iterable[tuple[date, date]],
+    cuts: Iterable[tuple[date, date]],
+) -> list[tuple[date, date]]:
+    """Subtract inclusive ``cuts`` date spans from ``base`` date spans."""
+    current = _coalesce_date_spans(base)
+    if not current:
+        return []
+    for cs, ce in _coalesce_date_spans(cuts):
+        next_spans: list[tuple[date, date]] = []
+        for bs, be in current:
+            if be < cs or bs > ce:
+                next_spans.append((bs, be))
+                continue
+            if bs < cs:
+                next_spans.append((bs, cs - timedelta(days=1)))
+            if be > ce:
+                next_spans.append((ce + timedelta(days=1), be))
+        current = next_spans
+        if not current:
+            break
+    return current
+
+
+def _extract_verified_daily_spans_by_month(
+    sync_state: dict[str, Any] | None,
+    *,
+    reachable_floor: date,
+    today: date,
+    cadence: str = "monthly",
+    lag_months: int = 0,
+    allow_pre_due_check: bool = False,
+) -> dict[str, list[tuple[date, date]]]:
+    """Return due-qualified verified daily spans per ``YYYY-MM`` after subtracting unresolved intervals."""
+    if not sync_state:
+        return {}
+    details = sync_state.get("details") if isinstance(sync_state.get("details"), dict) else {}
+    raw_intervals = details.get("verified_intervals")
+    intervals: list[tuple[date, date, date | None]] = []
+    if isinstance(raw_intervals, list):
+        for item in raw_intervals:
+            if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
+                continue
+            sd = _parse_iso_date(str(item[0] or ""))
+            ed = _parse_iso_date(str(item[1] or ""))
+            cd = _parse_iso_date(str(item[2] or "")) if len(item) == 3 and str(item[2] or "").strip() else None
+            if sd is not None and ed is not None and sd <= ed:
+                intervals.append((sd, ed, cd))
+    elif bool(sync_state.get("exhausted")) and not str(details.get("truncated_reason") or "").strip():
+        cf = _parse_iso_date(str(sync_state.get("covered_from") or ""))
+        ct = _parse_iso_date(str(sync_state.get("covered_to") or ""))
+        if cf is not None and ct is not None and cf <= ct:
+            intervals.append((cf, ct, None))
+
+    if not intervals:
+        return {}
+
+    unresolved = _extract_unresolved_intervals_for_artifact(sync_state)
+    if unresolved:
+        trimmed: list[tuple[date, date, date | None]] = []
+        for sd, ed, cd in intervals:
+            eff_cd = cd or ed
+            for rem_s, rem_e in _subtract_date_spans([(sd, ed)], unresolved):
+                trimmed.append((rem_s, rem_e, eff_cd))
+        intervals = trimmed
+
+    eff_cad = cadence if cadence in _PERIODIC_CADENCES else "monthly"
+    by_month: dict[str, list[tuple[date, date]]] = {}
+    for sd, ed, cd in intervals:
+        clamped_sd = max(sd, reachable_floor)
+        clamped_ed = min(ed, today)
+        if clamped_sd > clamped_ed:
+            continue
+        eff_checked_on = min(cd, today) if cd is not None else clamped_ed
+        for ym, ms, me in _iter_calendar_months(clamped_sd, clamped_ed):
+            if me > today:
+                continue
+            month_due = _due_on(me, eff_cad, lag_months)
+            if eff_checked_on >= month_due or (allow_pre_due_check and today < month_due):
+                seg_s = max(clamped_sd, ms)
+                seg_e = min(clamped_ed, me)
+                if seg_s <= seg_e:
+                    by_month.setdefault(ym, []).append((seg_s, seg_e))
+    return {ym: _coalesce_date_spans(spans) for ym, spans in by_month.items()}
+
+
+def _select_contiguous_missing_window(
+    segments: list[tuple[date, date]],
+    *,
+    max_span_days: int | None = None,
+) -> tuple[date, date]:
+    """Select the newest contiguous missing window from sorted daily segments, then clamp to ``max_span_days``."""
+    win_from, win_to = segments[-1]
+    for seg_s, seg_e in reversed(segments[:-1]):
+        if seg_e + timedelta(days=1) < win_from:
+            break
+        cand_from = min(win_from, seg_s)
+        if max_span_days is not None and (win_to - cand_from).days > max_span_days:
+            break
+        win_from = cand_from
+    if max_span_days is not None and (win_to - win_from).days > max_span_days:
+        win_from = max(win_from, win_to - timedelta(days=max_span_days))
+    if win_to < win_from:
+        win_to = win_from
+    return win_from, win_to
+
+
 def _marked_months_from_coverage_marks(
     coverage_marks: Iterable[dict[str, Any]],
     *,
@@ -218,9 +352,26 @@ def _plan_listing(
             state_by_art[aid] = row
 
     floors_map = artifact_floors or {}
+    cap_by_id = {a.artifact_id: a for a in artifacts}
 
     def _floor_for(aid: str) -> date:
         return floors_map.get(aid, floor)
+
+    def _is_on_demand_artifact(aid: str) -> bool:
+        cap = cap_by_id.get(aid)
+        if cap is not None:
+            return cap.cadence in ON_DEMAND_ACQUISITION_CADENCES or cap.category in NON_COVERAGE_CATALOG_CATEGORIES
+        return cadence in ON_DEMAND_ACQUISITION_CADENCES
+
+    def _is_non_blocking_unresolved_on_demand(aid: str) -> bool:
+        if ignore_standard_exhausted or not _is_on_demand_artifact(aid):
+            return False
+        st = state_by_art.get(aid)
+        if not st:
+            return False
+        details = st.get("details") if isinstance(st.get("details"), dict) else {}
+        trunc = str(details.get("truncated_reason") or st.get("truncated_reason") or "").strip().lower()
+        return trunc == "unresolved_row" or bool(_extract_unresolved_intervals_for_artifact(st))
 
     def _is_backfilled(aid: str) -> bool:
         if ignore_standard_exhausted:
@@ -261,7 +412,8 @@ def _plan_listing(
         return from_d
 
     relevant_ids = artifact_ids if artifact_ids else tuple(state_by_art.keys())
-    all_exhausted = bool(relevant_ids) and all(_is_backfilled(aid) for aid in relevant_ids)
+    blocking_ids = tuple(aid for aid in relevant_ids if not _is_non_blocking_unresolved_on_demand(aid))
+    all_exhausted = bool(relevant_ids) and all(_is_backfilled(aid) for aid in blocking_ids)
 
     inactive_list = list(inactive_doc_periods)
     trashed_list = list(user_trashed_periods)
@@ -282,7 +434,52 @@ def _plan_listing(
         )
 
     if all_exhausted:
-        from_d = _incremental_from(relevant_ids)
+        from_d = _incremental_from(blocking_ids or relevant_ids)
+        # Recurring listing artifacts with pending unresolved_intervals need a targeted recheck
+        # of their unresolved window (clamped to [floor, today]), without triggering full backfill.
+        unres_by_art: dict[str, list[tuple[date, date]]] = {}
+        for aid in blocking_ids:
+            if _is_on_demand_artifact(aid):
+                continue
+            art_floor = _floor_for(aid)
+            clamped: list[tuple[date, date]] = []
+            for us, ue in _extract_unresolved_intervals_for_artifact(state_by_art.get(aid)):
+                cs = max(us, art_floor)
+                ce = min(ue, today)
+                if cs <= ce:
+                    clamped.append((cs, ce))
+            if clamped:
+                unres_by_art[aid] = clamped
+        if unres_by_art:
+            all_unres_arts = tuple(aid for aid in blocking_ids if aid in unres_by_art)
+            all_spans = sorted(iv for spans in unres_by_art.values() for iv in spans)
+            # Coalesce overlapping/adjacent pending intervals into disjoint contiguous windows
+            # and select a single contiguous window (newest first) so disjoint historical gaps
+            # never pull verified intervening history into one giant retry.
+            contiguous_windows: list[tuple[date, date]] = [all_spans[0]]
+            for s, e in all_spans[1:]:
+                prev_s, prev_e = contiguous_windows[-1]
+                if s <= prev_e + timedelta(days=1):
+                    contiguous_windows[-1] = (prev_s, max(prev_e, e))
+                else:
+                    contiguous_windows.append((s, e))
+            win_from, win_to = contiguous_windows[-1]
+            target_arts = tuple(
+                aid
+                for aid in all_unres_arts
+                if any(s <= win_to and e >= win_from for s, e in unres_by_art[aid])
+            )
+            tl = _compute_timeline_missing()
+            return SyncPlan(
+                kind="resume_backfill",
+                from_date=win_from.isoformat(),
+                to_date=win_to.isoformat(),
+                auto_widen=False,
+                artifacts=target_arts,
+                label="Resume backfill",
+                missing_months=len(tl.missing_periods) if tl is not None else None,
+                unexhausted_artifacts=all_unres_arts,
+            )
         # Check for true interior historical gaps strictly older than the incremental overlap
         # window so sticky exhausted=1 cannot hide interior missing months or unbound docs
         # while healthy monthly accounts stay on Sync new (incremental).
@@ -295,21 +492,79 @@ def _plan_listing(
             inc_from_ym = f"{from_d.year:04d}-{from_d.month:02d}"
             has_interior_gap = bool(tl is not None and any(ym < inc_from_ym for ym in tl.missing_periods))
             if has_interior_gap and tl is not None:
-                first_m = tl.missing_periods[0]
-                last_m = tl.missing_periods[-1]
-                ly, lm = int(last_m[:4]), int(last_m[5:7])
-                gap_from = max(date(int(first_m[:4]), int(first_m[5:7]), 1), floor)
-                gap_to = min(_month_end(ly, lm), today)
-                gap_arts = tuple(tl.missing_by_artifact.keys()) or artifact_ids
+                all_gap_arts = tuple(tl.missing_by_artifact.keys()) or artifact_ids
+                missing_spans_by_art: dict[str, list[tuple[date, date]]] = {}
+                if all_gap_arts:
+                    for aid in all_gap_arts:
+                        art_missing_yms = tl.missing_by_artifact.get(aid) or tl.missing_periods
+                        art_floor = _floor_for(aid)
+                        cap = cap_by_id.get(aid)
+                        art_cad = cap.cadence if cap is not None else cadence
+                        verified_by_month = _extract_verified_daily_spans_by_month(
+                            state_by_art.get(aid),
+                            reachable_floor=art_floor,
+                            today=today,
+                            cadence=art_cad,
+                            lag_months=lag_months,
+                            allow_pre_due_check=False,
+                        )
+                        art_spans: list[tuple[date, date]] = []
+                        for ym in art_missing_yms:
+                            y, m = int(ym[:4]), int(ym[5:7])
+                            req_s = max(date(y, m, 1), art_floor)
+                            req_e = min(_month_end(y, m), today)
+                            if req_s > req_e:
+                                continue
+                            # Inactivity keeps the month open, but a partial
+                            # recheck still advances through the days left.
+                            rem = _subtract_date_spans([(req_s, req_e)], verified_by_month.get(ym, ()))
+                            art_spans.extend(rem or [(req_s, req_e)])
+                        if art_spans:
+                            missing_spans_by_art[aid] = _coalesce_date_spans(art_spans)
+                if missing_spans_by_art:
+                    contiguous_windows = _coalesce_date_spans(
+                        iv for spans in missing_spans_by_art.values() for iv in spans
+                    )
+                    win_from, win_to = contiguous_windows[-1]
+                    target_arts = tuple(
+                        aid
+                        for aid in all_gap_arts
+                        if any(s <= win_to and e >= win_from for s, e in missing_spans_by_art.get(aid, ()))
+                    ) or all_gap_arts
+                    target_span_caps = [
+                        cap_by_id[aid].max_span_days
+                        for aid in target_arts
+                        if aid in cap_by_id and cap_by_id[aid].max_span_days is not None
+                    ]
+                    if target_span_caps:
+                        max_span = min(target_span_caps)
+                        if (win_to - win_from).days > max_span:
+                            win_from = max(win_from, win_to - timedelta(days=max_span))
+                            target_arts = tuple(
+                                aid
+                                for aid in all_gap_arts
+                                if any(s <= win_to and e >= win_from for s, e in missing_spans_by_art.get(aid, ()))
+                            ) or target_arts
+                else:
+                    fallback_spans: list[tuple[date, date]] = []
+                    for ym in tl.missing_periods:
+                        y, m = int(ym[:4]), int(ym[5:7])
+                        req_s = max(date(y, m, 1), floor)
+                        req_e = min(_month_end(y, m), today)
+                        if req_s <= req_e:
+                            fallback_spans.append((req_s, req_e))
+                    contiguous_windows = _coalesce_date_spans(fallback_spans)
+                    win_from, win_to = contiguous_windows[-1]
+                    target_arts = all_gap_arts
                 return SyncPlan(
                     kind="resume_backfill",
-                    from_date=gap_from.isoformat(),
-                    to_date=gap_to.isoformat(),
+                    from_date=win_from.isoformat(),
+                    to_date=win_to.isoformat(),
                     auto_widen=False,
-                    artifacts=gap_arts,
+                    artifacts=target_arts,
                     label="Resume backfill",
                     missing_months=len(tl.missing_periods),
-                    unexhausted_artifacts=gap_arts,
+                    unexhausted_artifacts=all_gap_arts,
                 )
         return SyncPlan(
             kind="incremental",
@@ -322,8 +577,9 @@ def _plan_listing(
 
     # Not yet exhausted: target unexhausted artifacts, keeping healthy backfilled artifacts
     # in the plan if an unstarted artifact was skipped/truncated without progress.
-    backfilled_ids = tuple(aid for aid in relevant_ids if _is_backfilled(aid))
-    unexhausted_ids = tuple(aid for aid in relevant_ids if not _is_backfilled(aid)) or artifact_ids
+    plan_scope_ids = blocking_ids or relevant_ids
+    backfilled_ids = tuple(aid for aid in plan_scope_ids if _is_backfilled(aid))
+    unexhausted_ids = tuple(aid for aid in plan_scope_ids if not _is_backfilled(aid)) or artifact_ids
     has_any_exhausted = bool(backfilled_ids)
     unexhausted_covered_from: list[date] = []
     unstarted_ids: list[str] = []
@@ -352,10 +608,23 @@ def _plan_listing(
             target_ids = unexhausted_ids
             plan_from = min((_floor_for(aid) for aid in target_ids), default=floor)
             max_cf = max(unexhausted_covered_from)
+            max_unresolved_to: date | None = None
+            for aid in target_ids:
+                if _is_on_demand_artifact(aid):
+                    continue
+                for _us, ue in _extract_unresolved_intervals_for_artifact(state_by_art.get(aid)):
+                    if max_unresolved_to is None or ue > max_unresolved_to:
+                        max_unresolved_to = ue
             # When an unexhausted artifact already reached or preceded plan_from (e.g. a
             # partial/provider_error run), retrying through today avoids a degenerate 1-day
-            # historical window at plan_from.
-            resume_to = today if max_cf <= plan_from else min(max_cf, today)
+            # historical window at plan_from. When unresolved_intervals exist, extend through
+            # the latest unresolved end so the questionable window is retried rather than narrowed.
+            if max_cf <= plan_from:
+                resume_to = today
+            elif max_unresolved_to is not None:
+                resume_to = min(max(max_cf, max_unresolved_to), today)
+            else:
+                resume_to = min(max_cf, today)
         else:
             target_ids = unexhausted_ids
             plan_from = min((_floor_for(aid) for aid in target_ids), default=floor)
@@ -453,7 +722,14 @@ def _plan_range_or_single_period(
     # drive document/mark coverage from the single_period artifact(s) so missing snapshots never mask or spuriously reopen months.
     primary_caps = [a for a in artifacts if a.period_mode == "single_period"] or list(artifacts)
     require_aid = len(primary_caps) >= 2
+    state_by_art: dict[str, dict[str, Any]] = {}
+    for row in state_list:
+        aid = str(row.get("artifact_id") or "").strip()
+        if aid:
+            state_by_art[aid] = row
     per_cap_known: list[set[str]] = []
+    cap_fully_covered: dict[str, set[str]] = {}
+    cap_verified_by_month: dict[str, dict[str, list[tuple[date, date]]]] = {}
     has_any_prior_evidence = False
     for cap in primary_caps:
         aid = cap.artifact_id
@@ -464,10 +740,20 @@ def _plan_range_or_single_period(
         cap_state = _covered_months_from_sync_states(
             [cap], state_list, today=today, floor=floor, lag_months=lag_months
         )
-        if cap_covered or cap_marked or cap_state:
+        cap_daily_verified = _extract_verified_daily_spans_by_month(
+            state_by_art.get(aid),
+            reachable_floor=floor,
+            today=today,
+            cadence=cap.cadence,
+            lag_months=lag_months,
+            allow_pre_due_check=True,
+        )
+        if cap_covered or cap_marked or cap_state or cap_daily_verified:
             has_any_prior_evidence = True
         cap_trashed = {ym for a, ym in trashed_set if a in ("", aid)}
         cap_non_trashed_inactive = {ym for a, ym in inactive_set if a in ("", aid)} - cap_trashed
+        cap_fully_covered[aid] = cap_covered | cap_marked | cap_trashed
+        cap_verified_by_month[aid] = cap_daily_verified
         cap_known = cap_covered | cap_marked | (cap_state - cap_non_trashed_inactive) | cap_trashed
         per_cap_known.append(cap_known)
     known = set.intersection(*per_cap_known) if per_cap_known else set()
@@ -482,27 +768,38 @@ def _plan_range_or_single_period(
     max_span_days = min(span_caps) if span_caps else None
 
     if missing:
-        # Take the newest contiguous missing gap window (walking backward up to max_span_days).
-        gap_end_ym, gap_start_d, gap_end_d = missing[-1]
-        gap_next_ym = gap_end_ym
-        for ym, ms, _me in reversed(missing[:-1]):
-            # Check if `ym` is the immediate previous calendar month before `gap_next_ym`.
-            ny, nm = int(gap_next_ym[:4]), int(gap_next_ym[5:7])
-            py, pm = (ny - 1, 12) if nm == 1 else (ny, nm - 1)
-            if ym != f"{py:04d}-{pm:02d}":
-                break
-            candidate_start = max(ms, floor)
-            if max_span_days is not None and (min(gap_end_d, today) - candidate_start).days > max_span_days:
-                break
-            gap_start_d = ms
-            gap_next_ym = ym
+        # Subtract exact daily verified intervals from each missing month before selecting
+        # and clamping one contiguous missing range (newest first), so partial-month
+        # verifications (e.g. Nov 16-30 under max_span_days=14) advance to remaining days.
+        missing_segments: list[tuple[date, date]] = []
+        for ym, ms, me in missing:
+            req_s = max(ms, floor)
+            req_e = min(me, today)
+            if req_s > req_e:
+                continue
+            month_uncovered: list[tuple[date, date]] = []
+            for cap in primary_caps:
+                aid = cap.artifact_id
+                if ym in cap_fully_covered[aid]:
+                    continue
+                rem = _subtract_date_spans([(req_s, req_e)], cap_verified_by_month[aid].get(ym, ()))
+                month_uncovered.extend(rem)
+            coalesced_month = _coalesce_date_spans(month_uncovered) or [(req_s, req_e)]
+            missing_segments.extend(coalesced_month)
 
-        win_from = max(gap_start_d, floor)
-        win_to = min(gap_end_d, today)
-        if max_span_days is not None and (win_to - win_from).days > max_span_days:
-            win_from = max(win_from, win_to - timedelta(days=max_span_days))
-        if win_to < win_from:
-            win_to = win_from
+        if missing_segments:
+            win_from, win_to = _select_contiguous_missing_window(
+                missing_segments,
+                max_span_days=max_span_days,
+            )
+        else:
+            _ym, ms, me = missing[-1]
+            win_from = max(ms, floor)
+            win_to = min(me, today)
+            if max_span_days is not None and (win_to - win_from).days > max_span_days:
+                win_from = max(win_from, win_to - timedelta(days=max_span_days))
+            if win_to < win_from:
+                win_to = win_from
 
         is_fresh = not has_any_prior_evidence
         if is_fresh:

@@ -424,6 +424,54 @@ def _coalesce_date_intervals(raw_intervals: Iterable[Any]) -> list[list[str]]:
     ]
 
 
+def _coalesce_unresolved_intervals(raw_intervals: Iterable[Any]) -> list[list[str]]:
+    """Parse, sort, and coalesce overlapping/adjacent 2-element ISO date intervals."""
+    parsed: list[tuple[date, date]] = []
+    for item in raw_intervals or ():
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        sd = parse_iso_date(str(item[0] or ""))
+        ed = parse_iso_date(str(item[1] or ""))
+        if sd is not None and ed is not None and sd <= ed:
+            parsed.append((sd, ed))
+    if not parsed:
+        return []
+    parsed.sort()
+    merged: list[tuple[date, date]] = [parsed[0]]
+    for sd, ed in parsed[1:]:
+        prev_s, prev_e = merged[-1]
+        if sd <= prev_e + timedelta(days=1):
+            merged[-1] = (prev_s, max(prev_e, ed))
+        else:
+            merged.append((sd, ed))
+    return [[s.isoformat(), e.isoformat()] for s, e in merged]
+
+
+def _extract_unresolved_intervals_for_artifact(
+    sync_state: Mapping[str, Any] | None,
+) -> list[tuple[date, date]]:
+    """Return coalesced ``(start, end)`` unresolved intervals for one artifact sync state."""
+    if not sync_state:
+        return []
+    details = sync_state.get("details") if isinstance(sync_state.get("details"), Mapping) else {}
+    raw_unres = details.get("unresolved_intervals")
+    if isinstance(raw_unres, list):
+        out: list[tuple[date, date]] = []
+        for s_iso, e_iso in _coalesce_unresolved_intervals(raw_unres):
+            sd = parse_iso_date(s_iso)
+            ed = parse_iso_date(e_iso)
+            if sd is not None and ed is not None and sd <= ed:
+                out.append((sd, ed))
+        return out
+    trunc = str(details.get("truncated_reason") or sync_state.get("truncated_reason") or "").strip().lower()
+    if trunc == "unresolved_row" and not bool(sync_state.get("exhausted")):
+        cf = parse_iso_date(str(sync_state.get("covered_from") or ""))
+        ct = parse_iso_date(str(sync_state.get("covered_to") or ""))
+        if cf is not None and ct is not None and cf <= ct:
+            return [(cf, ct)]
+    return []
+
+
 def _merge_sync_state_rows(base: dict[str, Any], preferred: dict[str, Any]) -> dict[str, Any]:
     """Monotonically merge two sync state rows, preferring metadata from ``preferred``."""
     p_cf = str(preferred.get("covered_from") or "").strip()
@@ -432,6 +480,7 @@ def _merge_sync_state_rows(base: dict[str, Any], preferred: dict[str, Any]) -> d
     b_ct = str(base.get("covered_to") or "").strip()
     p_det = preferred.get("details") if isinstance(preferred.get("details"), dict) else {}
     b_det = base.get("details") if isinstance(base.get("details"), dict) else {}
+    same_acct = str(base.get("account_id") or "").strip() == str(preferred.get("account_id") or "").strip()
     merged = {
         **preferred,
         "covered_from": min(p_cf, b_cf) if (p_cf and b_cf) else (p_cf or b_cf),
@@ -445,6 +494,20 @@ def _merge_sync_state_rows(base: dict[str, Any], preferred: dict[str, Any]) -> d
         )
         if combined_iv or ("verified_intervals" in b_det or "verified_intervals" in p_det):
             merged_det["verified_intervals"] = combined_iv
+        if same_acct:
+            combined_unres = _coalesce_unresolved_intervals(
+                [*(b_det.get("unresolved_intervals") or []), *(p_det.get("unresolved_intervals") or [])]
+            )
+            if combined_unres:
+                merged_det["unresolved_intervals"] = combined_unres
+            else:
+                merged_det.pop("unresolved_intervals", None)
+        else:
+            p_unres = _coalesce_unresolved_intervals(p_det.get("unresolved_intervals") or [])
+            if p_unres:
+                merged_det["unresolved_intervals"] = p_unres
+            else:
+                merged_det.pop("unresolved_intervals", None)
         merged["details"] = merged_det
     return merged
 
@@ -486,10 +549,15 @@ def _filter_sync_states_for_account(
             ordered_keys.append(key)
         if target and row_acct == target:
             acct_rows[key] = row
-        elif key in shared_rows:
-            shared_rows[key] = _merge_sync_state_rows(shared_rows[key], row)
         else:
-            shared_rows[key] = row
+            if isinstance(details, dict) and "unresolved_intervals" in details:
+                clean_det = dict(details)
+                clean_det.pop("unresolved_intervals", None)
+                row = {**row, "details": clean_det}
+            if key in shared_rows:
+                shared_rows[key] = _merge_sync_state_rows(shared_rows[key], row)
+            else:
+                shared_rows[key] = row
     out: list[dict[str, Any]] = []
     for key in ordered_keys:
         a_row = acct_rows.get(key)
@@ -784,20 +852,59 @@ def _extract_verified_months_for_artifact(
         if cf is not None and ct is not None and cf <= ct:
             intervals.append((cf, ct, None))
 
+    unresolved = _extract_unresolved_intervals_for_artifact(sync_state)
+    if intervals and unresolved:
+        raw_iv_lists: list[list[str]] = [
+            [sd.isoformat(), ed.isoformat(), (cd or ed).isoformat()]
+            for sd, ed, cd in intervals
+        ]
+        for us, ue in unresolved:
+            raw_iv_lists = subtract_date_interval(raw_iv_lists, us, ue)
+        intervals = []
+        for item in raw_iv_lists:
+            sd = parse_iso_date(item[0])
+            ed = parse_iso_date(item[1])
+            cd = parse_iso_date(item[2]) if len(item) == 3 else None
+            if sd is not None and ed is not None and sd <= ed:
+                intervals.append((sd, ed, cd))
+
     eff_cad = cadence if cadence in PERIODIC_CADENCES else "monthly"
-    months: set[str] = set()
+    covered_by_month: dict[str, list[tuple[date, date]]] = {}
+    req_bounds: dict[str, tuple[date, date]] = {}
     for sd, ed, cd in intervals:
         clamped_sd = max(sd, reachable_floor)
         clamped_ed = min(ed, today)
         if clamped_sd > clamped_ed:
             continue
         eff_checked_on = min(cd, today) if cd is not None else clamped_ed
-        for ym, _ms, me in iter_calendar_months(clamped_sd, clamped_ed):
+        for ym, ms, me in iter_calendar_months(clamped_sd, clamped_ed):
+            if me > today:
+                continue
             month_due = due_on(me, eff_cad, lag_months)
-            if clamped_ed >= me and (
-                eff_checked_on >= month_due or (allow_pre_due_check and today < month_due)
-            ):
-                months.add(ym)
+            if eff_checked_on >= month_due or (allow_pre_due_check and today < month_due):
+                seg_s = max(clamped_sd, ms)
+                seg_e = min(clamped_ed, me)
+                if seg_s <= seg_e:
+                    covered_by_month.setdefault(ym, []).append((seg_s, seg_e))
+                    if ym not in req_bounds:
+                        req_bounds[ym] = (max(ms, reachable_floor), me)
+
+    months: set[str] = set()
+    for ym, spans in covered_by_month.items():
+        req_start, req_end = req_bounds[ym]
+        if any(us <= req_end and ue >= req_start for us, ue in unresolved):
+            continue
+        spans.sort()
+        cov_s, cov_e = spans[0]
+        if cov_s > req_start:
+            continue
+        for seg_s, seg_e in spans[1:]:
+            if seg_s > cov_e + timedelta(days=1):
+                break
+            if seg_e > cov_e:
+                cov_e = seg_e
+        if cov_e >= req_end:
+            months.add(ym)
     return months
 
 

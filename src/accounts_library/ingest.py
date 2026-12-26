@@ -1635,10 +1635,40 @@ def apply_coverage_updates(
         for account, rows in grouped.items():
             # Different subaccounts can share a parent. Only project identical
             # coverage; never let the last subaccount certify all its siblings.
-            fields = ("covered_from", "covered_to", "exhausted", "truncated_reason", "verified_intervals")
+            fields = (
+                "covered_from",
+                "covered_to",
+                "exhausted",
+                "truncated_reason",
+                "verified_intervals",
+                "unresolved_intervals",
+            )
             claims = [{key: row[key] for key in fields if key in row} for row in rows]
             if all(claim == claims[0] for claim in claims):
                 scoped_entries.append((aid, dict(claims[0], account_id=account, account_scoped=True)))
+            elif any(
+                str(claim.get("truncated_reason") or "").strip().lower() == "unresolved_row"
+                or bool(claim.get("unresolved_intervals"))
+                for claim in claims
+            ):
+                unres_union: list[Any] = []
+                for claim in claims:
+                    if isinstance(claim.get("unresolved_intervals"), list):
+                        unres_union.extend(claim["unresolved_intervals"])
+                proj: dict[str, Any] = {
+                    "covered_from": "",
+                    "covered_to": "",
+                    "exhausted": False,
+                    "truncated_reason": "unresolved_row",
+                    "account_id": account,
+                    "account_scoped": True,
+                }
+                if unres_union:
+                    proj["unresolved_intervals"] = unres_union
+                scoped_entries.append((aid, proj))
+
+    from accounts_library.coverage_timeline import _coalesce_unresolved_intervals
+    from accounts_library.periods import parse_iso_date
 
     updated: list[dict[str, Any]] = []
     for aid, info in scoped_entries:
@@ -1647,10 +1677,11 @@ def apply_coverage_updates(
         exhausted = bool(info.get("exhausted", False))
         raw_cf = str(info.get("covered_from") or "").strip()
         raw_ct = str(info.get("covered_to") or "").strip()
-        cf = raw_cf or (requested_from if (exhausted or "covered_from" not in info) else "")
-        ct = raw_ct or (requested_to if (exhausted or "covered_to" not in info) else "")
-        raw_art_status = str(info.get("status") or "").strip()
         trunc_reason = str(info.get("truncated_reason") or "").strip()
+        is_unresolved_row = trunc_reason.lower() == "unresolved_row" and not exhausted
+        cf = raw_cf or (requested_from if (exhausted or ("covered_from" not in info and not is_unresolved_row)) else "")
+        ct = raw_ct or (requested_to if (exhausted or ("covered_to" not in info and not is_unresolved_row)) else "")
+        raw_art_status = str(info.get("status") or "").strip()
         if raw_art_status:
             art_status = raw_art_status
         elif exhausted and not trunc_reason:
@@ -1757,6 +1788,27 @@ def apply_coverage_updates(
             extra_details["account_scoped"] = True
         if run_id:
             extra_details["last_run_id"] = run_id
+        if is_unresolved_row:
+            explicit_unres = _coalesce_unresolved_intervals(
+                info.get("unresolved_intervals") if isinstance(info.get("unresolved_intervals"), list) else ()
+            )
+            if explicit_unres:
+                extra_details["unresolved_intervals"] = explicit_unres
+            else:
+                cand_s = parse_iso_date(raw_cf)
+                cand_e = parse_iso_date(raw_ct)
+                if cand_s is not None and cand_e is not None and cand_s <= cand_e:
+                    extra_details["unresolved_intervals"] = [[cand_s.isoformat(), cand_e.isoformat()]]
+                else:
+                    req_s = parse_iso_date(requested_from)
+                    req_e = parse_iso_date(requested_to)
+                    if req_s is not None and req_e is not None and req_s <= req_e:
+                        extra_details["unresolved_intervals"] = [[req_s.isoformat(), req_e.isoformat()]]
+                    else:
+                        fb_s = cand_s or req_s
+                        fb_e = cand_e or req_e
+                        if fb_s is not None and fb_e is not None and fb_s <= fb_e:
+                            extra_details["unresolved_intervals"] = [[fb_s.isoformat(), fb_e.isoformat()]]
         beyond_months = (
             _months_beyond_portal_history(requested_from, requested_to, cf)
             if trunc_reason.lower() == "beyond-portal-history"
