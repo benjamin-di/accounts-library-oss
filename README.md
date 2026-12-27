@@ -268,9 +268,11 @@ MIT — see [LICENSE](LICENSE).
 
 ## PaperPull archives
 
-Use statement-fetch 2.40 or newer to read an existing PaperPull archive. Run the
+Use statement-fetch 3.0 or newer to read an existing PaperPull archive. Run the
 two applications in separate Python environments. The importer sends a verified
-PDF and an archive-v1 envelope to `POST /internal/ingest/archive/v1`. Configure
+PDF and an archive-v2 envelope to `POST /internal/ingest/archive/v2` only
+after checking the authenticated `/internal/ingest/archive/v2/receipt`
+endpoint. The v1 endpoint accepts exact retries only. Configure
 the usual person-bound ingestion token on the server. Use HTTPS outside loopback.
 The server checks the actor, ledger access, size, digest, and PDF structure before
 acceptance. The upload limit is 32 MiB per PDF.
@@ -283,23 +285,36 @@ the account's `routing_rules` list follows.
 
 ```yaml
 - channel: archive_import
-  provider: paperpull:chase
+  provider: paperpull:ibkr
   person: alice
-  rel: "<source-digest>:single"
+  rel: "v2:<source-digest>:<verified-account-digest>"
   accounting_role: archive
 ```
 
-For account-aware indexes use the exact account digest in place of `single`.
+Only verified IBKR Activity Statements qualify for automatic filing. The
+full account identifier must agree across the index, progress record and
+PDF. The receiver checks the PDF independently. No legacy selector,
+including `:single`, authorizes a new delivery. Other providers, masked
+numbers and labels alone always require private review.
 A routing rule for a native provider never authorizes an archive. Granting a
 ledger destination makes new documents visible to that ledger. Review the
 destination before filing. A rule change does not move existing deliveries.
 
 The archive source filter and reader show imported originals and matching
-versions among visible documents. Import dates describe custody. Only the
+versions among visible documents. Expand **Archive evidence** to review the
+filing reason, account proof, validation, restrictions and recovery options.
+Private receipts for a linked native original are visible only to the importer.
+Expected and missing counts stay unknown when the server lacks an inventory.
+Import dates describe custody. Only the
 local importer sees scan times and missing or unsupported files. Imports leave
 portal freshness, reporting periods, consumer access and collection jobs
 unchanged. An identical authorized original can gain provenance without changing
 its title or classification. Restore from Trash to undo a removal. Emptying
 Trash deletes the original when no longer referenced and retains a scoped
 delivery record to suppress replay. A deliberate new manual upload is separate.
-Stop archive jobs before downgrading and preserve the database with its storage.
+Before upgrading, stop archive jobs and take a matched backup of the
+database and originals. Upgrade the receiver first. Keep older writers
+disabled. Pending requests retain their original actor, ledger and proof.
+A matching receipt confirms acceptance or suppression without refiling.
+An uncertain historical match remains on hold at the sender. After any new
+writes, recover forward so later acceptances and deletions are preserved.

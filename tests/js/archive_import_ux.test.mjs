@@ -178,3 +178,146 @@ test("archiveImportStripHtml marks current version, stays honest about completen
   assert.doesNotMatch(html, /run-private-999/);
   assert.doesNotMatch(html, /paperpull:/);
 });
+
+test("archiveEvidencePanelHtml renders v1/v2/linked native evidence honestly without leaking private selectors or inferring periods", () => {
+  assert.equal(typeof core.archiveEvidencePanelHtml, "function");
+
+  const v2Doc = {
+    document_id: "doc-v2-1",
+    account_id: "ibkr-main",
+    channel: "archive_import",
+    provider: "paperpull:ibkr",
+    period_label: "",
+    period_start: null,
+    period_end: null,
+  };
+  const v2Evidence = {
+    record_kind: "archive_import",
+    schema_versions: ["archive-v2", "archive-v1"],
+    origin_provider_slug: "ibkr",
+    filing_reason: "verified_unique_route",
+    moved_from_private_review: false,
+    legacy_aliased: true,
+    validation: {
+      pdf_validated: true,
+      pdf_restricted: false,
+      identity_strength: "strong",
+      account_evidence: "verified",
+      period_inferred: false,
+      period_recorded: false,
+    },
+    recovery: {
+      binding_status: "active",
+      restored_from_trash: false,
+      trash_recoverable: "30_day_trash",
+      trashed_sibling_count: 0,
+      suppressed_sibling_count: 0,
+      upstream_local_state: "unavailable",
+    },
+    counts: {
+      scope: "visible_document_and_versions",
+      separate_from_portal_sync: true,
+      expected: null,
+      observed: 2,
+      held: 0,
+      missing: null,
+    },
+  };
+  const htmlV2 = core.archiveEvidencePanelHtml(v2Doc, v2Evidence);
+  assert.match(htmlV2, /data-archive-evidence-panel="1"/);
+  assert.match(htmlV2, /Archive evidence/i);
+  assert.match(htmlV2, /Verified unique route/i);
+  assert.match(htmlV2, /Legacy v1 alias/i);
+  assert.match(htmlV2, /Validated PDF/i);
+  assert.match(htmlV2, /Unrestricted PDF/i);
+  assert.match(htmlV2, /Strong/i);
+  assert.match(htmlV2, /Verified/i);
+  assert.match(htmlV2, /Not recorded \(no period inferred\)/i);
+  assert.match(htmlV2, /Unknown \(importer-only\)/i);
+  assert.match(htmlV2, /2 visible/i);
+  assert.match(htmlV2, /Separate from native portal synchronization/i);
+  assert.doesNotMatch(htmlV2, /paperpull:/);
+
+  const privEvidence = {
+    ...v2Evidence,
+    schema_versions: ["archive-v2"],
+    filing_reason: "private_review",
+    legacy_aliased: false,
+    validation: {
+      pdf_validated: true,
+      pdf_restricted: true,
+      identity_strength: "weak",
+      account_evidence: "label",
+      period_inferred: false,
+      period_recorded: false,
+    },
+    recovery: {
+      binding_status: "active",
+      restored_from_trash: false,
+      trash_recoverable: "discard_only",
+      trashed_sibling_count: 0,
+      suppressed_sibling_count: 0,
+      upstream_local_state: "unavailable",
+    },
+    counts: {
+      scope: "visible_document_and_versions",
+      separate_from_portal_sync: true,
+      expected: null,
+      observed: 1,
+      held: 1,
+      missing: null,
+    },
+  };
+  const htmlPriv = core.archiveEvidencePanelHtml(v2Doc, privEvidence);
+  assert.match(htmlPriv, /Private review/i);
+  assert.match(htmlPriv, /Restricted PDF/i);
+  assert.match(htmlPriv, /Discard-only/i);
+
+  const linkedNative = {
+    document_id: "doc-native-1",
+    account_id: "nordbank-main",
+    channel: "vnc",
+    provider: "nordbank",
+    period_label: "2026-01",
+    period_start: "2026-01-01",
+    period_end: "2026-01-31",
+  };
+  const linkedEvidence = {
+    record_kind: "linked_native_original",
+    schema_versions: ["archive-v1"],
+    origin_provider_slug: "",
+    filing_reason: "duplicate_linked",
+    moved_from_private_review: false,
+    legacy_aliased: false,
+    validation: {
+      pdf_validated: true,
+      pdf_restricted: null,
+      identity_strength: "unavailable",
+      account_evidence: "unavailable",
+      period_inferred: false,
+      period_recorded: true,
+    },
+    recovery: {
+      binding_status: "active",
+      restored_from_trash: true,
+      trash_recoverable: "30_day_trash",
+      trashed_sibling_count: null,
+      suppressed_sibling_count: null,
+      upstream_local_state: "unavailable",
+    },
+    counts: {
+      scope: "visible_document_and_versions",
+      separate_from_portal_sync: true,
+      expected: null,
+      observed: 1,
+      held: 0,
+      missing: null,
+    },
+  };
+  const htmlLinked = core.archiveEvidencePanelHtml(linkedNative, linkedEvidence);
+  assert.match(htmlLinked, /Linked native original/i);
+  assert.match(htmlLinked, /Duplicate linked/i);
+  assert.match(htmlLinked, /Restored from Trash/i);
+  assert.match(htmlLinked, /Unknown \(not recorded\)/i);
+  assert.match(htmlLinked, /Unavailable \(v1\)/i);
+});

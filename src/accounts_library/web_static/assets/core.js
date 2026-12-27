@@ -1019,6 +1019,158 @@ export function archiveImportStripHtml(versions, currentDocId) {
   </nav>`;
 }
 
+function formatArchiveSlugDisplay(slug) {
+  const clean = String(slug || "").trim().toLowerCase();
+  if (!clean || !isSafeDisplayProvenanceValue(clean)) return "";
+  if (PROVIDER_LABELS[clean]) return PROVIDER_LABELS[clean];
+  const words = slugWords(clean.split(/[-_]+/).filter(Boolean));
+  return words.map((w) => (/^[A-Z0-9]+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(" ");
+}
+
+/**
+ * Actor-scoped reader panel explaining archive origin, filing reason, validation/restriction,
+ * version/recovery status, and evidenced counts separately from native portal synchronization.
+ */
+export function archiveEvidencePanelHtml(doc, evidence) {
+  if (!evidence || typeof evidence !== "object") return "";
+
+  const isLinkedNative = evidence.record_kind === "linked_native_original";
+  const schemas = Array.isArray(evidence.schema_versions) ? evidence.schema_versions.filter(Boolean) : [];
+  const legacyAliased = Boolean(evidence.legacy_aliased);
+  const providerDisplay =
+    formatArchiveSlugDisplay(evidence.origin_provider_slug)
+    || (isArchiveImportDoc(doc) ? formatArchiveOriginProvider(doc) : "");
+
+  const filingReasonMap = {
+    verified_unique_route: "Verified unique route",
+    exact_selector_route: "Exact archive route (v1 selector)",
+    private_review: "Private review (not auto-filed)",
+    manual_change: evidence.moved_from_private_review
+      ? "Manual change (moved from private review)"
+      : "Manual change",
+    duplicate_linked: "Duplicate linked to existing native original",
+    unknown: "Unknown",
+  };
+  const filingReasonLabel = filingReasonMap[evidence.filing_reason] || "Unknown";
+  const filingBadgeMap = {
+    verified_unique_route: "Verified unique route",
+    exact_selector_route: "Exact archive route",
+    private_review: "Private review",
+    manual_change: "Manual change",
+    duplicate_linked: "Duplicate linked",
+    unknown: "Filing reason unknown",
+  };
+  const filingBadgeLabel = filingBadgeMap[evidence.filing_reason] || "Filing reason unknown";
+
+  const val = evidence.validation || {};
+  const pdfValidationLabel = val.pdf_validated ? "Validated PDF" : "Unknown";
+  const pdfRestrictionLabel = val.pdf_restricted === true
+    ? "Restricted PDF"
+    : val.pdf_restricted === false
+      ? "Unrestricted PDF"
+      : "Unknown (not recorded)";
+  const strengthMap = {
+    strong: "Strong",
+    weak: "Weak",
+    unavailable: "Unavailable (v1)",
+  };
+  const accountEvMap = {
+    verified: "Verified",
+    label: "Label only",
+    none: "None",
+    unavailable: "Unavailable (v1)",
+  };
+  const identityStrengthLabel = strengthMap[val.identity_strength] || "Unknown";
+  const accountEvidenceLabel = accountEvMap[val.account_evidence] || "Unknown";
+  const recordedPeriod = fmtPeriod(doc, "");
+  const periodLabel = val.period_recorded && recordedPeriod
+    ? `${recordedPeriod} (recorded, not inferred)`
+    : "Not recorded (no period inferred)";
+
+  const rec = evidence.recovery || {};
+  const statusParts = [rec.binding_status === "active" ? "Active" : "Unknown"];
+  if (rec.restored_from_trash) statusParts.push("Restored from Trash");
+  const recoveryPolicyLabel = rec.trash_recoverable === "discard_only"
+    ? "Discard-only from Triage"
+    : "Recoverable via 30-day Trash";
+  const hasSiblingCounts =
+    typeof rec.trashed_sibling_count === "number" && typeof rec.suppressed_sibling_count === "number";
+  const siblingStatusLabel = hasSiblingCounts
+    ? `Trashed: ${rec.trashed_sibling_count} · Suppressed: ${rec.suppressed_sibling_count}`
+    : "Unavailable (other actor or importer-only)";
+
+  const counts = evidence.counts || {};
+  const observedCount = typeof counts.observed === "number" ? counts.observed : 1;
+  const heldCount = typeof counts.held === "number" ? counts.held : 0;
+  const expectedLabel = typeof counts.expected === "number" ? String(counts.expected) : "Unknown (importer-only)";
+  const missingLabel = typeof counts.missing === "number" ? String(counts.missing) : "Unknown (importer-only)";
+
+  const schemaSummary = schemas.length
+    ? `${schemas.join(" + ")}${legacyAliased ? " · Legacy v1 alias proven" : ""}`
+    : "Unknown";
+  const originChannelLabel = isLinkedNative
+    ? `Native original (${fmtChannel(doc?.channel, doc)}) · linked to archive delivery`
+    : "Imported from archive";
+
+  return `<section class="archive-evidence-panel" data-archive-evidence-panel="1" aria-labelledby="archive-evidence-heading">
+    <details class="archive-evidence-details" open>
+      <summary class="archive-evidence-summary">
+        <span class="archive-evidence-summary-main">
+          <span id="archive-evidence-heading" class="archive-evidence-title">Archive evidence</span>
+          <span class="badge">${esc(isLinkedNative ? "Linked native original" : "Imported from archive")}</span>
+          ${schemas.length ? `<span class="badge info">${esc(schemas[0])}</span>` : ""}
+          <span class="badge">${esc(filingBadgeLabel)}</span>
+          ${legacyAliased ? `<span class="badge info">Legacy v1 alias</span>` : ""}
+          ${val.pdf_restricted === true ? `<span class="badge warn">Restricted PDF</span>` : ""}
+        </span>
+        <span class="acct-meta">Separate from native portal synchronization</span>
+      </summary>
+      <div class="archive-evidence-body">
+        <div class="archive-evidence-grid">
+          <div class="archive-evidence-card">
+            <h3 class="archive-evidence-subhead">Source and filing</h3>
+            <dl class="archive-evidence-dl">
+              <div class="archive-evidence-row"><dt>Source</dt><dd>${esc(originChannelLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Original provider</dt><dd>${esc(providerDisplay || "Unknown")}</dd></div>
+              <div class="archive-evidence-row"><dt>Protocol</dt><dd>${esc(schemaSummary)}</dd></div>
+              <div class="archive-evidence-row"><dt>Why filed</dt><dd>${esc(filingReasonLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Period</dt><dd>${esc(periodLabel)}</dd></div>
+            </dl>
+          </div>
+          <div class="archive-evidence-card">
+            <h3 class="archive-evidence-subhead">Validation &amp; restriction</h3>
+            <dl class="archive-evidence-dl">
+              <div class="archive-evidence-row"><dt>PDF validation</dt><dd>${esc(pdfValidationLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Restriction</dt><dd>${esc(pdfRestrictionLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Identity strength</dt><dd>${esc(identityStrengthLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Account evidence</dt><dd>${esc(accountEvidenceLabel)}</dd></div>
+            </dl>
+          </div>
+          <div class="archive-evidence-card">
+            <h3 class="archive-evidence-subhead">Version &amp; recovery status</h3>
+            <dl class="archive-evidence-dl">
+              <div class="archive-evidence-row"><dt>Visible versions</dt><dd>${esc(`${observedCount} visible · may not be complete`)}</dd></div>
+              <div class="archive-evidence-row"><dt>Document status</dt><dd>${esc(`${statusParts.join(" · ")} · ${recoveryPolicyLabel}`)}</dd></div>
+              <div class="archive-evidence-row"><dt>Sibling versions</dt><dd>${esc(siblingStatusLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Upstream recovery &amp; sign-ins</dt><dd>Unknown / unavailable (importer-only)</dd></div>
+            </dl>
+          </div>
+          <div class="archive-evidence-card">
+            <h3 class="archive-evidence-subhead">Archive counts for this document</h3>
+            <dl class="archive-evidence-dl">
+              <div class="archive-evidence-row"><dt>Expected</dt><dd>${esc(expectedLabel)}</dd></div>
+              <div class="archive-evidence-row"><dt>Observed</dt><dd>${esc(`${observedCount} visible`)}</dd></div>
+              <div class="archive-evidence-row"><dt>Held (private review)</dt><dd>${esc(String(heldCount))}</dd></div>
+              <div class="archive-evidence-row"><dt>Missing</dt><dd>${esc(missingLabel)}</dd></div>
+            </dl>
+          </div>
+        </div>
+        <p class="acct-meta archive-evidence-note">Counts cover only the versions you can see. Check statement-fetch for missing files, local recovery and pending uploads.</p>
+      </div>
+    </details>
+  </section>`;
+}
+
 function isZipDoc(d) {
   const mime = String(d?.source_mime || "").split(";")[0].trim().toLowerCase();
   return mime === "application/zip" || mime === "application/x-zip-compressed" || String(d?.filename || "").toLowerCase().endsWith(".zip");

@@ -4263,7 +4263,19 @@ def build_web_routes(
                 )
                 english = section_english(store, person, doc_id, ledger_id=ledger_id)  # type: ignore[arg-type]
                 decode_state = decode_statuses(store, [doc.source_sha256]).get(doc.source_sha256)
-                return doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english, decode_state
+                archive_evidence = store.get_document_archive_evidence(person, doc)  # type: ignore[arg-type]
+                return (
+                    doc,
+                    sections,
+                    prev_doc,
+                    placement,
+                    acct_name,
+                    archive,
+                    parent_visible,
+                    english,
+                    decode_state,
+                    archive_evidence,
+                )
 
         try:
             loaded = await anyio.to_thread.run_sync(_load)
@@ -4273,7 +4285,18 @@ def build_web_routes(
             return _json({"error": "forbidden_ledger"}, 403)
         if loaded is None:
             return _json({"error": "not_found"}, 404)
-        doc, sections, prev_doc, placement, acct_name, archive, parent_visible, english, decode_state = loaded
+        (
+            doc,
+            sections,
+            prev_doc,
+            placement,
+            acct_name,
+            archive,
+            parent_visible,
+            english,
+            decode_state,
+            archive_evidence,
+        ) = loaded
         doc_payload = _doc_json(doc, parent_visible=parent_visible)
         doc_payload["decode_status"] = decode_state
         # A direct /d/<id> link renders before /api/accounts arrives; this keeps the header off the raw id.
@@ -4292,6 +4315,8 @@ def build_web_routes(
             "previous_document_id": prev_doc.document_id if prev_doc else None,
             "archive": archive,
         }
+        if archive_evidence is not None:
+            payload["archive_evidence"] = archive_evidence
         if english:
             payload["translation_label"] = TRANSLATION_LABEL
         return _json(payload)
@@ -4969,16 +4994,103 @@ def build_web_routes(
                 if item.actor != person:
                     return _json({"error": "actor_mismatch"}, 403)
                 data = await upload.read(MAX_UPLOAD_BYTES + 1)
-            disposition = await anyio.to_thread.run_sync(archive_ingest.accept, store, _resolve_live_catalog, item, data)
+            disposition = await anyio.to_thread.run_sync(
+                lambda: archive_ingest.accept(
+                    store, _resolve_live_catalog, item, data, allow_new=False
+                )
+            )
+        except PermissionError:
+            return _json({"error": "forbidden_destination"}, 403)
+        except (ValueError, KeyError):
+            return _json({"error": "invalid_archive_delivery"}, 400)
+        if disposition == "v1_fenced":
+            return _json({"error": "archive_v1_write_fenced"}, 409)
+        if disposition == "conflict":
+            return _json({"error": "delivery_conflict"}, 409)
+        return _json({"schema_version": item.schema_version, "actor": person, "ledger_id": item.ledger_id,
+                      "delivery_id": item.delivery_id, "sha256": item.sha256, "disposition": disposition},
+                     201 if disposition == "created" else 200)
+
+    async def _archive_ingest_v2(request: Request) -> Response:
+        person = resolve_ingest_actor(request.headers.get("authorization"), ingest_tokens, allowed_persons=allowed_persons)
+        if person is None:
+            return _json({"error": "unauthorized"}, 401)
+        asserted = (request.headers.get(get_identity_actor_header()) or "").strip().lower()
+        if asserted and asserted != person:
+            return _json({"error": "actor_mismatch"}, 403)
+        try:
+            length = int(request.headers.get("content-length", "0"))
+            if not 0 < length <= MAX_MULTIPART_BODY_BYTES:
+                return _json({"error": "invalid_archive_size"}, 413)
+            async with request.form(max_files=1, max_fields=1, max_part_size=16384) as form:
+                raw = form.get("archive")
+                upload = form.get("file")
+                if not isinstance(raw, str) or not isinstance(upload, UploadFile):
+                    return _json({"error": "invalid_archive_form"}, 400)
+                item = archive_ingest.EnvelopeV2.model_validate_json(raw)
+                if item.actor != person:
+                    return _json({"error": "actor_mismatch"}, 403)
+                data = await upload.read(MAX_UPLOAD_BYTES + 1)
+            disposition = await anyio.to_thread.run_sync(
+                lambda: archive_ingest.accept_v2(store, _resolve_live_catalog, item, data)
+            )
         except PermissionError:
             return _json({"error": "forbidden_destination"}, 403)
         except (ValueError, KeyError):
             return _json({"error": "invalid_archive_delivery"}, 400)
         if disposition == "conflict":
             return _json({"error": "delivery_conflict"}, 409)
-        return _json({"schema_version": item.schema_version, "actor": person, "ledger_id": item.ledger_id,
-                      "delivery_id": item.delivery_id, "sha256": item.sha256, "disposition": disposition},
-                     201 if disposition == "created" else 200)
+        return _json(
+            {
+                "schema_version": item.schema_version,
+                "actor": person,
+                "ledger_id": item.ledger_id,
+                "delivery_id": item.delivery_id,
+                "sha256": item.sha256,
+                "disposition": disposition,
+            },
+            201 if disposition == "created" else 200,
+        )
+
+    async def _archive_receipt_v2(request: Request) -> Response:
+        person = resolve_ingest_actor(request.headers.get("authorization"), ingest_tokens, allowed_persons=allowed_persons)
+        if person is None:
+            return _json({"error": "unauthorized"}, 401)
+        asserted = (request.headers.get(get_identity_actor_header()) or "").strip().lower()
+        if asserted and asserted != person:
+            return _json({"error": "actor_mismatch"}, 403)
+        try:
+            raw_len = request.headers.get("content-length")
+            if raw_len is not None and not 0 < int(raw_len) <= 65536:
+                return _json({"error": "invalid_archive_size"}, 413)
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 65536:
+                    return _json({"error": "invalid_archive_size"}, 413)
+                body.extend(chunk)
+            if not body:
+                return _json({"error": "invalid_archive_size"}, 413)
+            item = archive_ingest.parse_receipt_envelope(bytes(body))
+            if item.actor != person:
+                return _json({"error": "actor_mismatch"}, 403)
+            disposition = await anyio.to_thread.run_sync(archive_ingest.receipt, store, item)
+        except PermissionError:
+            return _json({"error": "forbidden_destination"}, 403)
+        except (ValueError, KeyError):
+            return _json({"error": "invalid_archive_delivery"}, 400)
+        if disposition == "conflict":
+            return _json({"error": "delivery_conflict"}, 409)
+        return _json(
+            {
+                "schema_version": item.schema_version,
+                "actor": person,
+                "ledger_id": item.ledger_id,
+                "delivery_id": item.delivery_id,
+                "sha256": item.sha256,
+                "disposition": disposition,
+            },
+            200,
+        )
 
     async def _internal_ingest(request: Request) -> Response:
         bound_person = resolve_ingest_actor(
@@ -5801,6 +5913,8 @@ def build_web_routes(
         Route("/internal/pins", _internal_pins_create, methods=["POST"]),
         Route("/internal/pins", _internal_pins_delete, methods=["DELETE"]),
         Route("/internal/ingest/archive/v1", _archive_ingest, methods=["POST"]),
+        Route("/internal/ingest/archive/v2", _archive_ingest_v2, methods=["POST"]),
+        Route("/internal/ingest/archive/v2/receipt", _archive_receipt_v2, methods=["POST"]),
         Route("/internal/ingest", _internal_ingest, methods=["POST"]),
         Route("/internal/ingest/complete", _internal_ingest_complete, methods=["POST"]),
         Route("/assets/{ver}/{asset_path:path}", _serve_versioned_asset, methods=["GET"]),

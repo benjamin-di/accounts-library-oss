@@ -143,22 +143,27 @@ def test_archive_wire_is_not_a_live_channel(tmp_path):
         ):
             assert push(client, data, **invalid).status_code == 400
         assert push(client, b"%PDF-1.4 bad\n%%EOF").status_code == 400
-        assert push(client, data).json()["disposition"] == "private_review"
+        # New v1 HTTP writes are fenced (409) in phase 1 while exact v1 replay stays preserved.
+        fenced = push(client, data)
+        assert fenced.status_code == 409, fenced.text
+        assert fenced.json()["error"] == "archive_v1_write_fenced"
 
 
 def test_archive_wire_receipt_and_no_native_side_effects(tmp_path):
     store, client = app(tmp_path)
     data = pdf()
+    # Direct store/service v1 caller seeds the historical acceptance; HTTP v1 preserves exact replay.
+    item = archive_ingest.Envelope.model_validate(envelope(data))
+    assert archive_ingest.accept(store, store.build_live_catalog, item, data) == "created"
     with client:
-        for disposition in ("created", "already_accepted"):
-            r = push(client, data)
-            assert r.status_code in (200, 201), r.text
-            reply = r.json()
-            assert reply["disposition"] == disposition
-            for k in ("schema_version", "actor", "ledger_id", "delivery_id", "sha256"):
-                assert reply[k] == envelope(data)[k]
-        assert push(client, data, source_id="f" * 64).json()["disposition"] == "private_review"
-        assert push(client, pdf(), account_ref="f" * 64).json()["disposition"] == "private_review"
+        r = push(client, data)
+        assert r.status_code == 200, r.text
+        reply = r.json()
+        assert reply["disposition"] == "already_accepted"
+        for k in ("schema_version", "actor", "ledger_id", "delivery_id", "sha256"):
+            assert reply[k] == envelope(data)[k]
+        assert push(client, data, source_id="f" * 64).status_code == 409
+        assert push(client, pdf(), account_ref="f" * 64).status_code == 409
     with store._read_conn() as db:
         assert (
             db.execute("select last_synced_at from accounts where account_id='one'").fetchone()[0]
@@ -269,8 +274,44 @@ def test_rule_scan_and_apply_to_unmapped_never_move_archive_import_docs(tmp_path
     store, client = app(tmp_path, mapped=False, with_web_auth=True)
     data = pdf()
     with client:
-        # Land an unmapped archive_import record in private review.
-        arc = push(client, data)
+        # Land an unmapped archive_import record in private review via v2.
+        v2_obj = {
+            "schema_version": "archive-v2",
+            "actor": "alice",
+            "ledger_id": "financial",
+            "source_type": "paperpull",
+            "source_id": SID,
+            "provider_slug": "ibkr",
+            "component_id": "c" * 64,
+            "record_id": "d" * 64,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "restricted": False,
+            "identity_strength": "strong",
+            "evidence": "verified",
+            "legacy": None,
+        }
+        v2_obj["delivery_id"] = hashlib.sha256(
+            json.dumps(
+                [
+                    "archive-v2",
+                    v2_obj["actor"],
+                    v2_obj["ledger_id"],
+                    v2_obj["provider_slug"],
+                    v2_obj["source_id"],
+                    v2_obj["record_id"],
+                    v2_obj["component_id"],
+                    v2_obj["sha256"],
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        arc = client.post(
+            "/internal/ingest/archive/v2",
+            headers=AUTH,
+            data={"archive": json.dumps(v2_obj)},
+            files={"file": ("unsafe-display-name.pdf", data, "application/pdf")},
+        )
         assert arc.status_code == 200, arc.text
         assert arc.json()["disposition"] == "private_review"
 

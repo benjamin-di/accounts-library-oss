@@ -1,6 +1,7 @@
 import {
   api,
   archiveContentsHtml,
+  archiveEvidencePanelHtml,
   archiveImportStripHtml,
   archiveStripHtml,
   buildDocUrl,
@@ -971,6 +972,7 @@ export async function openDocument(docId, push = false, highlightTerm = "", proo
       </div>
     </div>
     ${archive ? archiveStripHtml(archive, doc.document_id, `/api/documents/${encodeURIComponent(archive.document_id)}/raw?${ledgerParam()}`) : ""}
+    ${data.archive_evidence ? archiveEvidencePanelHtml(doc, data.archive_evidence) : ""}
     <div id="reader-versions-host"></div>
     ${extractionErrorBannerHtml(doc)}
     ${proofBannerHtml}

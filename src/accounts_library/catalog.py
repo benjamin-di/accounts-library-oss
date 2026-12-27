@@ -27,6 +27,49 @@ from accounts_library.models import (
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,127}$")
 _DOC_TYPE_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_ARCHIVE_PROVIDER_RE = re.compile(r"^paperpull:[a-z0-9][a-z0-9_-]{0,63}$")
+_ARCHIVE_V1_REL_RE = re.compile(r"^[0-9a-f]{64}:(?:[0-9a-f]{64}|single)$")
+_ARCHIVE_V2_REL_RE = re.compile(r"^v2:[0-9a-f]{64}:[0-9a-f]{64}$")
+
+
+def validate_new_archive_routing_rule(rule: RoutingRule) -> None:
+    """Validate strict selector invariants for newly added archive routing rules.
+
+    Called when creating new rules (never during historical catalog loading).
+    """
+    is_v2_rel = bool(rule.rel and rule.rel.startswith("v2:"))
+    if rule.channel != "archive_import" and not is_v2_rel:
+        return
+    if rule.channel != "archive_import":
+        raise ValueError("Archive v2 routing rules must declare channel='archive_import'.")
+    if rule.accounting_role != "archive":
+        raise ValueError("Archive routing rules must declare accounting_role='archive'.")
+    if not rule.person or not _SLUG_RE.fullmatch(rule.person):
+        raise ValueError("Archive routing rules must declare an explicit person.")
+    if not rule.provider or not _ARCHIVE_PROVIDER_RE.fullmatch(rule.provider):
+        raise ValueError("Archive routing rules must declare provider='paperpull:<slug>'.")
+    if any(
+        (
+            rule.filename_regex,
+            rule.path_glob,
+            rule.owner,
+            rule.artifact,
+            rule.kind,
+            rule.kind_prefix,
+            rule.doc_type,
+            rule.artifact_family,
+        )
+    ):
+        raise ValueError("Archive routing rules may not set broad or extra matcher fields.")
+    if not rule.rel:
+        raise ValueError("Archive routing rules must declare an exact rel selector.")
+    if is_v2_rel:
+        if rule.provider != "paperpull:ibkr":
+            raise ValueError("Archive v2 routing rules are currently restricted to provider='paperpull:ibkr'.")
+        if not _ARCHIVE_V2_REL_RE.fullmatch(rule.rel):
+            raise ValueError("Archive v2 rel must match 'v2:<source_id>:<account_ref>'.")
+    elif not _ARCHIVE_V1_REL_RE.fullmatch(rule.rel):
+        raise ValueError("Archive rel must be an exact '<source_id>:<account_ref|single>' selector.")
 
 
 def _canonicalize_doc_type(raw: str | None) -> str:

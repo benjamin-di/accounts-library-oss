@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from accounts_library import change_log, workspace_access
+from accounts_library import archive_v2_store, change_log, workspace_access
 from accounts_library.cas import ContentAddressedStore, validate_sha256
 from accounts_library.channels import (
     MANUAL_CHANNELS,
@@ -1895,10 +1895,16 @@ def _reattach_archive_acceptances_conn(
 ) -> int:
     if not old_document_id or not new_document_id or old_document_id == new_document_id:
         return 0
-    return conn.execute(
+    changed = conn.execute(
         "UPDATE archive_acceptances SET document_id = ? WHERE document_id = ?",
         (new_document_id, old_document_id),
     ).rowcount
+    changed += archive_v2_store.reattach_archive_v2_acceptances_conn(
+        conn,
+        old_document_id=old_document_id,
+        new_document_id=new_document_id,
+    )
+    return changed
 
 
 def _archive_doc_suppression_state_conn(conn: sqlite3.Connection, document_id: str | None) -> str:
@@ -2206,6 +2212,7 @@ class LibraryStore:
             conn.executescript(workspace_access.SCHEMA_SQL)
             conn.executescript(change_log.SCHEMA_SQL)
             conn.executescript(_ARCHIVE_ACCEPTANCES_SCHEMA_SQL)
+            conn.executescript(archive_v2_store.ARCHIVE_V2_SCHEMA_SQL)
             self._ensure_subaccount_coverage_columns(conn)
             self._ensure_document_reading_column(conn)
             self._ensure_multiuser_columns(conn)
@@ -3205,9 +3212,10 @@ class LibraryStore:
     ) -> dict[str, str] | None:
         """Read-only cross-account routing-rule conflict check (returns conflict dict or None)."""
         from accounts_library.catalog import RoutingRule as _RoutingRule
-        from accounts_library.catalog import rules_conflict
+        from accounts_library.catalog import rules_conflict, validate_new_archive_routing_rule
 
         parsed_rule = rule if isinstance(rule, _RoutingRule) else _RoutingRule(**rule)
+        validate_new_archive_routing_rule(parsed_rule)
         acct_id = account_id.strip()
         if acct_id.lower().startswith("unmapped:"):
             raise ValueError(f"Cannot attach routing rules to quarantine account: {acct_id!r}")
@@ -3273,9 +3281,10 @@ class LibraryStore:
     ) -> dict[str, Any]:
         """Validate, check cross-account conflicts in the same ledger, insert rule, and mirror YAML."""
         from accounts_library.catalog import RoutingRule as _RoutingRule
-        from accounts_library.catalog import rules_conflict
+        from accounts_library.catalog import rules_conflict, validate_new_archive_routing_rule
 
         parsed_rule = rule if isinstance(rule, _RoutingRule) else _RoutingRule(**rule)
+        validate_new_archive_routing_rule(parsed_rule)
         if (parsed_rule.channel == "archive_import" and authorize_actor_ledger
                 and parsed_rule.person != created_by.strip().lower()):
             raise PermissionError("Archive rules must be created by the importing actor.")
@@ -3297,7 +3306,7 @@ class LibraryStore:
                     require_groups=require_ledger_groups,
                 )
             acct_row = conn.execute(
-                "SELECT account_id, ledger_id, owner_scope, owner_person, created_by, provider FROM accounts WHERE account_id = ?",
+                "SELECT account_id, ledger_id, status, owner_scope, owner_person, created_by, provider FROM accounts WHERE account_id = ?",
                 (acct_id,),
             ).fetchone()
             if acct_row is None:
@@ -3324,6 +3333,21 @@ class LibraryStore:
             target_scope = str(acct_row["owner_scope"])
             target_owner = str(acct_row["owner_person"] or acct_row["created_by"] or "").strip().lower()
             target_provider = str(acct_row["provider"] or "").strip().lower()
+            if parsed_rule.channel == "archive_import":
+                if str(acct_row["status"] or "").strip().lower() != "active":
+                    raise ValueError(f"Cannot attach archive routing rule to non-active account: {acct_id!r}")
+                if target_scope not in ("ledger", "private"):
+                    raise PermissionError(
+                        f"Archive routing rules require 'ledger' or 'private' account scope, got {target_scope!r}."
+                    )
+                if parsed_rule.owner_scope is not None and parsed_rule.owner_scope != target_scope:
+                    raise PermissionError(
+                        f"Archive rule owner_scope={parsed_rule.owner_scope!r} must match account {acct_id!r} scope={target_scope!r}."
+                    )
+                if target_scope == "private" and target_owner != parsed_rule.person:
+                    raise PermissionError(
+                        f"Private account {acct_id!r} is not accessible to archive actor {parsed_rule.person!r}."
+                    )
             if parsed_rule.owner_scope is not None:
                 if not scope_is_subset(parsed_rule.owner_scope, target_scope):
                     raise PermissionError(
@@ -4115,6 +4139,7 @@ class LibraryStore:
         sha256: str,
         restricted: bool,
         current_route: Callable[[], tuple[str | None, str]] | None = None,
+        allow_new: bool = True,
     ) -> str:
         """Atomically accept an opaque archive delivery with actor+ledger isolation and suppression."""
         who = _normalize_person(actor)
@@ -4161,27 +4186,20 @@ class LibraryStore:
                 sha256=clean_sha256,
                 restricted=restricted,
                 now=now,
+                allow_new=allow_new,
             )
 
-    def _accept_archive_conn(
+    def _authorize_archive_destination_conn(
         self,
         conn: sqlite3.Connection,
         *,
-        data: bytes,
         actor: str,
         ledger_id: str,
         account_id: str | None,
         owner_scope: OwnerScope,
-        provider_slug: str,
-        source_id: str,
-        record_id: str,
-        component_id: str,
-        delivery_id: str,
-        sha256: str,
-        restricted: bool,
-        now: str,
-    ) -> str:
-        """Execute atomic archive acceptance inside an active ``BEGIN IMMEDIATE`` transaction."""
+        triage_account_id: str,
+    ) -> tuple[str, str, str]:
+        """Authorize archive target inside an active transaction and return (target_key, effective_account_id, role)."""
         ledger_info = self._require_ledger_editor_conn(
             conn,
             actor,
@@ -4221,97 +4239,24 @@ class LibraryStore:
                 raise PermissionError(
                     f"Scope {owner_scope!r} widens account {account_id!r} scope {acct_scope!r}."
                 )
-            target_account_key = account_id
-            effective_account_id = account_id
-            effective_role = "archive"
-        else:
-            if owner_scope != "private":
-                raise PermissionError("Unmapped archive review requires owner_scope='private'.")
-            target_account_key = ""
-            effective_account_id = _archive_triage_account_id(ledger_id, source_id, actor)
-            effective_role = "unmapped"
+            return account_id, account_id, "archive"
 
-        # 1. Exact delivery_id replay check (scoped to actor + ledger).
-        existing_delivery = conn.execute(
-            """
-            SELECT source_id, record_id, component_id, source_sha256,
-                   target_account_id, target_owner_scope, document_id
-            FROM archive_acceptances
-            WHERE ledger_id = ? AND actor = ? AND delivery_id = ?
-            """,
-            (ledger_id, actor, delivery_id),
-        ).fetchone()
-        if existing_delivery is not None:
-            identity_matches = (
-                str(existing_delivery["source_id"]) == source_id
-                and str(existing_delivery["record_id"]) == record_id
-                and str(existing_delivery["component_id"]) == component_id
-                and str(existing_delivery["source_sha256"]) == sha256
-            )
-            destination_matches = (
-                str(existing_delivery["target_account_id"]) == target_account_key
-                and str(existing_delivery["target_owner_scope"]) == owner_scope
-            )
-            if not (identity_matches and destination_matches):
-                return "conflict"
-            state = _archive_doc_suppression_state_conn(conn, existing_delivery["document_id"])
-            return "suppressed" if state == "suppressed" else "already_accepted"
+        if owner_scope != "private":
+            raise PermissionError("Unmapped archive review requires owner_scope='private'.")
+        return "", triage_account_id, "unmapped"
 
-        # 2. Same source component + content under a different delivery_id (journal loss,
-        #    changed machine, or changed mapping): never refile and preserve suppression.
-        component_rows = conn.execute(
-            """
-            SELECT target_account_id, target_owner_scope, document_id
-            FROM archive_acceptances
-            WHERE ledger_id = ? AND actor = ?
-              AND source_id = ? AND record_id = ? AND component_id = ? AND source_sha256 = ?
-            ORDER BY created_at DESC, rowid DESC
-            """,
-            (ledger_id, actor, source_id, record_id, component_id, sha256),
-        ).fetchall()
-        if component_rows:
-            live_rows = [
-                r for r in component_rows
-                if _archive_doc_suppression_state_conn(conn, r["document_id"]) == "live"
-            ]
-            if live_rows:
-                same_dest = next(
-                    (
-                        r for r in live_rows
-                        if str(r["target_account_id"]) == target_account_key
-                        and str(r["target_owner_scope"]) == owner_scope
-                    ),
-                    None,
-                )
-                if same_dest is None:
-                    return "conflict"
-                conn.execute(
-                    """
-                    INSERT INTO archive_acceptances (
-                        ledger_id, actor, delivery_id, source_id, record_id, component_id,
-                        source_sha256, target_account_id, target_owner_scope, document_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ledger_id,
-                        actor,
-                        delivery_id,
-                        source_id,
-                        record_id,
-                        component_id,
-                        sha256,
-                        target_account_key,
-                        owner_scope,
-                        same_dest["document_id"],
-                        now,
-                    ),
-                )
-                return "already_accepted"
-            return "suppressed"
-
-        # 3. Exact active duplicate in the exact destination slot: link only, zero mutation.
+    def _find_active_archive_duplicate_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ledger_id: str,
+        effective_account_id: str,
+        owner_scope: OwnerScope,
+        actor: str,
+        sha256: str,
+    ) -> str | None:
         if owner_scope == "private":
-            active_dup = conn.execute(
+            row = conn.execute(
                 """
                 SELECT d.document_id
                 FROM documents d
@@ -4323,7 +4268,7 @@ class LibraryStore:
                 (ledger_id, effective_account_id, sha256, actor),
             ).fetchone()
         else:
-            active_dup = conn.execute(
+            row = conn.execute(
                 """
                 SELECT d.document_id
                 FROM documents d
@@ -4334,32 +4279,26 @@ class LibraryStore:
                 """,
                 (ledger_id, effective_account_id, sha256),
             ).fetchone()
+        return str(row["document_id"]) if row is not None else None
 
-        if active_dup is not None:
-            conn.execute(
-                """
-                INSERT INTO archive_acceptances (
-                    ledger_id, actor, delivery_id, source_id, record_id, component_id,
-                    source_sha256, target_account_id, target_owner_scope, document_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ledger_id,
-                    actor,
-                    delivery_id,
-                    source_id,
-                    record_id,
-                    component_id,
-                    sha256,
-                    target_account_key,
-                    owner_scope,
-                    str(active_dup["document_id"]),
-                    now,
-                ),
-            )
-            return "linked"
-
-        # 4. Create new archive document + binding + CAS + acceptance atomically.
+    def _create_archive_document_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        data: bytes,
+        actor: str,
+        ledger_id: str,
+        account_id: str | None,
+        effective_account_id: str,
+        owner_scope: OwnerScope,
+        effective_role: str,
+        provider_slug: str,
+        sha256: str,
+        filename: str,
+        doc_id: str,
+        prov_dict: dict[str, Any],
+        now: str,
+    ) -> None:
         provider = f"{_ARCHIVE_PROVIDER_PREFIX}{provider_slug}"
         if account_id is None:
             conn.execute(
@@ -4383,22 +4322,8 @@ class LibraryStore:
                 ),
             )
 
-        filename = _archive_safe_filename(component_id, sha256)
         doc_title = filename[:-4] if filename.endswith(".pdf") else filename
-        doc_id = _new_document_id()
         binding_id = f"bnd_{uuid.uuid4().hex[:16]}"
-        prov_dict: dict[str, Any] = {
-            "channel": _ARCHIVE_CHANNEL,
-            "provider": provider,
-            "period_locked": True,
-            "family_locked": True,
-            "pdf_restricted": bool(restricted),
-            "archive_version_key": hashlib.sha256(
-                json.dumps([ledger_id, actor, source_id, record_id, component_id]).encode()
-            ).hexdigest(),
-        }
-        if account_id is None:
-            prov_dict["quarantine_reason"] = "unmapped"
         prov_json = json.dumps(prov_dict, sort_keys=True)
 
         conn.execute(
@@ -4460,6 +4385,188 @@ class LibraryStore:
             ),
         )
         self._write_metadata_fts_conn(conn, doc_id, effective_account_id, doc_title, filename)
+
+        if not self.cas.has(sha256):
+            stored_sha = self.cas.put_bytes(data)
+            if stored_sha != sha256:
+                raise ValueError("CAS digest mismatch while storing archive bytes.")
+
+    def _accept_archive_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        data: bytes,
+        actor: str,
+        ledger_id: str,
+        account_id: str | None,
+        owner_scope: OwnerScope,
+        provider_slug: str,
+        source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+        restricted: bool,
+        now: str,
+        allow_new: bool = True,
+    ) -> str:
+        """Execute atomic archive acceptance inside an active ``BEGIN IMMEDIATE`` transaction."""
+        target_account_key, effective_account_id, effective_role = self._authorize_archive_destination_conn(
+            conn,
+            actor=actor,
+            ledger_id=ledger_id,
+            account_id=account_id,
+            owner_scope=owner_scope,
+            triage_account_id=_archive_triage_account_id(ledger_id, source_id, actor),
+        )
+
+        # 1. Exact delivery_id replay check (scoped to actor + ledger).
+        existing_delivery = conn.execute(
+            """
+            SELECT source_id, record_id, component_id, source_sha256,
+                   target_account_id, target_owner_scope, document_id
+            FROM archive_acceptances
+            WHERE ledger_id = ? AND actor = ? AND delivery_id = ?
+            """,
+            (ledger_id, actor, delivery_id),
+        ).fetchone()
+        if existing_delivery is not None:
+            identity_matches = (
+                str(existing_delivery["source_id"]) == source_id
+                and str(existing_delivery["record_id"]) == record_id
+                and str(existing_delivery["component_id"]) == component_id
+                and str(existing_delivery["source_sha256"]) == sha256
+            )
+            destination_matches = (
+                str(existing_delivery["target_account_id"]) == target_account_key
+                and str(existing_delivery["target_owner_scope"]) == owner_scope
+            )
+            if not (identity_matches and destination_matches):
+                return "conflict"
+            state = _archive_doc_suppression_state_conn(conn, existing_delivery["document_id"])
+            return "suppressed" if state == "suppressed" else "already_accepted"
+
+        if not allow_new:
+            return "v1_fenced"
+
+        # 2. Same source component + content under a different delivery_id (journal loss,
+        #    changed machine, or changed mapping): never refile and preserve suppression.
+        component_rows = conn.execute(
+            """
+            SELECT target_account_id, target_owner_scope, document_id
+            FROM archive_acceptances
+            WHERE ledger_id = ? AND actor = ?
+              AND source_id = ? AND record_id = ? AND component_id = ? AND source_sha256 = ?
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (ledger_id, actor, source_id, record_id, component_id, sha256),
+        ).fetchall()
+        if component_rows:
+            live_rows = [
+                r for r in component_rows
+                if _archive_doc_suppression_state_conn(conn, r["document_id"]) == "live"
+            ]
+            if live_rows:
+                same_dest = next(
+                    (
+                        r for r in live_rows
+                        if str(r["target_account_id"]) == target_account_key
+                        and str(r["target_owner_scope"]) == owner_scope
+                    ),
+                    None,
+                )
+                if same_dest is None:
+                    return "conflict"
+                conn.execute(
+                    """
+                    INSERT INTO archive_acceptances (
+                        ledger_id, actor, delivery_id, source_id, record_id, component_id,
+                        source_sha256, target_account_id, target_owner_scope, document_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ledger_id,
+                        actor,
+                        delivery_id,
+                        source_id,
+                        record_id,
+                        component_id,
+                        sha256,
+                        target_account_key,
+                        owner_scope,
+                        same_dest["document_id"],
+                        now,
+                    ),
+                )
+                return "already_accepted"
+            return "suppressed"
+
+        # 3. Exact active duplicate in the exact destination slot: link only, zero mutation.
+        active_dup_id = self._find_active_archive_duplicate_conn(
+            conn,
+            ledger_id=ledger_id,
+            effective_account_id=effective_account_id,
+            owner_scope=owner_scope,
+            actor=actor,
+            sha256=sha256,
+        )
+        if active_dup_id is not None:
+            conn.execute(
+                """
+                INSERT INTO archive_acceptances (
+                    ledger_id, actor, delivery_id, source_id, record_id, component_id,
+                    source_sha256, target_account_id, target_owner_scope, document_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ledger_id,
+                    actor,
+                    delivery_id,
+                    source_id,
+                    record_id,
+                    component_id,
+                    sha256,
+                    target_account_key,
+                    owner_scope,
+                    active_dup_id,
+                    now,
+                ),
+            )
+            return "linked"
+
+        # 4. Create new archive document + binding + CAS + acceptance atomically.
+        provider = f"{_ARCHIVE_PROVIDER_PREFIX}{provider_slug}"
+        filename = _archive_safe_filename(component_id, sha256)
+        doc_id = _new_document_id()
+        prov_dict: dict[str, Any] = {
+            "channel": _ARCHIVE_CHANNEL,
+            "provider": provider,
+            "period_locked": True,
+            "family_locked": True,
+            "pdf_restricted": bool(restricted),
+            "archive_version_key": hashlib.sha256(
+                json.dumps([ledger_id, actor, source_id, record_id, component_id]).encode()
+            ).hexdigest(),
+        }
+        if account_id is None:
+            prov_dict["quarantine_reason"] = "unmapped"
+
+        self._create_archive_document_conn(
+            conn,
+            data=data,
+            actor=actor,
+            ledger_id=ledger_id,
+            account_id=account_id,
+            effective_account_id=effective_account_id,
+            owner_scope=owner_scope,
+            effective_role=effective_role,
+            provider_slug=provider_slug,
+            sha256=sha256,
+            filename=filename,
+            doc_id=doc_id,
+            prov_dict=prov_dict,
+            now=now,
+        )
         conn.execute(
             """
             INSERT INTO archive_acceptances (
@@ -4481,13 +4588,214 @@ class LibraryStore:
                 now,
             ),
         )
-
-        if not self.cas.has(sha256):
-            stored_sha = self.cas.put_bytes(data)
-            if stored_sha != sha256:
-                raise ValueError("CAS digest mismatch while storing archive bytes.")
-
         return "private_review" if account_id is None else "created"
+
+    def accept_archive_v2(
+        self,
+        data: bytes,
+        *,
+        actor: str,
+        ledger_id: str,
+        account_id: str | None = None,
+        owner_scope: str = "private",
+        provider_slug: str,
+        source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+        restricted: bool,
+        identity_strength: str,
+        evidence: str,
+        legacy: dict[str, str] | None = None,
+        current_route: Callable[[], tuple[str | None, str]] | None = None,
+    ) -> str:
+        """Atomically accept an archive-v2 delivery with transactional aliasing, route revalidation, and filing."""
+        who = _normalize_person(actor)
+        (
+            lid,
+            clean_account_id,
+            scope,
+            clean_slug,
+            clean_source_id,
+            clean_record_id,
+            clean_component_id,
+            clean_delivery_id,
+            clean_sha256,
+        ) = _validate_accept_archive_inputs(
+            data,
+            ledger_id=ledger_id,
+            account_id=account_id,
+            owner_scope=owner_scope,
+            provider_slug=provider_slug,
+            source_id=source_id,
+            record_id=record_id,
+            component_id=component_id,
+            delivery_id=delivery_id,
+            sha256=sha256,
+            restricted=restricted,
+        )
+        clean_legacy: dict[str, str] | None = None
+        if legacy is not None:
+            clean_legacy = {
+                "delivery_id": _validate_archive_hex64(legacy.get("delivery_id"), field="legacy.delivery_id"),
+                "scoped_source_id": _validate_archive_hex64(
+                    legacy.get("scoped_source_id"), field="legacy.scoped_source_id"
+                ),
+                "record_id": _validate_archive_hex64(legacy.get("record_id"), field="legacy.record_id"),
+                "component_id": _validate_archive_hex64(
+                    legacy.get("component_id"), field="legacy.component_id"
+                ),
+            }
+        now = utc_now_iso()
+        with self._tx() as conn:
+            return archive_v2_store.accept_archive_v2_conn(
+                self,
+                conn,
+                data=data,
+                actor=who,
+                ledger_id=lid,
+                account_id=clean_account_id,
+                owner_scope=scope,
+                provider_slug=clean_slug,
+                source_id=clean_source_id,
+                record_id=clean_record_id,
+                component_id=clean_component_id,
+                delivery_id=clean_delivery_id,
+                sha256=clean_sha256,
+                restricted=restricted,
+                identity_strength=identity_strength,
+                evidence=evidence,
+                legacy=clean_legacy,
+                current_route=current_route,
+                now=now,
+                safe_filename=_archive_safe_filename(clean_component_id, clean_sha256),
+                new_document_id=_new_document_id(),
+            )
+
+    def check_archive_v1_receipt(
+        self,
+        *,
+        actor: str,
+        ledger_id: str,
+        scoped_source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+    ) -> str:
+        """Read-only authenticated receipt lookup for a v1 archive envelope (no route dependence)."""
+        who = _normalize_person(actor)
+        if not isinstance(ledger_id, str) or not ledger_id.strip():
+            raise ValueError("ledger_id must be a non-empty string.")
+        lid = ledger_id.strip().lower()
+        clean_source_id = _validate_archive_hex64(scoped_source_id, field="source_id")
+        clean_record_id = _validate_archive_hex64(record_id, field="record_id")
+        clean_component_id = _validate_archive_hex64(component_id, field="component_id")
+        clean_delivery_id = _validate_archive_hex64(delivery_id, field="delivery_id")
+        clean_sha256 = _validate_archive_hex64(sha256, field="sha256")
+        with self._read_conn() as conn:
+            return archive_v2_store.check_archive_v1_receipt_conn(
+                self,
+                conn,
+                actor=who,
+                ledger_id=lid,
+                scoped_source_id=clean_source_id,
+                record_id=clean_record_id,
+                component_id=clean_component_id,
+                delivery_id=clean_delivery_id,
+                sha256=clean_sha256,
+            )
+
+    def check_archive_v2_receipt(
+        self,
+        *,
+        actor: str,
+        ledger_id: str,
+        provider_slug: str,
+        source_id: str,
+        record_id: str,
+        component_id: str,
+        delivery_id: str,
+        sha256: str,
+        identity_strength: str,
+        evidence: str = "none",
+        legacy: dict[str, str] | None = None,
+    ) -> str:
+        """Resolve an authenticated receipt and persist exact legacy equivalence atomically."""
+        who = _normalize_person(actor)
+        if not isinstance(ledger_id, str) or not ledger_id.strip():
+            raise ValueError("ledger_id must be a non-empty string.")
+        lid = ledger_id.strip().lower()
+        clean_slug = _validate_archive_provider_slug(provider_slug)
+        clean_source_id = _validate_archive_hex64(source_id, field="source_id")
+        clean_record_id = _validate_archive_hex64(record_id, field="record_id")
+        clean_component_id = _validate_archive_hex64(component_id, field="component_id")
+        clean_delivery_id = _validate_archive_hex64(delivery_id, field="delivery_id")
+        clean_sha256 = _validate_archive_hex64(sha256, field="sha256")
+        clean_legacy: dict[str, str] | None = None
+        if legacy is not None:
+            clean_legacy = {
+                "delivery_id": _validate_archive_hex64(legacy.get("delivery_id"), field="legacy.delivery_id"),
+                "scoped_source_id": _validate_archive_hex64(
+                    legacy.get("scoped_source_id"), field="legacy.scoped_source_id"
+                ),
+                "record_id": _validate_archive_hex64(legacy.get("record_id"), field="legacy.record_id"),
+                "component_id": _validate_archive_hex64(
+                    legacy.get("component_id"), field="legacy.component_id"
+                ),
+            }
+        with self._tx() as conn:
+            return archive_v2_store.check_archive_v2_receipt_conn(
+                self,
+                conn,
+                actor=who,
+                ledger_id=lid,
+                provider_slug=clean_slug,
+                source_id=clean_source_id,
+                record_id=clean_record_id,
+                component_id=clean_component_id,
+                delivery_id=clean_delivery_id,
+                sha256=clean_sha256,
+                identity_strength=identity_strength,
+                legacy=clean_legacy,
+                evidence=evidence,
+                now=utc_now_iso(),
+            )
+
+    def archive_legacy_inventory(
+        self,
+        actor: str,
+        *,
+        ledger_id: str,
+    ) -> dict[str, Any]:
+        """Read-only inventory of historical v1 archive outcomes (exact/ambiguous/unknown/purged)."""
+        who = _normalize_person(actor)
+        if not isinstance(ledger_id, str) or not ledger_id.strip():
+            raise ValueError("ledger_id must be a non-empty string.")
+        lid = ledger_id.strip().lower()
+        with self._read_conn() as conn:
+            return archive_v2_store.archive_legacy_inventory_conn(
+                self,
+                conn,
+                actor=who,
+                ledger_id=lid,
+            )
+
+    def get_document_archive_evidence(
+        self,
+        person: str,
+        doc: DocumentRecord,
+    ) -> dict[str, Any] | None:
+        """Return actor-scoped archive evidence for a visible archive import or linked native original."""
+        who = _normalize_person(person)
+        with self._read_conn() as conn:
+            return archive_v2_store.document_archive_evidence_conn(
+                self,
+                conn,
+                actor=who,
+                doc=doc,
+            )
 
     def ingest_bytes(
         self,
@@ -7029,6 +7337,9 @@ class LibraryStore:
         conn.execute("DELETE FROM document_subaccounts WHERE document_id = ?", (document_id,))
         conn.execute("DELETE FROM document_trash WHERE document_id = ?", (document_id,))
         self._clear_orphaned_parent_links_conn(conn, document_id)
+        # Promotions have already moved their links. A real purge leaves
+        # durable tombstones and never changes historical delivery identities.
+        conn.execute("UPDATE archive_v2_acceptances SET document_id=NULL WHERE document_id=?", (document_id,))
         conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
 
     @staticmethod

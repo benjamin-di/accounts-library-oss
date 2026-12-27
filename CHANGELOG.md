@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.0.0] - 2026-12-27
+
+### Changed
+
+- **Breaking:** Accept new archive deliveries through `/internal/ingest/archive/v2`. Preserve exact v1 retries and deletion history. Upgrade archive senders to statement-fetch 3.0 after the receiver.
+- **Breaking:** Retire broad and legacy archive filing rules for new uploads. Use verified IBKR account selectors for automatic filing and private review for other originals.
+
+### Added
+
+- Recover authenticated acknowledgements after routing changes and isolate identical originals in private review.
+- Show archive filing evidence and visible versions separately from portal synchronization in the reader.
+
+### Upgrade
+
+- Action required: Stop old uploaders and back up the database, originals, catalog and acceptance history together. Upgrade 5.1.0 before starting v2 uploads. Earlier installations should complete their 5.1 upgrade first. Review inactive archive routes and replace only those with qualified account evidence.
+- Rollback: Compatible with 5.1.0 for native reads and unrelated writes only. Disable archive intake before returning to 5.1.0. The database rejects older writes that would remove or replace a document referenced by v2. Retry those operations on 6.0 or later. Keep the additional tables and originals intact. The old archive endpoint cannot enforce v2 suppression or replay rules. Recover forward after new deliveries or deletions.
+
 ## [5.1.0] - 2026-12-27
 
 ### Added

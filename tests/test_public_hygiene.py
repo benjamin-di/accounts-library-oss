@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_SRC_FILES = [
     ROOT / "src/accounts_library/archive_ingest.py",
     ROOT / "src/accounts_library/archive_pdf.py",
+    ROOT / "src/accounts_library/archive_v2_store.py",
     ROOT / "src/accounts_library/__init__.py",
     ROOT / "src/accounts_library/cas.py",
     ROOT / "src/accounts_library/catalog.py",
@@ -104,6 +105,8 @@ PUBLIC_TEST_FILES = [
     ROOT / "tests/js/archive_import_ux.test.mjs",
     ROOT / "tests/test_archive_acceptance.py",
     ROOT / "tests/test_archive_store.py",
+    ROOT / "tests/test_archive_v2.py",
+    ROOT / "tests/test_archive_evidence_reader.py",
     ROOT / "tests/test_change_log.py",
     ROOT / "tests/test_consumer_pins.py",
     ROOT / "tests/test_deutsche_bank_decoder.py",
